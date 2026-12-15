@@ -1,1 +1,54 @@
-//! .torrent 与 magnet 元信息解析（M0 实现）。
+//! `.torrent` 元信息、magnet URI 与 info hash 解析。
+//!
+//! 本模块不依赖 tokio，可直接同步调用。
+
+mod path;
+
+#[cfg(test)]
+mod tests;
+
+pub use path::validate_path_component;
+
+use std::fmt;
+
+use crate::bencode::BencodeError;
+
+/// BitTorrent v1 info hash（20 字节 SHA-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InfoHash(pub [u8; 20]);
+
+impl InfoHash {
+    /// 从 40 位十六进制字符串解析（大小写不敏感）。
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.len() != 40 || !s.is_ascii() {
+            return None;
+        }
+        let bytes = hex::decode(s).ok()?;
+        let arr: [u8; 20] = bytes.try_into().ok()?;
+        Some(InfoHash(arr))
+    }
+
+    /// 小写十六进制表示。
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for InfoHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// metainfo 解析错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MetainfoError {
+    #[error("bencode error: {0}")]
+    Bencode(#[from] BencodeError),
+    #[error("missing field: {0}")]
+    MissingField(&'static str),
+    #[error("invalid field {field}: {reason}")]
+    InvalidField { field: &'static str, reason: String },
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
+}
