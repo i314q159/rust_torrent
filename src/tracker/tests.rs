@@ -187,3 +187,92 @@ async fn http_announce_aborts_streamed_body_after_exceeding_one_mib() {
     assert!(matches!(result, Err(TrackerError::InvalidResponse(_))));
     server.await.unwrap();
 }
+
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[tokio::test]
+async fn udp_announce_against_local_fake_tracker() {
+    use tokio::net::UdpSocket;
+
+    use super::udp::{ACTION_ANNOUNCE, ACTION_CONNECT, PROTOCOL_ID};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 16);
+        assert_eq!(&buf[0..8], &PROTOCOL_ID.to_be_bytes());
+        assert_eq!(be_u32(&buf[..size], 8), ACTION_CONNECT);
+        let connect_tx = be_u32(&buf[..size], 12);
+        let mut reply = [0u8; 16];
+        reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        reply[4..8].copy_from_slice(&connect_tx.to_be_bytes());
+        reply[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        server.send_to(&reply, client).await.unwrap();
+
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 98);
+        assert_eq!(
+            u64::from_be_bytes(buf[0..8].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(be_u32(&buf[..size], 8), ACTION_ANNOUNCE);
+        let announce_tx = be_u32(&buf[..size], 12);
+        assert_eq!(&buf[16..36], &[0xAB; 20]);
+
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        reply.extend_from_slice(&announce_tx.to_be_bytes());
+        reply.extend_from_slice(&1800u32.to_be_bytes());
+        reply.extend_from_slice(&3u32.to_be_bytes());
+        reply.extend_from_slice(&4u32.to_be_bytes());
+        reply.extend_from_slice(&[127, 0, 0, 1, 0x1A, 0xE1]);
+        server.send_to(&reply, client).await.unwrap();
+    });
+
+    let request = sample_request(AnnounceEvent::Started);
+    let url = format!("udp://{server_addr}/announce");
+    let response = announce(&url, &request).await.unwrap();
+    assert_eq!(
+        response.peers,
+        vec!["127.0.0.1:6881".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(response.interval, Duration::from_secs(1800));
+    assert_eq!(response.seeders, Some(4));
+    assert_eq!(response.leechers, Some(3));
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_announce_rejects_mismatched_transaction_id() {
+    use tokio::net::UdpSocket;
+
+    use super::udp::ACTION_CONNECT;
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        let tx = be_u32(&buf[..size], 12);
+        let mut reply = [0u8; 16];
+        reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        reply[4..8].copy_from_slice(&tx.wrapping_add(1).to_be_bytes());
+        server.send_to(&reply, client).await.unwrap();
+    });
+
+    let request = sample_request(AnnounceEvent::Started);
+    let url = format!("udp://{server_addr}/announce");
+    let err = announce(&url, &request).await.unwrap_err();
+    assert!(matches!(err, TrackerError::Udp(_)));
+    task.await.unwrap();
+}
