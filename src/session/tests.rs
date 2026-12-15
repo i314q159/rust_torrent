@@ -851,3 +851,136 @@ fn apply_config_returns_internal_error_when_config_lock_poisoned() {
     drop(session);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn compute_rate_handles_zero_elapsed_and_delta() {
+    assert_eq!(
+        details::compute_rate(1000, 2000, Duration::from_secs(2)),
+        500
+    );
+    assert_eq!(
+        details::compute_rate(1000, 1000, Duration::from_secs(1)),
+        0
+    );
+    assert_eq!(details::compute_rate(0, 100, Duration::ZERO), 0);
+    assert_eq!(
+        details::compute_rate(0, 600, Duration::from_secs(6)),
+        0,
+        "samples older than 5 seconds must reset the rate"
+    );
+    assert_eq!(details::compute_rate(5000, 1000, Duration::from_secs(1)), 0);
+}
+
+fn sample_multifile_meta() -> crate::metainfo::TorrentMeta {
+    use std::collections::BTreeMap;
+
+    use crate::bencode::{Value, encode};
+
+    let file = |name: &[u8], length: i64| {
+        let mut map = BTreeMap::new();
+        map.insert(b"length".to_vec(), Value::Int(length));
+        map.insert(
+            b"path".to_vec(),
+            Value::List(vec![Value::Bytes(name.to_vec())]),
+        );
+        Value::Dict(map)
+    };
+    let mut info = BTreeMap::new();
+    info.insert(
+        b"files".to_vec(),
+        Value::List(vec![
+            file(b"a.bin", 10),
+            file(b"b.bin", 10),
+            file(b"c.bin", 12),
+        ]),
+    );
+    info.insert(b"name".to_vec(), Value::Bytes(b"bundle".to_vec()));
+    info.insert(b"piece length".to_vec(), Value::Int(16));
+    info.insert(b"pieces".to_vec(), Value::Bytes(vec![0u8; 40]));
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), Value::Dict(info));
+    crate::metainfo::TorrentMeta::from_bytes(&encode(&Value::Dict(root))).unwrap()
+}
+
+#[test]
+fn compute_file_downloaded_and_files_for_piece_handle_boundaries() {
+    let meta = sample_multifile_meta();
+    assert_eq!(meta.total_length, 32);
+    assert_eq!(meta.pieces.len(), 2);
+    assert_eq!(details::files_for_piece(&meta, 0), vec![(0, 10), (1, 6)]);
+    assert_eq!(details::files_for_piece(&meta, 1), vec![(1, 4), (2, 12)]);
+    assert!(details::files_for_piece(&meta, 2).is_empty());
+    assert_eq!(
+        details::compute_file_downloaded(&meta, &[false, false]),
+        vec![0, 0, 0]
+    );
+    assert_eq!(
+        details::compute_file_downloaded(&meta, &[true, false]),
+        vec![10, 6, 0]
+    );
+    assert_eq!(
+        details::compute_file_downloaded(&meta, &[false, true]),
+        vec![0, 4, 12]
+    );
+    assert_eq!(
+        details::compute_file_downloaded(&meta, &[true, true]),
+        vec![10, 10, 12]
+    );
+    // 超出版面长度的位图尾部被忽略。
+    assert_eq!(
+        details::compute_file_downloaded(&meta, &[true, true, true]),
+        vec![10, 10, 12]
+    );
+}
+
+#[tokio::test]
+async fn duplicate_failed_status_writes_emit_single_error_event() {
+    let save_dir = temp_dir("failed_event_once");
+    let session = Session::new(SessionConfig::default());
+    let id = session
+        .add_torrent_with_options(
+            sample_meta(),
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let mut events = session.subscribe_events();
+    let generation = 77;
+    session.inner.generations.lock().unwrap().insert(id, generation);
+    let mut failed = session.status(id).unwrap();
+    failed.state = TorrentState::Failed;
+    failed.error = Some("boom".to_owned());
+    session.inner.set_status_for(generation, failed.clone());
+    match events.try_recv() {
+        Ok(SessionEvent::Error {
+            id: event_id,
+            message,
+            ..
+        }) => {
+            assert_eq!(event_id, id);
+            assert_eq!(message, "boom");
+        }
+        other => panic!("expected Error event, got {other:?}"),
+    }
+    // 相同 Failed 状态重复写入不产生新事件。
+    session.inner.set_status_for(generation, failed.clone());
+    // Failed 状态下即使其他进度字段变化也不再重复产生 Error。
+    let mut failed_again = failed.clone();
+    failed_again.uploaded = 99;
+    session.inner.set_status_for(generation, failed_again);
+    assert!(
+        events.try_recv().is_err(),
+        "duplicate Failed writes must not emit events"
+    );
+    // 旧代际写入被忽略且不产生事件。
+    let mut stale = failed;
+    stale.state = TorrentState::Downloading;
+    session
+        .inner
+        .set_status_for(generation + 1, stale);
+    assert!(events.try_recv().is_err());
+    let _ = std::fs::remove_dir_all(&save_dir);
+}

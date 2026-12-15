@@ -1,6 +1,7 @@
 //! Session：torrent 任务生命周期、队列/限速与持久化（M2）。
 
 mod choke;
+mod details;
 mod peer;
 mod rate;
 pub mod store;
@@ -9,14 +10,18 @@ mod torrent;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+pub use details::{
+    FileDetails, PeerDetails, SessionEvent, TorrentDetails, TrackerDetails, compute_rate,
+};
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::metainfo::{MagnetLink, TorrentMeta};
@@ -110,6 +115,12 @@ pub struct TorrentStatus {
     pub completed_pieces: u32,
     pub connected_peers: usize,
     pub error: Option<String>,
+    pub download_rate: u64,
+    pub upload_rate: u64,
+    pub connected_seeds: usize,
+    pub selected_length: u64,
+    pub selected_downloaded: u64,
+    pub save_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,7 +161,21 @@ struct TorrentEntry {
     magnet: Option<MagnetLink>,
     save_path: PathBuf,
     priorities: Vec<FilePriority>,
+    details: Arc<Mutex<TorrentDetails>>,
 }
+
+/// 速率采样状态：记录上次采样的累计字节、时间与最近速率。
+#[derive(Debug, Clone, Copy)]
+struct RateState {
+    downloaded: u64,
+    uploaded: u64,
+    sampled_at: Instant,
+    download_rate: u64,
+    upload_rate: u64,
+}
+
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 
 struct SessionInner {
     config: Mutex<SessionConfig>,
@@ -166,28 +191,83 @@ struct SessionInner {
     seed_slots: Arc<Semaphore>,
     download_limiter: Arc<RateLimiter>,
     upload_limiter: Arc<RateLimiter>,
+    snapshot_tx: watch::Sender<Arc<SessionSnapshot>>,
+    events_tx: broadcast::Sender<SessionEvent>,
+    rate_tracker: Mutex<HashMap<TorrentId, RateState>>,
+    publisher: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
+fn transition_events(old: Option<&TorrentStatus>, new: &TorrentStatus) -> Vec<SessionEvent> {
+    let Some(old) = old else {
+        return Vec::new();
+    };
+    if old == new {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    if old.state != TorrentState::Completed && new.state == TorrentState::Completed {
+        events.push(SessionEvent::Completed {
+            id: new.id,
+            name: new.name.clone(),
+        });
+    }
+    if old.state != TorrentState::Failed && new.state == TorrentState::Failed {
+        events.push(SessionEvent::Error {
+            id: new.id,
+            name: new.name.clone(),
+            message: new
+                .error
+                .clone()
+                .unwrap_or_else(|| "unknown error".to_owned()),
+        });
+    }
+    events
 }
 
 impl SessionInner {
-    pub(super) fn set_status(&self, status: TorrentStatus) {
-        if let Ok(mut statuses) = self.statuses.lock() {
-            statuses.insert(status.id, status);
+    fn emit_event(&self, event: SessionEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    fn emit_events(&self, events: Vec<SessionEvent>) {
+        for event in events {
+            self.emit_event(event);
         }
+    }
+
+    pub(super) fn set_status(&self, status: TorrentStatus) {
+        let events = {
+            let Ok(mut statuses) = self.statuses.lock() else {
+                return;
+            };
+            let events = transition_events(statuses.get(&status.id), &status);
+            statuses.insert(status.id, status);
+            events
+        };
+        self.emit_events(events);
     }
 
     /// 仅当该 torrent 当前任务代际匹配时写入状态；用于忽略已中止旧任务的滞后写入。
     /// 持有 `generations` 锁的同时获取 `statuses` 锁（固定锁序 generations -> statuses），
     /// 避免代际检查与状态写入之间被并发的暂停/恢复插入。
+    /// 只有代际匹配且实际写入时才在释放锁后广播状态跃迁事件。
     pub(super) fn set_status_for(&self, generation: u64, status: TorrentStatus) {
-        let Ok(generations) = self.generations.lock() else {
-            return;
-        };
-        if generations.get(&status.id).copied() != Some(generation) {
-            return;
-        }
-        if let Ok(mut statuses) = self.statuses.lock() {
+        let events = {
+            let Ok(generations) = self.generations.lock() else {
+                return;
+            };
+            if generations.get(&status.id).copied() != Some(generation) {
+                return;
+            }
+            let Ok(mut statuses) = self.statuses.lock() else {
+                return;
+            };
+            let events = transition_events(statuses.get(&status.id), &status);
             statuses.insert(status.id, status);
-        }
+            events
+        };
+        self.emit_events(events);
     }
 
     pub(super) fn config(&self) -> SessionConfig {
@@ -303,7 +383,8 @@ impl SessionInner {
         Ok(())
     }
 
-    /// 磁力任务获取并校验元数据后，写入条目与持久化（全 Normal 优先级），并更新状态中的名称/总长/分片数。
+    /// 磁力任务获取并校验元数据后，写入条目与持久化（全 Normal 优先级），
+    /// 原地重建详情中的文件/tracker/分片位图（保持同一 `Arc`），并更新状态中的名称/总长/分片数。
     pub(super) fn set_metadata(
         &self,
         id: TorrentId,
@@ -313,7 +394,7 @@ impl SessionInner {
         let priorities = vec![FilePriority::Normal; meta.files.len()];
         self.persist_torrent(&meta, &storage, &priorities)
             .map_err(|err| format!("persist torrent failed: {err}"))?;
-        {
+        let details = {
             let Ok(mut entries) = self.entries.lock() else {
                 return Err("entries lock poisoned".to_owned());
             };
@@ -324,29 +405,168 @@ impl SessionInner {
             entry.storage = Some(Arc::clone(&storage));
             entry.magnet = None;
             entry.priorities = priorities;
+            Arc::clone(&entry.details)
+        };
+        if let Ok(mut details) = details.lock() {
+            details.name = meta.name.clone();
+            details.info_hash = Some(meta.info_hash.to_hex());
+            details.save_path = storage.save_path().to_path_buf();
+            details.files = meta
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| FileDetails {
+                    index,
+                    path: file.display_path(),
+                    length: file.length,
+                    downloaded: 0,
+                    priority: FilePriority::Normal,
+                })
+                .collect();
+            details.trackers = meta
+                .trackers
+                .iter()
+                .map(|url| TrackerDetails {
+                    url: url.clone(),
+                    message: "未通告".to_owned(),
+                })
+                .collect();
+            details.peers.clear();
+            details.pieces_owned = vec![false; storage.piece_count() as usize];
         }
         if let Ok(mut statuses) = self.statuses.lock() {
             if let Some(status) = statuses.get_mut(&id) {
                 status.name = meta.name.clone();
                 status.total_length = meta.total_length;
                 status.total_pieces = storage.piece_count();
+                status.selected_length = meta.total_length;
+                status.selected_downloaded = 0;
+                status.save_path = storage.save_path().to_path_buf();
             }
         }
+        self.emit_event(SessionEvent::MetadataLoaded {
+            id,
+            name: meta.name.clone(),
+        });
         Ok(())
     }
 
     /// 以代际门控把当前 torrent 状态置为 Failed（用于磁力元数据阶段失败）。
+    /// 仅在代际匹配且状态首次进入 Failed 时广播 Error 事件。
     pub(super) fn fail_torrent(&self, generation: u64, id: TorrentId, message: String) {
-        let Ok(generations) = self.generations.lock() else {
+        let events = {
+            let Ok(generations) = self.generations.lock() else {
+                return;
+            };
+            if generations.get(&id).copied() != Some(generation) {
+                return;
+            }
+            let Ok(mut statuses) = self.statuses.lock() else {
+                return;
+            };
+            let mut events = Vec::new();
+            if let Some(status) = statuses.get_mut(&id) {
+                let was_failed = status.state == TorrentState::Failed;
+                status.state = TorrentState::Failed;
+                status.error = Some(message.clone());
+                if !was_failed {
+                    events.push(SessionEvent::Error {
+                        id,
+                        name: status.name.clone(),
+                        message,
+                    });
+                }
+            }
+            events
+        };
+        self.emit_events(events);
+    }
+
+    /// 采样当前状态与速率：更新 `rate_tracker` 中每个任务的速率样本并移除已消失的任务。
+    fn sample_snapshot(&self) -> SessionSnapshot {
+        let now = Instant::now();
+        let mut torrents = self
+            .statuses
+            .lock()
+            .map(|statuses| statuses.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let Ok(mut tracker) = self.rate_tracker.lock() else {
+            return SessionSnapshot { torrents };
+        };
+        for status in &mut torrents {
+            match tracker.get_mut(&status.id) {
+                Some(previous) => {
+                    let elapsed = now.saturating_duration_since(previous.sampled_at);
+                    let download_rate = details::compute_rate(
+                        previous.downloaded,
+                        status.downloaded,
+                        elapsed,
+                    );
+                    let upload_rate =
+                        details::compute_rate(previous.uploaded, status.uploaded, elapsed);
+                    previous.downloaded = status.downloaded;
+                    previous.uploaded = status.uploaded;
+                    previous.sampled_at = now;
+                    previous.download_rate = download_rate;
+                    previous.upload_rate = upload_rate;
+                    status.download_rate = download_rate;
+                    status.upload_rate = upload_rate;
+                }
+                None => {
+                    tracker.insert(
+                        status.id,
+                        RateState {
+                            downloaded: status.downloaded,
+                            uploaded: status.uploaded,
+                            sampled_at: now,
+                            download_rate: 0,
+                            upload_rate: 0,
+                        },
+                    );
+                }
+            }
+        }
+        let alive: HashSet<TorrentId> = torrents.iter().map(|status| status.id).collect();
+        tracker.retain(|id, _| alive.contains(id));
+        SessionSnapshot { torrents }
+    }
+
+    /// 启动 250 ms 快照发布任务（需要 tokio runtime；已运行时为空操作）。
+    /// 任务只持 `Weak<SessionInner>`，等待下一次 tick 期间不持有强引用，避免阻止 Session drop。
+    fn ensure_publisher(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if generations.get(&id).copied() != Some(generation) {
+        let Ok(mut publisher) = self.publisher.lock() else {
+            return;
+        };
+        if publisher
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
             return;
         }
-        if let Ok(mut statuses) = self.statuses.lock() {
-            if let Some(status) = statuses.get_mut(&id) {
-                status.state = TorrentState::Failed;
-                status.error = Some(message);
+        let weak = Arc::downgrade(self);
+        let task = handle.spawn(async move {
+            let mut interval = tokio::time::interval(SNAPSHOT_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let snapshot = inner.sample_snapshot();
+                inner.snapshot_tx.send_replace(Arc::new(snapshot));
+                drop(inner);
+            }
+        });
+        *publisher = Some(task);
+    }
+
+    fn stop_publisher(&self) {
+        if let Ok(mut publisher) = self.publisher.lock() {
+            if let Some(task) = publisher.take() {
+                task.abort();
             }
         }
     }
@@ -359,6 +579,16 @@ impl SessionInner {
     }
 }
 
+impl Drop for SessionInner {
+    fn drop(&mut self) {
+        if let Ok(mut publisher) = self.publisher.lock() {
+            if let Some(task) = publisher.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let Ok(mut tasks) = self.inner.tasks.lock() {
@@ -366,6 +596,7 @@ impl Drop for Session {
                 task.abort();
             }
         }
+        self.inner.stop_publisher();
     }
 }
 
@@ -448,7 +679,9 @@ impl Session {
         let seed_slots = Arc::new(Semaphore::new(config.max_active_seeds.max(1)));
         let download_limiter = Arc::new(RateLimiter::new(config.download_limit));
         let upload_limiter = Arc::new(RateLimiter::new(config.upload_limit));
-        let inner = SessionInner {
+        let (snapshot_tx, _snapshot_rx) = watch::channel(Arc::new(SessionSnapshot::default()));
+        let (events_tx, _events_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let inner = Arc::new(SessionInner {
             config: Mutex::new(config),
             peer_id: generate_peer_id(),
             statuses: Mutex::new(BTreeMap::new()),
@@ -462,9 +695,16 @@ impl Session {
             seed_slots,
             download_limiter,
             upload_limiter,
-        };
+            snapshot_tx,
+            events_tx,
+            rate_tracker: Mutex::new(HashMap::new()),
+            publisher: Mutex::new(None),
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            inner.ensure_publisher();
+        }
         Self {
-            inner: Arc::new(inner),
+            inner,
             next_id: AtomicU64::new(1),
         }
     }
@@ -511,6 +751,42 @@ impl Session {
         let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         self.inner.persist_torrent(&meta, &storage, &priorities)?;
         let start_paused = options.start_paused;
+        let selected_length = meta
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                priorities.get(*index).copied().unwrap_or_default() != FilePriority::Skip
+            })
+            .fold(0u64, |total, (_, file)| total.saturating_add(file.length));
+        let details = TorrentDetails {
+            id,
+            name: meta.name.clone(),
+            info_hash: Some(meta.info_hash.to_hex()),
+            save_path: options.save_path.clone(),
+            files: meta
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| FileDetails {
+                    index,
+                    path: file.display_path(),
+                    length: file.length,
+                    downloaded: 0,
+                    priority: priorities.get(index).copied().unwrap_or_default(),
+                })
+                .collect(),
+            trackers: meta
+                .trackers
+                .iter()
+                .map(|url| TrackerDetails {
+                    url: url.clone(),
+                    message: "未通告".to_owned(),
+                })
+                .collect(),
+            peers: Vec::new(),
+            pieces_owned: vec![false; storage.piece_count() as usize],
+        };
         self.inner.set_status(TorrentStatus {
             id,
             state: if start_paused {
@@ -526,6 +802,12 @@ impl Session {
             completed_pieces: 0,
             connected_peers: 0,
             error: None,
+            download_rate: 0,
+            upload_rate: 0,
+            connected_seeds: 0,
+            selected_length,
+            selected_downloaded: 0,
+            save_path: options.save_path.clone(),
         });
         if let Ok(mut entries) = self.inner.entries.lock() {
             entries.insert(
@@ -536,9 +818,15 @@ impl Session {
                     magnet: None,
                     save_path: options.save_path,
                     priorities,
+                    details: Arc::new(Mutex::new(details)),
                 },
             );
         }
+        self.ensure_publisher();
+        self.inner.emit_event(SessionEvent::TorrentAdded {
+            id,
+            name: meta.name.clone(),
+        });
         if !start_paused {
             self.spawn_task(id);
         }
@@ -557,6 +845,23 @@ impl Session {
             .display_name
             .clone()
             .unwrap_or_else(|| info_hash.to_hex());
+        let details = TorrentDetails {
+            id,
+            name: name.clone(),
+            info_hash: Some(info_hash.to_hex()),
+            save_path: save_path.clone(),
+            files: Vec::new(),
+            trackers: magnet
+                .trackers
+                .iter()
+                .map(|url| TrackerDetails {
+                    url: url.clone(),
+                    message: "未通告".to_owned(),
+                })
+                .collect(),
+            peers: Vec::new(),
+            pieces_owned: Vec::new(),
+        };
         // 查重与插入必须在同一临界区内完成，避免并发 add_magnet 通过查重后重复插入。
         {
             let Ok(mut entries) = self.inner.entries.lock() else {
@@ -583,15 +888,16 @@ impl Session {
                     meta: None,
                     storage: None,
                     magnet: Some(magnet),
-                    save_path,
+                    save_path: save_path.clone(),
                     priorities: Vec::new(),
+                    details: Arc::new(Mutex::new(details)),
                 },
             );
         }
         self.inner.set_status(TorrentStatus {
             id,
             state: TorrentState::Queued,
-            name,
+            name: name.clone(),
             total_length: 0,
             downloaded: 0,
             uploaded: 0,
@@ -599,15 +905,28 @@ impl Session {
             completed_pieces: 0,
             connected_peers: 0,
             error: None,
+            download_rate: 0,
+            upload_rate: 0,
+            connected_seeds: 0,
+            selected_length: 0,
+            selected_downloaded: 0,
+            save_path,
         });
+        self.ensure_publisher();
+        self.inner.emit_event(SessionEvent::TorrentAdded { id, name });
         self.spawn_task(id);
         Ok(id)
     }
 
     fn spawn_task(&self, id: TorrentId) {
         enum TaskKind {
-            Torrent(TorrentMeta, Arc<TorrentStorage>, Vec<FilePriority>),
-            Magnet(MagnetLink, PathBuf),
+            Torrent(
+                TorrentMeta,
+                Arc<TorrentStorage>,
+                Vec<FilePriority>,
+                Arc<Mutex<TorrentDetails>>,
+            ),
+            Magnet(MagnetLink, PathBuf, Arc<Mutex<TorrentDetails>>),
         }
         let task_data = self.inner.entries.lock().ok().and_then(|entries| {
             entries.get(&id).and_then(|entry| {
@@ -616,10 +935,13 @@ impl Session {
                         meta.clone(),
                         Arc::clone(storage),
                         entry.priorities.clone(),
+                        Arc::clone(&entry.details),
                     )),
-                    (None, _, Some(magnet)) => {
-                        Some(TaskKind::Magnet(magnet.clone(), entry.save_path.clone()))
-                    }
+                    (None, _, Some(magnet)) => Some(TaskKind::Magnet(
+                        magnet.clone(),
+                        entry.save_path.clone(),
+                        Arc::clone(&entry.details),
+                    )),
                     _ => None,
                 }
             })
@@ -639,11 +961,12 @@ impl Session {
         }
         let inner = Arc::clone(&self.inner);
         let handle = match task_data {
-            TaskKind::Torrent(meta, storage, priorities) => tokio::spawn(async move {
-                torrent::run_torrent(id, meta, storage, priorities, inner, generation).await;
+            TaskKind::Torrent(meta, storage, priorities, details) => tokio::spawn(async move {
+                torrent::run_torrent(id, meta, storage, priorities, inner, generation, details)
+                    .await;
             }),
-            TaskKind::Magnet(magnet, save_path) => tokio::spawn(async move {
-                torrent::run_magnet(id, magnet, save_path, inner, generation).await;
+            TaskKind::Magnet(magnet, save_path, details) => tokio::spawn(async move {
+                torrent::run_magnet(id, magnet, save_path, inner, generation, details).await;
             }),
         };
         if let Ok(mut tasks) = self.inner.tasks.lock() {
@@ -750,8 +1073,8 @@ impl Session {
         let piece_count = storage.piece_count() as usize;
         let owned = self.inner.load_resume_owned(&meta, piece_count);
         self.inner.save_progress(&meta, &storage, &owned, priorities)?;
-        // 4) 落盘成功后再更新条目优先级与状态：Paused 保持暂停，否则 Queued/清错误并重启。
-        {
+        // 4) 落盘成功后再更新条目优先级、详情与状态：Paused 保持暂停，否则 Queued/清错误并重启。
+        let details_arc = {
             let mut entries = match self.inner.entries.lock() {
                 Ok(entries) => entries,
                 Err(_) => return Err(SessionError::Internal("entries lock poisoned".to_owned())),
@@ -760,7 +1083,28 @@ impl Session {
                 return Err(SessionError::UnknownTorrent(id));
             };
             entry.priorities = priorities.to_vec();
+            Arc::clone(&entry.details)
+        };
+        if let Ok(mut details) = details_arc.lock() {
+            for (index, file) in details.files.iter_mut().enumerate() {
+                if let Some(priority) = priorities.get(index) {
+                    file.priority = *priority;
+                }
+            }
         }
+        let file_downloaded = details::compute_file_downloaded(&meta, &owned);
+        let selected_length = priorities
+            .iter()
+            .enumerate()
+            .filter(|(_, priority)| **priority != FilePriority::Skip)
+            .filter_map(|(index, _)| meta.files.get(index))
+            .fold(0u64, |total, file| total.saturating_add(file.length));
+        let selected_downloaded = priorities
+            .iter()
+            .enumerate()
+            .filter(|(_, priority)| **priority != FilePriority::Skip)
+            .filter_map(|(index, _)| file_downloaded.get(index))
+            .fold(0u64, |total, bytes| total.saturating_add(*bytes));
         let should_restart = {
             // 持 generations 锁再取 statuses 锁（固定锁序 generations -> statuses）。
             let _generations = match self.inner.generations.lock() {
@@ -782,6 +1126,8 @@ impl Session {
             let Some(status) = statuses.get_mut(&id) else {
                 return Err(SessionError::UnknownTorrent(id));
             };
+            status.selected_length = selected_length;
+            status.selected_downloaded = selected_downloaded;
             if status.state == TorrentState::Paused {
                 false
             } else {
@@ -807,7 +1153,7 @@ impl Session {
             }
             Err(_) => return Err(SessionError::Internal("tasks lock poisoned".to_owned())),
         }
-        let (meta, storage) = {
+        let (meta, storage, removed_name) = {
             let mut generations = match self.inner.generations.lock() {
                 Ok(generations) => generations,
                 Err(_) => {
@@ -831,12 +1177,28 @@ impl Session {
             let Some(entry) = entries.remove(&id) else {
                 return Err(SessionError::UnknownTorrent(id));
             };
-            statuses.remove(&id);
+            let removed_status = statuses.remove(&id);
             // 在删除持久化文件前移除代际：save_progress_if_current 要么在持锁期间先完成写盘，
             // 要么在代际移除后跳过，因此不会重建已删除的 .resume.json。
             generations.remove(&id);
-            (entry.meta, entry.storage)
+            let removed_name = removed_status
+                .map(|status| status.name)
+                .or_else(|| entry.meta.as_ref().map(|meta| meta.name.clone()))
+                .or_else(|| {
+                    entry.magnet.as_ref().map(|magnet| {
+                        magnet
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| magnet.info_hash.to_hex())
+                    })
+                })
+                .unwrap_or_default();
+            (entry.meta, entry.storage, removed_name)
         };
+        self.inner.emit_event(SessionEvent::Removed {
+            id,
+            name: removed_name,
+        });
         if let Some(meta) = meta {
             if let Some(persistence) = &self.inner.persistence {
                 persistence.remove_torrent(&meta.info_hash)?;
@@ -913,14 +1275,54 @@ impl Session {
             .and_then(|statuses| statuses.get(&id).cloned())
     }
 
+    /// 同步返回当前状态与最近一次采样的速率（不更新 `rate_tracker` 时间样本，
+    /// 无 tokio runtime 时也可安全调用）。
     pub fn snapshot(&self) -> SessionSnapshot {
-        let torrents = self
+        let mut torrents = self
             .inner
             .statuses
             .lock()
-            .map(|statuses| statuses.values().cloned().collect())
+            .map(|statuses| statuses.values().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        if let Ok(tracker) = self.inner.rate_tracker.lock() {
+            for status in &mut torrents {
+                if let Some(state) = tracker.get(&status.id) {
+                    status.download_rate = state.download_rate;
+                    status.upload_rate = state.upload_rate;
+                }
+            }
+        }
         SessionSnapshot { torrents }
+    }
+
+    /// 订阅快照发布（250 ms 周期）；若当前处于 tokio runtime 且 publisher 尚未运行则启动它。
+    pub fn subscribe_snapshot(&self) -> watch::Receiver<Arc<SessionSnapshot>> {
+        self.ensure_publisher();
+        self.inner.snapshot_tx.subscribe()
+    }
+
+    /// 订阅会话事件广播（容量 256；无订阅者时事件被忽略）。
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
+        self.events_sender().subscribe()
+    }
+
+    pub(crate) fn events_sender(&self) -> broadcast::Sender<SessionEvent> {
+        self.inner.events_tx.clone()
+    }
+
+    /// 确保快照发布任务已启动（需要 tokio runtime；否则为空操作）。
+    pub(crate) fn ensure_publisher(&self) {
+        self.inner.ensure_publisher();
+    }
+
+    /// 克隆返回指定任务的详情快照；任务不存在或锁失败时返回 None。
+    pub fn torrent_details(&self, id: TorrentId) -> Option<TorrentDetails> {
+        let details = {
+            let entries = self.inner.entries.lock().ok()?;
+            let entry = entries.get(&id)?;
+            Arc::clone(&entry.details)
+        };
+        details.lock().ok().map(|details| details.clone())
     }
 
     pub async fn wait_for_completion(

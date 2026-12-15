@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -9,8 +9,11 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::choke::{ChokeAction, ChokeAlgorithm};
+use super::details::{compute_file_downloaded, files_for_piece};
 use super::peer::{PeerCommand, PeerEvent, encode_bitfield, spawn_peer};
-use super::{SessionInner, TorrentId, TorrentState, TorrentStatus};
+use super::{
+    PeerDetails, SessionInner, TorrentDetails, TorrentId, TorrentState, TorrentStatus,
+};
 use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::{BlockId, FilePriority, Picker, piece_priority_map};
 use crate::storage::TorrentStorage;
@@ -36,6 +39,8 @@ struct PeerState {
     task: JoinHandle<()>,
     choked: bool,
     am_choking: bool,
+    pieces_have: u32,
+    is_seed: bool,
     remote_ut_metadata: Option<u8>,
     remote_ut_pex: Option<u8>,
     metadata_responses_sent: u32,
@@ -47,8 +52,12 @@ struct Progress {
     uploaded: u64,
     completed_pieces: u32,
     connected_peers: usize,
+    connected_seeds: usize,
+    selected_length: u64,
+    selected_downloaded: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_status(
     shared: &SessionInner,
     id: TorrentId,
@@ -57,6 +66,7 @@ fn publish_status(
     progress: &Progress,
     error: Option<String>,
     generation: u64,
+    save_path: &Path,
 ) {
     shared.set_status_for(generation, TorrentStatus {
         id,
@@ -69,6 +79,12 @@ fn publish_status(
         completed_pieces: progress.completed_pieces,
         connected_peers: progress.connected_peers,
         error,
+        download_rate: 0,
+        upload_rate: 0,
+        connected_seeds: progress.connected_seeds,
+        selected_length: progress.selected_length,
+        selected_downloaded: progress.selected_downloaded,
+        save_path: save_path.to_path_buf(),
     });
 }
 
@@ -79,8 +95,18 @@ pub(super) async fn run_torrent(
     priorities: Vec<FilePriority>,
     shared: Arc<SessionInner>,
     generation: u64,
+    details: Arc<Mutex<TorrentDetails>>,
 ) {
-    let _ = run_torrent_inner(id, &meta, &storage, priorities, &shared, generation).await;
+    let _ = run_torrent_inner(
+        id,
+        &meta,
+        &storage,
+        priorities,
+        &shared,
+        generation,
+        details,
+    )
+    .await;
 }
 
 pub(super) async fn run_magnet(
@@ -89,8 +115,9 @@ pub(super) async fn run_magnet(
     save_path: PathBuf,
     shared: Arc<SessionInner>,
     generation: u64,
+    details: Arc<Mutex<TorrentDetails>>,
 ) {
-    let setup = match prepare_magnet(id, &magnet, &save_path, &shared).await {
+    let setup = match prepare_magnet(id, &magnet, &save_path, &shared, &details).await {
         Ok(setup) => setup,
         Err(message) => {
             shared.fail_torrent(generation, id, message);
@@ -107,6 +134,7 @@ pub(super) async fn run_magnet(
         priorities,
         &shared,
         generation,
+        details,
     )
     .await;
 }
@@ -116,13 +144,37 @@ struct MagnetSetup {
     storage: Arc<TorrentStorage>,
 }
 
+fn tracker_ok_message(peer_count: usize) -> String {
+    if peer_count > 0 {
+        format!("正常（{peer_count} 个 peer）")
+    } else {
+        "无可用 peer".to_owned()
+    }
+}
+
+fn tracker_error_message(error: &dyn std::fmt::Display) -> String {
+    format!("错误：{error}").chars().take(200).collect()
+}
+
+/// 更新详情中对应 tracker URL 的通告消息；仅持锁做内存更新，不跨 await。
+fn update_tracker_message(details: &Mutex<TorrentDetails>, url: &str, message: String) {
+    if let Ok(mut details) = details.lock() {
+        for tracker in &mut details.trackers {
+            if tracker.url == url {
+                tracker.message = message.clone();
+            }
+        }
+    }
+}
+
 async fn prepare_magnet(
     id: TorrentId,
     magnet: &MagnetLink,
     save_path: &PathBuf,
     shared: &Arc<SessionInner>,
+    details: &Arc<Mutex<TorrentDetails>>,
 ) -> Result<MagnetSetup, String> {
-    let peer_addresses = discover_magnet_peers(magnet, shared).await?;
+    let peer_addresses = discover_magnet_peers(magnet, shared, details).await?;
     let config = shared.config();
     let max_peers = config.max_connections.clamp(1, ABSOLUTE_MAX_PEERS);
     let info_bytes = fetch_metadata(
@@ -150,6 +202,7 @@ async fn prepare_magnet(
 async fn discover_magnet_peers(
     magnet: &MagnetLink,
     shared: &SessionInner,
+    details: &Mutex<TorrentDetails>,
 ) -> Result<Vec<SocketAddr>, String> {
     if magnet.trackers.is_empty() {
         return Err("magnet has no trackers (DHT peer discovery is not wired into Session yet)".to_owned());
@@ -169,11 +222,20 @@ async fn discover_magnet_peers(
         match tracker::announce(url, &request).await {
             Ok(response) => {
                 if !response.peers.is_empty() {
+                    update_tracker_message(
+                        details,
+                        url,
+                        tracker_ok_message(response.peers.len()),
+                    );
                     return Ok(response.peers);
                 }
+                update_tracker_message(details, url, tracker_ok_message(0));
                 last_error = Some(format!("{url}: tracker returned no peers"));
             }
-            Err(err) => last_error = Some(format!("{url}: {err}")),
+            Err(err) => {
+                update_tracker_message(details, url, tracker_error_message(&err));
+                last_error = Some(format!("{url}: {err}"));
+            }
         }
     }
     Err(match last_error {
@@ -580,6 +642,7 @@ async fn run_torrent_inner(
     priorities: Vec<FilePriority>,
     shared: &Arc<SessionInner>,
     generation: u64,
+    details: Arc<Mutex<TorrentDetails>>,
 ) -> Result<(), String> {
     let piece_count = storage.piece_count() as usize;
     let claimed = shared.load_resume_owned(meta, piece_count);
@@ -605,6 +668,9 @@ async fn run_torrent_inner(
                 uploaded: 0,
                 completed_pieces: 0,
                 connected_peers: 0,
+                connected_seeds: 0,
+                selected_length: 0,
+                selected_downloaded: 0,
             };
             publish_status(
                 shared,
@@ -614,6 +680,7 @@ async fn run_torrent_inner(
                 &empty,
                 Some(message.clone()),
                 generation,
+                storage.save_path(),
             );
             return Err(message);
         }
@@ -650,11 +717,39 @@ async fn run_torrent_inner(
         &priorities,
     );
     picker.set_piece_priorities(&piece_priorities);
+    let file_downloaded = compute_file_downloaded(meta, &verified_owned);
+    let selected_length = meta
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            priorities.get(*index).copied().unwrap_or_default() != FilePriority::Skip
+        })
+        .fold(0u64, |total, (_, file)| total.saturating_add(file.length));
+    let selected_downloaded = file_downloaded
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            priorities.get(*index).copied().unwrap_or_default() != FilePriority::Skip
+        })
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
+    if let Ok(mut details) = details.lock() {
+        details.pieces_owned = verified_owned.clone();
+        for (index, file) in details.files.iter_mut().enumerate() {
+            file.downloaded = file_downloaded.get(index).copied().unwrap_or(0);
+            if let Some(priority) = priorities.get(index) {
+                file.priority = *priority;
+            }
+        }
+    }
     let mut progress = Progress {
         downloaded: 0,
         uploaded: 0,
         completed_pieces: 0,
         connected_peers: 0,
+        connected_seeds: 0,
+        selected_length,
+        selected_downloaded,
     };
     for (index, &owned) in verified_owned.iter().enumerate() {
         if owned && picker.mark_piece_owned(index as u32) {
@@ -677,6 +772,7 @@ async fn run_torrent_inner(
                     &progress,
                     Some(message.clone()),
                     generation,
+                    storage.save_path(),
                 );
                 return Err(message);
             }
@@ -696,6 +792,7 @@ async fn run_torrent_inner(
                     &progress,
                     Some(message.clone()),
                     generation,
+                    storage.save_path(),
                 );
                 return Err(message);
             }
@@ -710,6 +807,7 @@ async fn run_torrent_inner(
         priorities,
         shared,
         generation,
+        details,
         picker,
         progress,
         download_permit,
@@ -722,6 +820,7 @@ async fn discover_peers(
     meta: &TorrentMeta,
     shared: &SessionInner,
     progress: &Progress,
+    details: &Mutex<TorrentDetails>,
 ) -> Result<Vec<SocketAddr>, String> {
     if meta.trackers.is_empty() {
         return Err("torrent has no trackers".to_owned());
@@ -740,11 +839,18 @@ async fn discover_peers(
         match tracker::announce(url, &request).await {
             Ok(response) => {
                 if !response.peers.is_empty() {
+                    update_tracker_message(
+                        details,
+                        url,
+                        tracker_ok_message(response.peers.len()),
+                    );
                     return Ok(response.peers);
                 }
+                update_tracker_message(details, url, tracker_ok_message(0));
                 last_error = Some(format!("{url}: tracker returned no peers"));
             }
             Err(err) => {
+                update_tracker_message(details, url, tracker_error_message(&err));
                 last_error = Some(format!("{url}: {err}"));
             }
         }
@@ -763,13 +869,14 @@ async fn download(
     priorities: Vec<FilePriority>,
     shared: &Arc<SessionInner>,
     generation: u64,
+    details: Arc<Mutex<TorrentDetails>>,
     picker: Picker,
     mut progress: Progress,
     download_permit: Option<OwnedSemaphorePermit>,
     seed_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
     let seeding_only = picker.is_complete();
-    let peer_addresses = match discover_peers(meta, shared, &progress).await {
+    let peer_addresses = match discover_peers(meta, shared, &progress, &details).await {
         Ok(addresses) => addresses,
         Err(message) => {
             if seeding_only {
@@ -781,6 +888,7 @@ async fn download(
                     &progress,
                     None,
                     generation,
+                    storage.save_path(),
                 );
                 return Ok(());
             }
@@ -792,6 +900,7 @@ async fn download(
                 &progress,
                 Some(message.clone()),
                 generation,
+                storage.save_path(),
             );
             return Err(message);
         }
@@ -853,6 +962,8 @@ async fn download(
                 task: handle.task,
                 choked: true,
                 am_choking: true,
+                pieces_have: 0,
+                is_seed: false,
                 remote_ut_metadata: None,
                 remote_ut_pex: None,
                 metadata_responses_sent: 0,
@@ -886,6 +997,7 @@ async fn download(
         seed_slots: shared.seed_slots(),
         seeding: seeding_only,
         choke,
+        details,
     };
     downloader.run().await
 }
@@ -912,6 +1024,7 @@ struct Downloader<'a> {
     seed_slots: Arc<Semaphore>,
     seeding: bool,
     choke: ChokeAlgorithm,
+    details: Arc<Mutex<TorrentDetails>>,
 }
 
 impl Drop for Downloader<'_> {
@@ -932,10 +1045,35 @@ impl Downloader<'_> {
             &self.progress,
             error,
             self.generation,
+            self.storage.save_path(),
         );
     }
 
+    /// 将 peers 同步到详情（按地址排序）并更新已连接 seed peer 数量。
+    fn sync_peer_details(&mut self) {
+        let total_pieces = self.storage.piece_count();
+        let mut peer_details: Vec<PeerDetails> = self
+            .peers
+            .values()
+            .map(|state| PeerDetails {
+                addr: state.addr,
+                pieces_have: state.pieces_have,
+                total_pieces,
+                is_seed: state.is_seed,
+                is_choked: state.choked,
+                am_choking: state.am_choking,
+            })
+            .collect();
+        peer_details.sort_by_key(|peer| peer.addr);
+        self.progress.connected_peers = self.peers.len();
+        self.progress.connected_seeds = peer_details.iter().filter(|peer| peer.is_seed).count();
+        if let Ok(mut details) = self.details.lock() {
+            details.peers = peer_details;
+        }
+    }
+
     async fn run(mut self) -> Result<(), String> {
+        self.sync_peer_details();
         if self.seeding {
             self.publish_state(TorrentState::Completed, None);
         } else {
@@ -969,14 +1107,35 @@ impl Downloader<'_> {
             }
             match event {
                 PeerEvent::Bitfield { peer, pieces } => {
+                    if let Some(state) = self.peers.get_mut(&peer) {
+                        let total_pieces = self.storage.piece_count();
+                        let pieces_have = pieces
+                            .iter()
+                            .take(total_pieces as usize)
+                            .filter(|&&has| has)
+                            .count() as u32;
+                        state.pieces_have = pieces_have;
+                        state.is_seed = total_pieces > 0 && pieces_have >= total_pieces;
+                    }
                     if self.peers.contains_key(&peer) {
                         self.picker.add_peer(peer, &pieces);
+                        self.sync_peer_details();
                         self.fill_pipeline(peer).await;
                     }
                 }
                 PeerEvent::Have { peer, piece } => {
                     if self.peers.contains_key(&peer) {
-                        self.picker.peer_has_piece(peer, piece);
+                        if self.picker.peer_has_piece(peer, piece) {
+                            let total_pieces = self.storage.piece_count();
+                            if let Some(state) = self.peers.get_mut(&peer) {
+                                state.pieces_have =
+                                    state.pieces_have.saturating_add(1).min(total_pieces);
+                                if total_pieces > 0 && state.pieces_have >= total_pieces {
+                                    state.is_seed = true;
+                                }
+                            }
+                        }
+                        self.sync_peer_details();
                         self.fill_pipeline(peer).await;
                     }
                 }
@@ -984,12 +1143,14 @@ impl Downloader<'_> {
                     if let Some(state) = self.peers.get_mut(&peer) {
                         state.choked = false;
                     }
+                    self.sync_peer_details();
                     self.fill_pipeline(peer).await;
                 }
                 PeerEvent::Choked { peer } => {
                     if let Some(state) = self.peers.get_mut(&peer) {
                         state.choked = true;
                     }
+                    self.sync_peer_details();
                     self.picker.cancel_peer(peer);
                 }
                 PeerEvent::Interested { peer } => {
@@ -1040,7 +1201,7 @@ impl Downloader<'_> {
                     self.picker.remove_peer(peer);
                     let choke_actions = self.choke.remove_peer(peer);
                     self.apply_choke_action_list(choke_actions);
-                    self.progress.connected_peers = self.peers.len();
+                    self.sync_peer_details();
                     self.publish_state(
                         if self.picker.is_complete() {
                             TorrentState::Completed
@@ -1180,13 +1341,15 @@ impl Downloader<'_> {
                 task: handle.task,
                 choked: true,
                 am_choking: true,
+                pieces_have: 0,
+                is_seed: false,
                 remote_ut_metadata: None,
                 remote_ut_pex: None,
                 metadata_responses_sent: 0,
                 pex_announced: false,
             },
         );
-        self.progress.connected_peers = self.peers.len();
+        self.sync_peer_details();
         self.publish_state(
             if self.picker.is_complete() {
                 TorrentState::Completed
@@ -1336,6 +1499,27 @@ impl Downloader<'_> {
                     };
                     if verified {
                         if self.picker.mark_piece_owned(piece) {
+                            let overlaps = files_for_piece(self.meta, piece);
+                            if let Ok(mut details) = self.details.lock() {
+                                if let Some(owned) = details.pieces_owned.get_mut(piece as usize)
+                                {
+                                    *owned = true;
+                                }
+                                for (index, overlap) in overlaps.iter().copied() {
+                                    if let Some(file) = details.files.get_mut(index) {
+                                        file.downloaded =
+                                            file.downloaded.saturating_add(overlap);
+                                    }
+                                }
+                            }
+                            for (index, overlap) in overlaps {
+                                if self.priorities.get(index).copied().unwrap_or_default()
+                                    != FilePriority::Skip
+                                {
+                                    self.progress.selected_downloaded =
+                                        self.progress.selected_downloaded.saturating_add(overlap);
+                                }
+                            }
                             self.progress.completed_pieces += 1;
                             self.progress.downloaded += self.storage.piece_length(piece) as u64;
                             let have = PeerCommand::Have(piece);
@@ -1384,6 +1568,7 @@ impl Downloader<'_> {
                 }
             }
         }
+        self.sync_peer_details();
     }
 
     async fn handle_request(
