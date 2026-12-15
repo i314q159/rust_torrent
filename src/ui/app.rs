@@ -19,13 +19,15 @@ use crate::session::{
 
 use super::details::{DetailsAction, show_details_panel};
 use super::dialogs::{
-    AddDialogState, DeleteConfirmOutcome, DeleteConfirmState, SettingsDialogState, UiNotice,
-    show_add_dialog, show_delete_confirm, show_settings_dialog,
+    AddDialogState, AddPrefill, DeleteConfirmOutcome, DeleteConfirmState, SettingsDialogState,
+    UiNotice, show_add_dialog, show_delete_confirm, show_settings_dialog,
 };
 use super::format;
+use super::instance::{StartupInput, parse_startup_args};
 use super::state::{DetailTab, FilterState, SelectionState, SortSpec, filtered_sorted};
 use super::strings;
 use super::table::{TableAction, show_task_table};
+use super::tray::{self, TrayAction, TrayManager};
 
 /// toast 存活时长（秒级自动消失由每帧清理完成）。
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -106,6 +108,20 @@ pub struct TorrentApp {
     /// 当前详情请求的 oneshot 已关闭并提示过，避免重复 toast。
     details_closed_reported: bool,
     dismissed_errors: bool,
+    /// 系统托盘管理器（仅真实 GUI 创建成功时为 Some；无头测试为 None）。
+    tray: Option<TrayManager>,
+    /// 单实例转发参数接收端（主实例由 `ui::run` 传入）。
+    instance_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    /// 是否正在退出（托盘“退出”置位，此后关闭请求不再被拦截）。
+    quitting: bool,
+    /// 窗口当前是否隐藏到托盘。
+    hidden_to_tray: bool,
+    /// 已请求恢复窗口、等待视口状态更新（避免最小化逻辑在恢复过程中再次隐藏）。
+    restore_pending: bool,
+    /// 待打开的启动输入队列（启动参数与单实例转发共用）。
+    startup_queue: VecDeque<StartupInput>,
+    /// 首帧启动可见性（start_minimized）是否已应用。
+    initial_visibility_applied: bool,
     /// 测试专用：为 true 时跳过 `refresh_snapshot`，避免后台发布器的 250 ms 空快照
     /// 覆盖 `replace_snapshot_for_test` 注入的内容导致测试抖动。
     #[cfg(test)]
@@ -113,26 +129,45 @@ pub struct TorrentApp {
 }
 
 impl TorrentApp {
-    /// 创建主应用。`wake` 为 `Some` 时在给定 tokio 运行时上启动后台任务：
-    /// 快照变化或事件到达即调用 `egui_ctx.request_repaint()`，直到通道关闭。
+    /// 创建主应用。
+    ///
+    /// - `wake` 为 `Some`（真实 GUI 的 eframe 主线程回调）时：在给定 tokio 运行时上启动
+    ///   后台唤醒任务，并创建系统托盘图标；托盘创建失败仅记入启动错误横幅，不崩溃。
+    ///   无头测试传 `None`，绝不创建真实托盘。
+    /// - `startup_inputs`：命令行启动参数解析结果；非空时立即以第一个输入预填打开添加对话框，
+    ///   其余排队在对话框关闭后依次打开。
+    /// - `instance_rx`：单实例转发参数接收端，由每帧轮询取走。
     pub fn new(
         client: SessionClient,
         settings: SessionConfig,
         startup_errors: Vec<String>,
         wake: Option<(egui::Context, tokio::runtime::Handle)>,
+        startup_inputs: Vec<StartupInput>,
+        instance_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     ) -> Self {
         let mut snapshot_rx = client.snapshot_receiver();
         let events_rx = client.subscribe_events();
         let initial = snapshot_rx.borrow_and_update().clone();
         let mut errors = startup_errors;
         errors.extend(client.load_errors());
+        let mut tray = None;
         if let Some((egui_ctx, handle)) = wake {
+            // 托盘必须在运行中的事件循环线程创建：eframe 在创建窗口后于主线程调用本构造函数。
+            match tray::create_tray(&egui_ctx) {
+                Ok(manager) => tray = Some(manager),
+                Err(err) => errors.push(strings::tray_create_failed(&err)),
+            }
             spawn_wake_tasks(
                 client.snapshot_receiver(),
                 client.subscribe_events(),
                 egui_ctx,
                 handle,
             );
+        }
+        let mut startup_queue: VecDeque<StartupInput> = startup_inputs.into();
+        let mut add_dialog = AddDialogState::default();
+        if let Some(first) = startup_queue.pop_front() {
+            add_dialog.open_with_prefill(&settings, AddPrefill::from_startup_input(&first));
         }
         Self {
             client,
@@ -146,7 +181,7 @@ impl TorrentApp {
             sort: None,
             toasts: VecDeque::new(),
             pending_ops: Vec::new(),
-            add_dialog: AddDialogState::default(),
+            add_dialog,
             settings_dialog: SettingsDialogState::default(),
             delete_confirm: None,
             pending_remove: Vec::new(),
@@ -160,6 +195,13 @@ impl TorrentApp {
             priorities_pending: None,
             details_closed_reported: false,
             dismissed_errors: false,
+            tray,
+            instance_rx,
+            quitting: false,
+            hidden_to_tray: false,
+            restore_pending: false,
+            startup_queue,
+            initial_visibility_applied: false,
             #[cfg(test)]
             freeze_snapshot: false,
         }
@@ -176,6 +218,10 @@ impl TorrentApp {
     /// 每帧渲染入口；由 `eframe::App::ui` 调用，也供无头测试直接驱动。
     pub fn render(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // 与 eframe::App::logic 共用同一套幂等维护逻辑；无头测试直接调用 render 时由这里覆盖。
+        self.poll_tray(&ctx);
+        self.poll_instance(&ctx);
+        self.handle_window_state(&ctx);
         self.drain_events(&ctx);
         self.poll_pending_ops();
         self.poll_pending_remove();
@@ -193,7 +239,127 @@ impl TorrentApp {
         self.show_filter_sidebar(ui);
         self.show_central(ui);
         self.show_dialogs(&ctx);
+        // 添加对话框关闭后（取消或提交成功）继续打开队列中的下一个启动输入。
+        self.open_next_startup_input();
         self.show_toasts(&ctx);
+    }
+
+    /// 轮询托盘动作：Show 恢复窗口；Quit 标记退出并请求关闭窗口。
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let actions = self
+            .tray
+            .as_ref()
+            .map(TrayManager::poll)
+            .unwrap_or_default();
+        for action in actions {
+            self.handle_tray_action(ctx, action);
+        }
+    }
+
+    /// 处理单个托盘动作。
+    fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
+        match action {
+            TrayAction::Show => self.show_window(ctx),
+            TrayAction::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 轮询单实例转发参数：即使参数为空也恢复并聚焦已有窗口；可解析输入排队并打开添加对话框。
+    fn poll_instance(&mut self, ctx: &egui::Context) {
+        let mut batches: Vec<Vec<String>> = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = self.instance_rx.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(args) => batches.push(args),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.instance_rx = None;
+        }
+        for args in batches {
+            self.handle_forwarded_args(ctx, &args);
+        }
+    }
+
+    fn handle_forwarded_args(&mut self, ctx: &egui::Context, args: &[String]) {
+        self.show_window(ctx);
+        let inputs = parse_startup_args(args);
+        if !inputs.is_empty() {
+            self.enqueue_startup_inputs(inputs);
+        }
+    }
+
+    fn enqueue_startup_inputs(&mut self, inputs: impl IntoIterator<Item = StartupInput>) {
+        self.startup_queue.extend(inputs);
+        self.open_next_startup_input();
+    }
+
+    /// 添加对话框未打开且队列非空时，取出下一个启动输入预填并打开添加对话框。
+    fn open_next_startup_input(&mut self) {
+        if self.add_dialog.open {
+            return;
+        }
+        let Some(input) = self.startup_queue.pop_front() else {
+            return;
+        };
+        self.add_dialog
+            .open_with_prefill(&self.settings, AddPrefill::from_startup_input(&input));
+    }
+
+    /// 隐藏主窗口到托盘（窗口隐藏后由 App::logic 继续轮询托盘与单实例转发）。
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// 恢复并聚焦主窗口。
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = false;
+        self.restore_pending = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// 根据当前视口状态处理关闭到托盘、最小化到托盘与首帧启动最小化。
+    fn handle_window_state(&mut self, ctx: &egui::Context) {
+        let (close_requested, minimized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.close_requested(), viewport.minimized == Some(true))
+        });
+        if should_hide_on_close(close_requested, self.quitting, self.settings.close_to_tray) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
+        if !minimized {
+            self.restore_pending = false;
+        }
+        if should_hide_on_minimize(
+            minimized,
+            self.settings.minimize_to_tray,
+            self.hidden_to_tray,
+            self.restore_pending,
+        ) {
+            self.hide_to_tray(ctx);
+        }
+        if !self.initial_visibility_applied {
+            self.initial_visibility_applied = true;
+            if should_hide_on_start(self.settings.start_minimized, self.add_dialog.open) {
+                self.hide_to_tray(ctx);
+            }
+        }
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -743,6 +909,10 @@ impl TorrentApp {
         ) {
             self.settings = effective;
         }
+        // 注册表写入结果由设置对话框写入 notice，这里取走转为 toast。
+        if let Some((text, is_error)) = self.settings_dialog.notice.take() {
+            self.push_toast(text, is_error);
+        }
         if let Some(state) = self.delete_confirm.as_mut() {
             match show_delete_confirm(ctx, state) {
                 Some(DeleteConfirmOutcome::Confirm { ids, delete_files }) => {
@@ -802,6 +972,14 @@ impl TorrentApp {
 }
 
 impl eframe::App for TorrentApp {
+    /// 窗口隐藏或最小化时 eframe 不运行 `ui`，仅调用 `logic`：
+    /// 在此继续轮询托盘/单实例转发并处理窗口可见性，保证可从托盘或次实例恢复窗口。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tray(ctx);
+        self.poll_instance(ctx);
+        self.handle_window_state(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
     }
@@ -869,6 +1047,26 @@ pub(crate) mod filter_probe {
             }
         });
     }
+}
+
+/// 关闭请求是否应被拦截并隐藏到托盘（退出流程中不拦截）。
+fn should_hide_on_close(close_requested: bool, quitting: bool, close_to_tray: bool) -> bool {
+    close_requested && !quitting && close_to_tray
+}
+
+/// 最小化状态是否应触发隐藏到托盘（已隐藏或正在恢复窗口时不重复隐藏）。
+fn should_hide_on_minimize(
+    minimized: bool,
+    minimize_to_tray: bool,
+    hidden_to_tray: bool,
+    restore_pending: bool,
+) -> bool {
+    minimized && minimize_to_tray && !hidden_to_tray && !restore_pending
+}
+
+/// 首帧启动时是否直接隐藏到托盘（有启动输入需要展示添加对话框时不隐藏）。
+fn should_hide_on_start(start_minimized: bool, dialog_open: bool) -> bool {
+    start_minimized && !dialog_open
 }
 
 #[cfg(test)]
@@ -1024,7 +1222,7 @@ mod tests {
     fn app_with_snapshot(torrents: Vec<TorrentStatus>) -> TorrentApp {
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
         app.replace_snapshot_for_test(SessionSnapshot { torrents });
         app
     }
@@ -1078,7 +1276,7 @@ mod tests {
         let _enter = runtime.enter();
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
         let ctx = egui::Context::default();
         render_frames(&ctx, &mut app, 2);
         assert!(app.snapshot.torrents.is_empty());
@@ -1092,8 +1290,22 @@ mod tests {
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
         let ctx = egui::Context::default();
-        let wake = Some((ctx.clone(), runtime.handle().clone()));
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), wake);
+        // TorrentApp::new 的 wake=Some 分支在真实 GUI 中会创建托盘；无头测试直接验证后台唤醒任务，
+        // 不创建真实托盘图标。
+        spawn_wake_tasks(
+            client.snapshot_receiver(),
+            client.subscribe_events(),
+            ctx.clone(),
+            runtime.handle().clone(),
+        );
+        let mut app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        );
         render_frames(&ctx, &mut app, 2);
         drop(app);
     }
@@ -1104,7 +1316,7 @@ mod tests {
         let _enter = runtime.enter();
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
         // replace_snapshot_for_test 会置测试专用 freeze 标志，后台发布器后续 tick 不会覆盖注入的快照。
         let torrents: Vec<TorrentStatus> = (0..2000).map(make_torrent).collect();
         let ids: Vec<TorrentId> = torrents.iter().map(|status| status.id).collect();
@@ -1170,6 +1382,8 @@ mod tests {
             SessionConfig::default(),
             vec![strings::startup_open_error("disk unavailable")],
             None,
+            Vec::new(),
+            None,
         );
         assert_eq!(app.startup_errors.len(), 1);
         app.push_toast("ok toast".to_owned(), false);
@@ -1187,7 +1401,7 @@ mod tests {
         let _enter = runtime.enter();
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
         app.handle_event(SessionEvent::Completed {
             id: TorrentId(1),
             name: "movie".to_owned(),
@@ -1222,7 +1436,7 @@ mod tests {
         let _enter = runtime.enter();
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
 
         let (ok_tx, ok_rx) = oneshot::channel();
         let (err_tx, err_rx) = oneshot::channel();
@@ -1246,7 +1460,7 @@ mod tests {
         let _enter = runtime.enter();
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
         app.push_toast("old".to_owned(), false);
         app.push_toast("fresh".to_owned(), false);
         if let Some(old) = app.toasts.front_mut() {
@@ -1966,5 +2180,311 @@ mod tests {
         // 会话中不存在这两个 id：每个回执都是错误并逐条 toast，不产生成功汇总。
         assert_eq!(app.toasts.len(), 2);
         assert!(app.toasts.iter().all(|toast| toast.is_error));
+    }
+
+    fn viewport_input_with_close() -> egui::RawInput {
+        let mut viewport = egui::ViewportInfo::default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn collect_viewport_commands(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        mut run: impl FnMut(&mut egui::Ui),
+    ) -> Vec<egui::ViewportCommand> {
+        let output = ctx.run_ui(input, |ui| run(ui));
+        let commands = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    #[test]
+    fn startup_prefill_opens_add_dialog() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let magnet = "magnet:?xt=urn:btih:ABCDEF".to_owned();
+        let app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            vec![StartupInput::Magnet(magnet.clone())],
+            None,
+        );
+        assert!(app.add_dialog.open);
+        assert_eq!(app.add_dialog.text_source, magnet);
+        assert!(app.add_dialog.selected_file.is_none());
+        assert!(app.startup_queue.is_empty());
+    }
+
+    #[test]
+    fn torrent_startup_input_prefills_selected_file() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let file = std::path::PathBuf::from(r"C:\torrents\a.torrent");
+        let app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            vec![StartupInput::TorrentFile(file.clone())],
+            None,
+        );
+        assert!(app.add_dialog.open);
+        assert_eq!(app.add_dialog.selected_file.as_ref(), Some(&file));
+        assert!(app.add_dialog.text_source.is_empty());
+    }
+
+    #[test]
+    fn queued_startup_inputs_open_next_after_dialog_closes() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            vec![
+                StartupInput::Magnet("magnet:?xt=urn:btih:1".to_owned()),
+                StartupInput::Url("https://example.com/b.torrent".to_owned()),
+            ],
+            None,
+        );
+        assert!(app.add_dialog.open);
+        assert_eq!(app.startup_queue.len(), 1);
+
+        let ctx = egui::Context::default();
+        app.add_dialog.open = false;
+        render_frames(&ctx, &mut app, 1);
+        assert!(app.add_dialog.open);
+        assert_eq!(app.add_dialog.text_source, "https://example.com/b.torrent");
+        assert!(app.startup_queue.is_empty());
+    }
+
+    #[test]
+    fn forwarded_instance_args_restore_window_and_open_add_dialog() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(receiver),
+        );
+        let ctx = egui::Context::default();
+        sender
+            .send(vec!["magnet:?xt=urn:btih:FF".to_owned()])
+            .expect("send forwarded args");
+        let commands =
+            collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(app.add_dialog.open);
+        assert_eq!(app.add_dialog.text_source, "magnet:?xt=urn:btih:FF");
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
+        assert!(!app.hidden_to_tray);
+    }
+
+    #[test]
+    fn forwarded_empty_args_only_restore_window() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(receiver),
+        );
+        let ctx = egui::Context::default();
+        sender.send(Vec::new()).expect("send empty args");
+        let commands =
+            collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(!app.add_dialog.open);
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
+    }
+
+    #[test]
+    fn window_hide_decision_helpers() {
+        assert!(should_hide_on_close(true, false, true));
+        assert!(!should_hide_on_close(true, true, true));
+        assert!(!should_hide_on_close(true, false, false));
+        assert!(!should_hide_on_close(false, false, true));
+
+        assert!(should_hide_on_minimize(true, true, false, false));
+        assert!(!should_hide_on_minimize(true, true, true, false));
+        assert!(!should_hide_on_minimize(true, false, false, false));
+        assert!(!should_hide_on_minimize(true, true, false, true));
+        assert!(!should_hide_on_minimize(false, true, false, false));
+
+        assert!(should_hide_on_start(true, false));
+        assert!(!should_hide_on_start(true, true));
+        assert!(!should_hide_on_start(false, false));
+    }
+
+    #[test]
+    fn close_requested_with_close_to_tray_cancels_close_and_hides() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut settings = SessionConfig::default();
+        settings.close_to_tray = true;
+        let mut app = TorrentApp::new(client, settings, Vec::new(), None, Vec::new(), None);
+        let ctx = egui::Context::default();
+        let commands =
+            collect_viewport_commands(&ctx, viewport_input_with_close(), |ui| app.render(ui));
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(app.hidden_to_tray);
+    }
+
+    #[test]
+    fn tray_quit_sets_quitting_and_does_not_cancel_close() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut settings = SessionConfig::default();
+        settings.close_to_tray = true;
+        let mut app = TorrentApp::new(client, settings, Vec::new(), None, Vec::new(), None);
+        let ctx = egui::Context::default();
+        let quit_commands = collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| {
+            app.handle_tray_action(ui.ctx(), TrayAction::Quit);
+        });
+        assert!(app.quitting);
+        assert!(quit_commands.contains(&egui::ViewportCommand::Close));
+
+        let close_commands =
+            collect_viewport_commands(&ctx, viewport_input_with_close(), |ui| app.render(ui));
+        assert!(!close_commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!app.hidden_to_tray);
+    }
+
+    #[test]
+    fn start_minimized_hides_on_first_frame_without_startup_input() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut settings = SessionConfig::default();
+        settings.start_minimized = true;
+        let mut app = TorrentApp::new(client, settings, Vec::new(), None, Vec::new(), None);
+        let ctx = egui::Context::default();
+        let first = collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(first.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(app.initial_visibility_applied);
+        assert!(app.hidden_to_tray);
+
+        let second =
+            collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(!second.contains(&egui::ViewportCommand::Visible(false)));
+    }
+
+    #[test]
+    fn start_minimized_keeps_window_visible_when_startup_input_opens_dialog() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut settings = SessionConfig::default();
+        settings.start_minimized = true;
+        let mut app = TorrentApp::new(
+            client,
+            settings,
+            Vec::new(),
+            None,
+            vec![StartupInput::Magnet("magnet:?xt=urn:btih:1".to_owned())],
+            None,
+        );
+        let ctx = egui::Context::default();
+        let commands =
+            collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(app.add_dialog.open);
+        assert!(!app.hidden_to_tray);
+    }
+
+    #[test]
+    fn minimize_to_tray_hides_once_and_restore_is_not_rehidden() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        // 默认配置：minimize_to_tray = true，start_minimized = false。
+        let mut app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        );
+        let ctx = egui::Context::default();
+        let minimized_input = || {
+            let mut viewport = egui::ViewportInfo::default();
+            viewport.minimized = Some(true);
+            egui::RawInput {
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                ..Default::default()
+            }
+        };
+        let commands = collect_viewport_commands(&ctx, minimized_input(), |ui| app.render(ui));
+        assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(app.hidden_to_tray);
+
+        // 恢复窗口后视口仍报告最小化一帧：restore_pending 防止再次隐藏。
+        let restore_commands = collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| {
+            app.handle_tray_action(ui.ctx(), TrayAction::Show);
+        });
+        assert!(restore_commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(restore_commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(restore_commands.contains(&egui::ViewportCommand::Focus));
+        let commands = collect_viewport_commands(&ctx, minimized_input(), |ui| app.render(ui));
+        assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(!app.hidden_to_tray);
+        assert!(app.restore_pending);
+        let _ = collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(!app.restore_pending);
+    }
+
+    #[test]
+    fn settings_registry_notice_is_forwarded_to_toast() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        app.settings_dialog.notice = Some(("注册完成".to_owned(), false));
+        let ctx = egui::Context::default();
+        render_frames(&ctx, &mut app, 1);
+        assert!(app.settings_dialog.notice.is_none());
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.text == "注册完成" && !toast.is_error)
+        );
     }
 }

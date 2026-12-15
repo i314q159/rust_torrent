@@ -17,6 +17,8 @@ use crate::session::{
 };
 
 use super::format;
+use super::instance::StartupInput;
+use super::integration;
 use super::strings;
 
 /// 对话框内联校验/错误文字颜色。
@@ -38,6 +40,22 @@ pub struct UiNotice {
 pub struct AddPrefill {
     pub text: Option<String>,
     pub file: Option<PathBuf>,
+}
+
+impl AddPrefill {
+    /// 由启动参数/单实例转发的输入构造添加对话框预填内容。
+    pub fn from_startup_input(input: &StartupInput) -> Self {
+        match input {
+            StartupInput::Magnet(text) | StartupInput::Url(text) => Self {
+                text: Some(text.clone()),
+                file: None,
+            },
+            StartupInput::TorrentFile(path) => Self {
+                text: None,
+                file: Some(path.clone()),
+            },
+        }
+    }
 }
 
 /// 添加任务对话框状态。
@@ -692,12 +710,41 @@ impl SettingsDraft {
     }
 }
 
-/// 设置对话框状态（Task 8 将在此追加注册表确认状态与按钮）。
+/// 设置对话框中可请求写入的 Windows 注册表关联。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryAction {
+    TorrentAssociation,
+    MagnetProtocol,
+}
+
+impl RegistryAction {
+    /// 动作显示名（用于确认弹窗与结果通知）。
+    pub fn label(self) -> &'static str {
+        match self {
+            RegistryAction::TorrentAssociation => strings::REGISTRY_ACTION_TORRENT,
+            RegistryAction::MagnetProtocol => strings::REGISTRY_ACTION_MAGNET,
+        }
+    }
+
+    /// 确认弹窗中列出的目标注册表项与值。
+    pub fn target_lines(self, command: &str) -> Vec<String> {
+        match self {
+            RegistryAction::TorrentAssociation => strings::registry_torrent_target_lines(command),
+            RegistryAction::MagnetProtocol => strings::registry_magnet_target_lines(command),
+        }
+    }
+}
+
+/// 设置对话框状态。
 pub struct SettingsDialogState {
     pub open: bool,
     pub draft: SettingsDraft,
     pub error: Option<String>,
     pub pending_save: Option<oneshot::Receiver<Result<SessionConfig, SessionError>>>,
+    /// 待确认的注册表写入动作（`Some` 时显示确认弹窗；确认前绝不写注册表）。
+    pub registry_confirm: Option<RegistryAction>,
+    /// 注册表写入结果通知 `(文本, 是否错误)`，由 app 每帧取走并转为 toast。
+    pub notice: Option<(String, bool)>,
     /// 下载目录选择窗口（Task 8 扩展时可复用）。
     pub(crate) dir_dialog: FileDialog,
 }
@@ -729,6 +776,8 @@ impl SettingsDialogState {
             draft,
             error: None,
             pending_save: None,
+            registry_confirm: None,
+            notice: None,
             dir_dialog,
         }
     }
@@ -746,6 +795,7 @@ fn show_settings_sections(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
     dir_dialog: &mut FileDialog,
+    registry_click: &mut Option<RegistryAction>,
 ) {
     ui.strong(strings::SETTINGS_SECTION_CONNECTION);
     egui::Grid::new("settings_connection_grid")
@@ -815,6 +865,18 @@ fn show_settings_sections(
         strings::SETTINGS_MINIMIZE_TO_TRAY,
     );
     ui.checkbox(&mut draft.close_to_tray, strings::SETTINGS_CLOSE_TO_TRAY);
+
+    ui.add_space(10.0);
+    ui.strong(strings::SETTINGS_SECTION_ASSOCIATION);
+    ui.label(strings::SETTINGS_ASSOCIATION_HINT);
+    ui.horizontal(|ui| {
+        if ui.button(strings::REGISTRY_BUTTON_TORRENT).clicked() {
+            *registry_click = Some(RegistryAction::TorrentAssociation);
+        }
+        if ui.button(strings::REGISTRY_BUTTON_MAGNET).clicked() {
+            *registry_click = Some(RegistryAction::MagnetProtocol);
+        }
+    });
 }
 
 /// 校验草稿并提交保存；校验或发送失败同时写入内联错误与通知（toast）。
@@ -868,6 +930,7 @@ pub fn show_settings_dialog(
             Ok(Ok(effective)) => {
                 state.open = false;
                 state.error = None;
+                state.registry_confirm = None;
                 state.dir_dialog = FileDialog::new();
                 notices.push(UiNotice {
                     text: strings::SETTINGS_SAVED.to_owned(),
@@ -895,12 +958,14 @@ pub fn show_settings_dialog(
         }
     }
     if saved.is_some() || !state.open {
+        state.registry_confirm = None;
         return saved;
     }
 
     let mut open = true;
     let mut save_clicked = false;
     let mut cancel_clicked = false;
+    let mut registry_click: Option<RegistryAction> = None;
     let _ = egui::Window::new(strings::SETTINGS_DIALOG_TITLE)
         .open(&mut open)
         .collapsible(false)
@@ -919,8 +984,7 @@ pub fn show_settings_dialog(
                 .auto_shrink([false, true])
                 .max_height(460.0)
                 .show(ui, |ui| {
-                    show_settings_sections(ui, draft, dir_dialog);
-                    // Task 8：在此追加注册表确认状态与按钮。
+                    show_settings_sections(ui, draft, dir_dialog, &mut registry_click);
                 });
             if let Some(message) = error.as_ref() {
                 ui.add_space(4.0);
@@ -952,8 +1016,12 @@ pub fn show_settings_dialog(
     if cancel_clicked || !open {
         state.open = false;
         state.error = None;
+        state.registry_confirm = None;
         state.dir_dialog = FileDialog::new();
         return None;
+    }
+    if let Some(action) = registry_click {
+        state.registry_confirm = Some(action);
     }
     if save_clicked {
         submit_settings(state, client, settings, notices);
@@ -964,7 +1032,78 @@ pub fn show_settings_dialog(
         state.draft.download_dir = dir.display().to_string();
         state.error = None;
     }
+    show_registry_confirm(ctx, state);
     saved
+}
+
+/// 渲染注册表写入确认弹窗：只有用户点击“确认写入”才调用对应注册函数。
+/// 确认结果写入 state.notice 并清除 state.registry_confirm，由 app 取走并转为 toast。
+fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
+    let Some(action) = state.registry_confirm else {
+        return;
+    };
+    let exe = integration::current_exe_path();
+    let command_line = match &exe {
+        Ok(path) => integration::open_command_value(path),
+        Err(_) => strings::EMPTY_VALUE.to_owned(),
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    let _ = egui::Window::new(strings::REGISTRY_CONFIRM_TITLE)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.label(strings::REGISTRY_CONFIRM_INTRO);
+            ui.add_space(6.0);
+            ui.strong(action.label());
+            ui.label(strings::REGISTRY_CONFIRM_TARGETS_LABEL);
+            for line in action.target_lines(&command_line) {
+                ui.monospace(line);
+            }
+            ui.add_space(6.0);
+            ui.strong(strings::REGISTRY_CONFIRM_COMMAND_LABEL);
+            match &exe {
+                Ok(path) => {
+                    ui.monospace(integration::open_command_value(path));
+                }
+                Err(err) => {
+                    ui.colored_label(ERROR_TEXT, err.as_str());
+                }
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(strings::REGISTRY_CONFIRM_BUTTON).clicked() {
+                    confirm = true;
+                }
+                if ui.button(strings::DIALOG_CANCEL).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if cancel {
+        state.registry_confirm = None;
+        return;
+    }
+    if confirm {
+        let result = match (&exe, action) {
+            (Ok(path), RegistryAction::TorrentAssociation) => {
+                integration::register_torrent_association(path)
+            }
+            (Ok(path), RegistryAction::MagnetProtocol) => {
+                integration::register_magnet_protocol(path)
+            }
+            (Err(err), _) => Err(err.clone()),
+        };
+        state.notice = Some(match result {
+            Ok(()) => (strings::registry_success(action.label()), false),
+            Err(err) => (strings::registry_failed(&err), true),
+        });
+        state.registry_confirm = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1768,5 +1907,98 @@ mod tests {
             run_modal_frame(&ctx, &mut empty, Vec::new()),
             Some(DeleteConfirmOutcome::Cancel)
         );
+    }
+
+    #[test]
+    fn add_prefill_from_startup_input_maps_text_and_file() {
+        assert_eq!(
+            AddPrefill::from_startup_input(&StartupInput::Magnet("magnet:?xt=1".to_owned())),
+            AddPrefill {
+                text: Some("magnet:?xt=1".to_owned()),
+                file: None,
+            }
+        );
+        assert_eq!(
+            AddPrefill::from_startup_input(&StartupInput::Url("https://example.com/a".to_owned())),
+            AddPrefill {
+                text: Some("https://example.com/a".to_owned()),
+                file: None,
+            }
+        );
+        assert_eq!(
+            AddPrefill::from_startup_input(&StartupInput::TorrentFile(PathBuf::from(
+                r"C:\torrents\a.torrent"
+            ))),
+            AddPrefill {
+                text: None,
+                file: Some(PathBuf::from(r"C:\torrents\a.torrent")),
+            }
+        );
+    }
+
+    #[test]
+    fn registry_actions_list_target_keys_and_open_command() {
+        let command = r#""C:\Program Files\rust_torrent\rust_torrent.exe" "%1""#;
+        let torrent_lines = RegistryAction::TorrentAssociation.target_lines(command);
+        assert!(torrent_lines.iter().any(|line| {
+            line.contains(r"HKCU\Software\Classes\.torrent")
+                && line.contains(strings::REGISTRY_TORRENT_PROG_ID)
+        }));
+        assert!(torrent_lines.iter().any(|line| {
+            line.contains(strings::REGISTRY_TORRENT_DESC)
+                && line.contains(strings::REGISTRY_TORRENT_PROG_ID)
+        }));
+        assert!(torrent_lines.iter().any(|line| {
+            line.contains(r"rust_torrent.torrent\shell\open\command") && line.contains(command)
+        }));
+
+        let magnet_lines = RegistryAction::MagnetProtocol.target_lines(command);
+        assert!(magnet_lines.iter().any(|line| {
+            line.contains(r"HKCU\Software\Classes\magnet = ")
+                && line.contains(strings::REGISTRY_MAGNET_DESC)
+        }));
+        assert!(
+            magnet_lines
+                .iter()
+                .any(|line| line.contains(r#"magnet\URL Protocol = """#))
+        );
+        assert!(magnet_lines.iter().any(|line| {
+            line.contains(r"magnet\shell\open\command") && line.contains(command)
+        }));
+        assert_eq!(
+            RegistryAction::TorrentAssociation.label(),
+            strings::REGISTRY_ACTION_TORRENT
+        );
+        assert_eq!(
+            RegistryAction::MagnetProtocol.label(),
+            strings::REGISTRY_ACTION_MAGNET
+        );
+    }
+
+    #[test]
+    fn registry_confirm_modal_renders_without_executing_registration() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.registry_confirm = Some(RegistryAction::MagnetProtocol);
+        let mut notices = Vec::new();
+        let ctx = egui::Context::default();
+        let saved = show_settings_dialog(&ctx, &mut state, &client, &config, &mut notices);
+        assert!(saved.is_none());
+        // 无指针点击：确认弹窗仅渲染，不写注册表、不产生通知。
+        assert_eq!(state.registry_confirm, Some(RegistryAction::MagnetProtocol));
+        assert!(state.notice.is_none());
+        assert!(notices.is_empty());
+        assert!(state.open);
+    }
+
+    #[test]
+    fn reopen_clears_pending_registry_confirm_and_notice() {
+        let mut state = SettingsDialogState::from_config(&SessionConfig::default());
+        state.registry_confirm = Some(RegistryAction::TorrentAssociation);
+        state.notice = Some((strings::REGISTRY_ACTION_TORRENT.to_owned(), false));
+        state.reopen(&SessionConfig::default());
+        assert!(state.registry_confirm.is_none());
+        assert!(state.notice.is_none());
     }
 }

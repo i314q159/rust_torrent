@@ -7,10 +7,13 @@ pub mod details;
 pub mod dialogs;
 pub mod format;
 pub mod icon;
+pub mod instance;
+pub mod integration;
 pub mod paths;
 pub mod state;
 pub mod strings;
 pub mod table;
+pub mod tray;
 
 use std::sync::Arc;
 
@@ -20,10 +23,23 @@ use tokio::runtime::Builder;
 
 use crate::session::{Session, SessionClient, SessionConfig};
 
-/// 启动桌面界面：解析数据目录、创建 tokio 运行时、打开（或回退新建）会话，
-/// 并以 glow 渲染器运行 eframe 原生窗口。
+/// 启动桌面界面：解析数据目录、单实例获取/参数转发、创建 tokio 运行时、
+/// 打开（或回退新建）会话，并以 glow 渲染器运行 eframe 原生窗口。
+///
+/// 次实例将命令行参数转发给已运行的主实例后直接退出；主实例解析启动参数
+/// （磁力链接/URL/.torrent 文件）交给应用预填添加对话框，并创建系统托盘图标，
+/// 支持最小化/关闭到托盘与从托盘恢复窗口。
 pub fn run() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let data_dir = paths::data_dir();
+    let app_id = "rust_torrent-single-instance-v1";
+    let (guard, receiver) = match instance::acquire(app_id, &data_dir, &args)
+        .map_err(|err| anyhow!("{err}"))?
+    {
+        instance::InstanceOutcome::Forwarded => return Ok(()),
+        instance::InstanceOutcome::Primary { guard, receiver } => (guard, receiver),
+    };
+    let startup_inputs = instance::parse_startup_args(&args);
     let runtime = Builder::new_multi_thread().enable_all().build()?;
 
     let (client, settings, startup_errors, handle) = {
@@ -60,8 +76,14 @@ pub fn run() -> anyhow::Result<()> {
                 settings,
                 startup_errors,
                 Some((cc.egui_ctx.clone(), handle)),
+                startup_inputs,
+                Some(receiver),
             )))
         }),
     )
-    .map_err(|err| anyhow!("{err}"))
+    .map_err(|err| anyhow!("{err}"))?;
+    // 主实例守卫存活到 eframe 退出之后：期间保持单实例锁并监听转发参数，
+    // 退出时 Drop 停止监听线程并删除端口文件。
+    drop(guard);
+    Ok(())
 }

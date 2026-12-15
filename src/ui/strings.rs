@@ -366,3 +366,78 @@ pub fn file_progress(downloaded: &str, downloaded_bytes: u64, total_bytes: u64) 
 pub fn pieces_summary(completed: usize, total: usize) -> String {
     format!("已完成 {completed} / {total} 分片")
 }
+
+// ---- 系统关联注册（任务 8 使用） ----
+pub const WINDOWS_ONLY: &str = "仅支持 Windows";
+pub const SETTINGS_SECTION_ASSOCIATION: &str = "系统关联";
+pub const SETTINGS_ASSOCIATION_HINT: &str =
+    "将当前程序注册为 .torrent 文件与 magnet: 链接的默认打开方式（仅写入当前用户注册表，确认后才会写入）。";
+pub const REGISTRY_BUTTON_TORRENT: &str = "关联 .torrent 文件";
+pub const REGISTRY_BUTTON_MAGNET: &str = "注册 magnet: 协议";
+pub const REGISTRY_CONFIRM_TITLE: &str = "确认写入注册表";
+pub const REGISTRY_CONFIRM_INTRO: &str =
+    "即将写入当前用户注册表 HKCU\\Software\\Classes，不会修改系统级设置或其他用户配置。";
+pub const REGISTRY_CONFIRM_TARGETS_LABEL: &str = "将写入以下注册表项与值：";
+pub const REGISTRY_CONFIRM_COMMAND_LABEL: &str = "写入的打开命令：";
+pub const REGISTRY_CONFIRM_BUTTON: &str = "确认写入";
+pub const REGISTRY_ACTION_TORRENT: &str = ".torrent 文件关联";
+pub const REGISTRY_ACTION_MAGNET: &str = "magnet: 协议";
+pub const REGISTRY_CLASSES_KEY: &str = r"Software\Classes";
+pub const REGISTRY_CLASSES_DISPLAY: &str = r"HKCU\Software\Classes";
+pub const REGISTRY_TORRENT_EXT: &str = ".torrent";
+pub const REGISTRY_TORRENT_PROG_ID: &str = "rust_torrent.torrent";
+pub const REGISTRY_TORRENT_DESC: &str = "BitTorrent 种子文件";
+pub const REGISTRY_TORRENT_COMMAND_SUBKEY: &str = r"rust_torrent.torrent\shell\open\command";
+pub const REGISTRY_MAGNET_KEY: &str = "magnet";
+pub const REGISTRY_MAGNET_DESC: &str = "URL:BitTorrent Magnet Link";
+pub const REGISTRY_URL_PROTOCOL_VALUE: &str = "URL Protocol";
+pub const REGISTRY_MAGNET_COMMAND_SUBKEY: &str = r"magnet\shell\open\command";
+
+/// 创建托盘图标失败提示（加入启动错误横幅）。
+pub fn tray_create_failed(detail: &str) -> String {
+    format!("创建托盘图标失败: {detail}")
+}
+
+/// 获取当前可执行文件路径失败提示。
+pub fn current_exe_error(detail: &str) -> String {
+    format!("无法获取当前程序路径: {detail}")
+}
+
+/// 注册表写入失败提示（附目标键路径与系统错误）。
+pub fn registry_write_error(target: &str, detail: &str) -> String {
+    format!("写入注册表失败（{target}）: {detail}")
+}
+
+/// 注册表写入成功提示。
+pub fn registry_success(action: &str) -> String {
+    format!("已写入注册表: {action}")
+}
+
+/// 注册请求整体失败提示。
+pub fn registry_failed(detail: &str) -> String {
+    format!("注册失败: {detail}")
+}
+
+/// 确认弹窗中 .torrent 关联将写入的注册表项与值。
+pub fn registry_torrent_target_lines(command: &str) -> Vec<String> {
+    vec![
+        format!(
+            "HKCU\\Software\\Classes\\.torrent = {REGISTRY_TORRENT_PROG_ID}"
+        ),
+        format!(
+            "HKCU\\Software\\Classes\\{REGISTRY_TORRENT_PROG_ID} = {REGISTRY_TORRENT_DESC}"
+        ),
+        format!(
+            "HKCU\\Software\\Classes\\{REGISTRY_TORRENT_PROG_ID}\\shell\\open\\command = {command}"
+        ),
+    ]
+}
+
+/// 确认弹窗中 magnet: 协议将写入的注册表项与值。
+pub fn registry_magnet_target_lines(command: &str) -> Vec<String> {
+    vec![
+        format!("HKCU\\Software\\Classes\\magnet = {REGISTRY_MAGNET_DESC}"),
+        "HKCU\\Software\\Classes\\magnet\\URL Protocol = \"\"".to_owned(),
+        format!("HKCU\\Software\\Classes\\magnet\\shell\\open\\command = {command}"),
+    ]
+}
