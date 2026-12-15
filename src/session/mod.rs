@@ -206,7 +206,9 @@ fn transition_events(old: Option<&TorrentStatus>, new: &TorrentStatus) -> Vec<Se
         return Vec::new();
     }
     let mut events = Vec::new();
-    if old.state != TorrentState::Completed && new.state == TorrentState::Completed {
+    // 仅真正从下载态完成时广播 Completed：避免 Completed -> Paused/Queued -> Completed
+    // （恢复做种或重新进入做种）重复通知；优先级变更后重新下载仍会经过 Downloading -> Completed。
+    if old.state == TorrentState::Downloading && new.state == TorrentState::Completed {
         events.push(SessionEvent::Completed {
             id: new.id,
             name: new.name.clone(),
@@ -268,6 +270,15 @@ impl SessionInner {
             events
         };
         self.emit_events(events);
+    }
+
+    /// 当前任务代际是否仍对应 `id`；用于在写入共享详情前忽略已中止旧任务的滞后更新。
+    /// 仅锁 `generations`，调用方不得持有其他 Session 锁。
+    pub(super) fn is_current_generation(&self, id: TorrentId, generation: u64) -> bool {
+        self.generations
+            .lock()
+            .map(|generations| generations.get(&id).copied() == Some(generation))
+            .unwrap_or(false)
     }
 
     pub(super) fn config(&self) -> SessionConfig {
@@ -1267,12 +1278,21 @@ impl Session {
         Ok(())
     }
 
+    /// 返回任务状态，并叠加 `rate_tracker` 中最近一次采样的下载/上传速率（不更新时间样本）。
     pub fn status(&self, id: TorrentId) -> Option<TorrentStatus> {
-        self.inner
+        let mut status = self
+            .inner
             .statuses
             .lock()
             .ok()
-            .and_then(|statuses| statuses.get(&id).cloned())
+            .and_then(|statuses| statuses.get(&id).cloned())?;
+        if let Ok(tracker) = self.inner.rate_tracker.lock() {
+            if let Some(state) = tracker.get(&id) {
+                status.download_rate = state.download_rate;
+                status.upload_rate = state.upload_rate;
+            }
+        }
+        Some(status)
     }
 
     /// 同步返回当前状态与最近一次采样的速率（不更新 `rate_tracker` 时间样本，

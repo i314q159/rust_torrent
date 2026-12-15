@@ -117,7 +117,7 @@ pub(super) async fn run_magnet(
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
 ) {
-    let setup = match prepare_magnet(id, &magnet, &save_path, &shared, &details).await {
+    let setup = match prepare_magnet(id, &magnet, &save_path, &shared, generation, &details).await {
         Ok(setup) => setup,
         Err(message) => {
             shared.fail_torrent(generation, id, message);
@@ -157,7 +157,18 @@ fn tracker_error_message(error: &dyn std::fmt::Display) -> String {
 }
 
 /// 更新详情中对应 tracker URL 的通告消息；仅持锁做内存更新，不跨 await。
-fn update_tracker_message(details: &Mutex<TorrentDetails>, url: &str, message: String) {
+/// 代际已过期的旧任务不得覆盖新任务的详情。
+fn update_tracker_message(
+    shared: &SessionInner,
+    id: TorrentId,
+    generation: u64,
+    details: &Mutex<TorrentDetails>,
+    url: &str,
+    message: String,
+) {
+    if !shared.is_current_generation(id, generation) {
+        return;
+    }
     if let Ok(mut details) = details.lock() {
         for tracker in &mut details.trackers {
             if tracker.url == url {
@@ -172,9 +183,11 @@ async fn prepare_magnet(
     magnet: &MagnetLink,
     save_path: &PathBuf,
     shared: &Arc<SessionInner>,
+    generation: u64,
     details: &Arc<Mutex<TorrentDetails>>,
 ) -> Result<MagnetSetup, String> {
-    let peer_addresses = discover_magnet_peers(magnet, shared, details).await?;
+    let peer_addresses =
+        discover_magnet_peers(magnet, shared, id, generation, details).await?;
     let config = shared.config();
     let max_peers = config.max_connections.clamp(1, ABSOLUTE_MAX_PEERS);
     let info_bytes = fetch_metadata(
@@ -202,6 +215,8 @@ async fn prepare_magnet(
 async fn discover_magnet_peers(
     magnet: &MagnetLink,
     shared: &SessionInner,
+    id: TorrentId,
+    generation: u64,
     details: &Mutex<TorrentDetails>,
 ) -> Result<Vec<SocketAddr>, String> {
     if magnet.trackers.is_empty() {
@@ -223,17 +238,27 @@ async fn discover_magnet_peers(
             Ok(response) => {
                 if !response.peers.is_empty() {
                     update_tracker_message(
+                        shared,
+                        id,
+                        generation,
                         details,
                         url,
                         tracker_ok_message(response.peers.len()),
                     );
                     return Ok(response.peers);
                 }
-                update_tracker_message(details, url, tracker_ok_message(0));
+                update_tracker_message(shared, id, generation, details, url, tracker_ok_message(0));
                 last_error = Some(format!("{url}: tracker returned no peers"));
             }
             Err(err) => {
-                update_tracker_message(details, url, tracker_error_message(&err));
+                update_tracker_message(
+                    shared,
+                    id,
+                    generation,
+                    details,
+                    url,
+                    tracker_error_message(&err),
+                );
                 last_error = Some(format!("{url}: {err}"));
             }
         }
@@ -733,12 +758,14 @@ async fn run_torrent_inner(
             priorities.get(*index).copied().unwrap_or_default() != FilePriority::Skip
         })
         .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
-    if let Ok(mut details) = details.lock() {
-        details.pieces_owned = verified_owned.clone();
-        for (index, file) in details.files.iter_mut().enumerate() {
-            file.downloaded = file_downloaded.get(index).copied().unwrap_or(0);
-            if let Some(priority) = priorities.get(index) {
-                file.priority = *priority;
+    if shared.is_current_generation(id, generation) {
+        if let Ok(mut details) = details.lock() {
+            details.pieces_owned = verified_owned.clone();
+            for (index, file) in details.files.iter_mut().enumerate() {
+                file.downloaded = file_downloaded.get(index).copied().unwrap_or(0);
+                if let Some(priority) = priorities.get(index) {
+                    file.priority = *priority;
+                }
             }
         }
     }
@@ -820,6 +847,8 @@ async fn discover_peers(
     meta: &TorrentMeta,
     shared: &SessionInner,
     progress: &Progress,
+    id: TorrentId,
+    generation: u64,
     details: &Mutex<TorrentDetails>,
 ) -> Result<Vec<SocketAddr>, String> {
     if meta.trackers.is_empty() {
@@ -840,17 +869,27 @@ async fn discover_peers(
             Ok(response) => {
                 if !response.peers.is_empty() {
                     update_tracker_message(
+                        shared,
+                        id,
+                        generation,
                         details,
                         url,
                         tracker_ok_message(response.peers.len()),
                     );
                     return Ok(response.peers);
                 }
-                update_tracker_message(details, url, tracker_ok_message(0));
+                update_tracker_message(shared, id, generation, details, url, tracker_ok_message(0));
                 last_error = Some(format!("{url}: tracker returned no peers"));
             }
             Err(err) => {
-                update_tracker_message(details, url, tracker_error_message(&err));
+                update_tracker_message(
+                    shared,
+                    id,
+                    generation,
+                    details,
+                    url,
+                    tracker_error_message(&err),
+                );
                 last_error = Some(format!("{url}: {err}"));
             }
         }
@@ -876,7 +915,8 @@ async fn download(
     seed_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
     let seeding_only = picker.is_complete();
-    let peer_addresses = match discover_peers(meta, shared, &progress, &details).await {
+    let peer_addresses =
+        match discover_peers(meta, shared, &progress, id, generation, &details).await {
         Ok(addresses) => addresses,
         Err(message) => {
             if seeding_only {
@@ -1067,8 +1107,10 @@ impl Downloader<'_> {
         peer_details.sort_by_key(|peer| peer.addr);
         self.progress.connected_peers = self.peers.len();
         self.progress.connected_seeds = peer_details.iter().filter(|peer| peer.is_seed).count();
-        if let Ok(mut details) = self.details.lock() {
-            details.peers = peer_details;
+        if self.shared.is_current_generation(self.id, self.generation) {
+            if let Ok(mut details) = self.details.lock() {
+                details.peers = peer_details;
+            }
         }
     }
 
@@ -1500,15 +1542,18 @@ impl Downloader<'_> {
                     if verified {
                         if self.picker.mark_piece_owned(piece) {
                             let overlaps = files_for_piece(self.meta, piece);
-                            if let Ok(mut details) = self.details.lock() {
-                                if let Some(owned) = details.pieces_owned.get_mut(piece as usize)
-                                {
-                                    *owned = true;
-                                }
-                                for (index, overlap) in overlaps.iter().copied() {
-                                    if let Some(file) = details.files.get_mut(index) {
-                                        file.downloaded =
-                                            file.downloaded.saturating_add(overlap);
+                            if self.shared.is_current_generation(self.id, self.generation) {
+                                if let Ok(mut details) = self.details.lock() {
+                                    if let Some(owned) =
+                                        details.pieces_owned.get_mut(piece as usize)
+                                    {
+                                        *owned = true;
+                                    }
+                                    for (index, overlap) in overlaps.iter().copied() {
+                                        if let Some(file) = details.files.get_mut(index) {
+                                            file.downloaded =
+                                                file.downloaded.saturating_add(overlap);
+                                        }
                                     }
                                 }
                             }

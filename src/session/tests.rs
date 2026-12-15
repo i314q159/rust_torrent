@@ -984,3 +984,136 @@ async fn duplicate_failed_status_writes_emit_single_error_event() {
     assert!(events.try_recv().is_err());
     let _ = std::fs::remove_dir_all(&save_dir);
 }
+
+#[tokio::test]
+async fn completed_event_only_emitted_on_downloading_to_completed() {
+    let save_dir = temp_dir("completed_event_rule");
+    let session = Session::new(SessionConfig::default());
+    let id = session
+        .add_torrent_with_options(
+            sample_meta(),
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let mut events = session.subscribe_events();
+    let generation = 31;
+    session.inner.generations.lock().unwrap().insert(id, generation);
+
+    let mut status = session.status(id).unwrap();
+    status.state = TorrentState::Downloading;
+    session.inner.set_status_for(generation, status.clone());
+    status.state = TorrentState::Completed;
+    session.inner.set_status_for(generation, status.clone());
+    match events.try_recv() {
+        Ok(SessionEvent::Completed { id: event_id, name }) => {
+            assert_eq!(event_id, id);
+            assert_eq!(name, "a.bin");
+        }
+        other => panic!("Downloading -> Completed must emit Completed, got {other:?}"),
+    }
+
+    // Completed -> Paused -> Queued -> Completed（seeding-only 恢复）不重复产生 Completed。
+    session.pause_torrent(id).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+    let mut resumed = session.status(id).unwrap();
+    resumed.state = TorrentState::Queued;
+    session.inner.set_status(resumed.clone());
+    resumed.state = TorrentState::Completed;
+    session.inner.set_status(resumed);
+    assert!(
+        events.try_recv().is_err(),
+        "resuming a seeding-only torrent must not emit Completed again"
+    );
+
+    // 优先级变更导致重新下载（Queued -> Downloading -> Completed）仍应产生新的 Completed。
+    let mut redownload = session.status(id).unwrap();
+    redownload.state = TorrentState::Queued;
+    session.inner.set_status(redownload.clone());
+    redownload.state = TorrentState::Downloading;
+    session.inner.set_status(redownload);
+    assert!(
+        events.try_recv().is_err(),
+        "Queued -> Downloading must not emit events"
+    );
+    let mut finished = session.status(id).unwrap();
+    finished.state = TorrentState::Completed;
+    session.inner.set_status(finished);
+    assert!(
+        matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Completed { id: event_id, .. }) if event_id == id
+        ),
+        "a fresh download completing again must emit Completed"
+    );
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn status_and_snapshot_overlay_latest_sampled_rates() {
+    let save_dir = temp_dir("status_rates");
+    let session = Session::new(SessionConfig::default());
+    let id = session
+        .add_torrent_with_options(
+            sample_meta(),
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let _baseline = session.inner.sample_snapshot();
+    assert_eq!(session.status(id).unwrap().download_rate, 0);
+
+    let mut status = session.status(id).unwrap();
+    status.downloaded = 4096;
+    status.uploaded = 1024;
+    session.inner.set_status(status);
+    std::thread::sleep(Duration::from_millis(20));
+    let sampled = session.inner.sample_snapshot();
+    let sampled_status = sampled
+        .torrents
+        .iter()
+        .find(|status| status.id == id)
+        .expect("sampled status");
+    assert!(sampled_status.download_rate > 0, "{sampled_status:?}");
+    assert!(sampled_status.upload_rate > 0, "{sampled_status:?}");
+
+    let status = session.status(id).unwrap();
+    assert_eq!(status.download_rate, sampled_status.download_rate);
+    assert_eq!(status.upload_rate, sampled_status.upload_rate);
+    let snapshot = session.snapshot();
+    assert_eq!(
+        snapshot.torrents[0].download_rate,
+        sampled_status.download_rate
+    );
+    assert_eq!(snapshot.torrents[0].upload_rate, sampled_status.upload_rate);
+
+    // status()/snapshot() 不更新样本时间：无新增字节时下一次采样速率归零。
+    let idle = session.inner.sample_snapshot();
+    let idle_status = idle
+        .torrents
+        .iter()
+        .find(|status| status.id == id)
+        .expect("idle sampled status");
+    assert_eq!(idle_status.download_rate, 0);
+    assert_eq!(idle_status.upload_rate, 0);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn is_current_generation_matches_only_current_generation() {
+    let session = Session::new(SessionConfig::default());
+    let id = TorrentId(5);
+    assert!(!session.inner.is_current_generation(id, 1));
+    session.inner.generations.lock().unwrap().insert(id, 7);
+    assert!(session.inner.is_current_generation(id, 7));
+    assert!(!session.inner.is_current_generation(id, 8));
+    assert!(!session.inner.is_current_generation(TorrentId(6), 7));
+    session.inner.generations.lock().unwrap().remove(&id);
+    assert!(!session.inner.is_current_generation(id, 7));
+}

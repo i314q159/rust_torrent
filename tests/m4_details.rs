@@ -53,25 +53,36 @@ async fn snapshot_watch_details_and_events_track_download() {
         .add_torrent(meta, dir.path.clone())
         .unwrap();
 
-    let mut saw_rate = false;
+    let mut max_download_rate = 0u64;
+    let mut samples_seen = 0usize;
     let mut saw_seed = false;
     let mut completed_status = None;
+    let mut last_status = None;
+    let mut watch_error: Option<String> = None;
     let collected = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match tokio::time::timeout(Duration::from_secs(2), snapshots.changed()).await {
                 Ok(Ok(())) => {}
-                _ => break,
+                Ok(Err(err)) => {
+                    watch_error = Some(format!("snapshot watch closed: {err}"));
+                    break;
+                }
+                Err(_) => {
+                    watch_error =
+                        Some("timed out after 2s waiting for next snapshot tick".to_owned());
+                    break;
+                }
             }
             let snapshot = Arc::clone(&snapshots.borrow_and_update());
             let Some(status) = snapshot.torrents.iter().find(|status| status.id == id) else {
                 continue;
             };
-            if status.download_rate > 0 {
-                saw_rate = true;
-            }
+            samples_seen += 1;
+            max_download_rate = max_download_rate.max(status.download_rate);
             if status.connected_seeds == 1 {
                 saw_seed = true;
             }
+            last_status = Some(status.clone());
             if status.state == TorrentState::Completed {
                 completed_status = Some(status.clone());
                 break;
@@ -81,12 +92,16 @@ async fn snapshot_watch_details_and_events_track_download() {
     .await;
     assert!(
         collected.is_ok(),
-        "download did not complete within timeout: {completed_status:?}"
+        "download did not reach Completed within 15s (samples={samples_seen}, max_download_rate={max_download_rate}, saw_seed={saw_seed}, watch_error={watch_error:?}, last_status={last_status:?})"
     );
-    let final_status = completed_status.expect("expected a Completed snapshot");
+    let final_status = completed_status.unwrap_or_else(|| {
+        panic!(
+            "snapshot loop ended without a Completed status (watch_error={watch_error:?}, samples={samples_seen}, last_status={last_status:?})"
+        )
+    });
     assert!(
-        saw_rate,
-        "expected at least one snapshot with download_rate > 0"
+        max_download_rate > 0,
+        "expected at least one snapshot with download_rate > 0 (samples={samples_seen}, max_download_rate={max_download_rate}, last_status={last_status:?})"
     );
     assert_eq!(final_status.total_length, total_length);
     assert_eq!(final_status.selected_length, total_length);
@@ -97,7 +112,7 @@ async fn snapshot_watch_details_and_events_track_download() {
     assert_eq!(final_status.downloaded, total_length);
     assert!(
         saw_seed || final_status.connected_seeds == 1,
-        "expected connected_seeds == 1 in at least one snapshot"
+        "expected connected_seeds == 1 in at least one snapshot (samples={samples_seen}, saw_seed={saw_seed}, final_status={final_status:?})"
     );
 
     let mut received_events = Vec::new();
@@ -163,25 +178,39 @@ async fn snapshot_watch_details_and_events_track_download() {
         details.trackers
     );
 
+    // seeder 连接在下载完成后仍保持，轮询 details.peers 直到出现完整 seed peer。
     let peer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut peers = details.peers.clone();
-    while peers.is_empty() && tokio::time::Instant::now() < peer_deadline {
+    loop {
+        if peers
+            .iter()
+            .any(|peer| peer.is_seed && peer.pieces_have == total_pieces)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < peer_deadline,
+            "expected a connected seed peer with is_seed == true and pieces_have == total_pieces == {total_pieces}; last peers: {peers:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
         if let Some(latest) = session.torrent_details(id) {
             peers = latest.peers;
         }
     }
     for peer in &peers {
-        assert_eq!(peer.total_pieces, total_pieces);
-    }
-    if !peers.is_empty() {
-        assert!(
-            peers
-                .iter()
-                .any(|peer| peer.is_seed && peer.pieces_have == total_pieces),
-            "expected a full seed peer in {peers:?}"
+        assert_eq!(
+            peer.total_pieces, total_pieces,
+            "peer total_pieces mismatch: {peer:?}"
         );
     }
+    let seed_peer = peers
+        .iter()
+        .find(|peer| peer.is_seed && peer.pieces_have == total_pieces)
+        .expect("expected a full seed peer in details.peers");
+    assert_eq!(
+        seed_peer.pieces_have, total_pieces,
+        "seed peer must report all pieces: {seed_peer:?}"
+    );
 
     drop(session);
     seeder_task.abort();
@@ -348,4 +377,89 @@ async fn failed_torrent_emits_error_event() {
     );
 
     drop(session);
+}
+
+#[tokio::test]
+async fn resuming_completed_torrent_does_not_emit_duplicate_completed() {
+    let data = make_bytes(16_384, 251, 9);
+    let placeholder = common::single_file_torrent(
+        "seeded.bin",
+        &data,
+        16_384,
+        "http://127.0.0.1:1/announce",
+    );
+    let (seeder_addr, seeder_task) = common::spawn_seeder(placeholder, data.clone()).await;
+    let (tracker_addr, _tracker_requests, tracker_task) =
+        common::spawn_http_tracker(vec![seeder_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::single_file_torrent("seeded.bin", &data, 16_384, &tracker_url);
+
+    let data_dir = common::TempDir::new();
+    let save_dir = common::TempDir::new();
+    let session = Session::open(&data_dir.path).unwrap();
+    let mut events = session.subscribe_events();
+    let id = session.add_torrent(meta, save_dir.path.clone()).unwrap();
+    session
+        .wait_for_completion(id, Duration::from_secs(15))
+        .await
+        .unwrap();
+
+    let first_completed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Ok(SessionEvent::Completed { id: event_id, .. }) if event_id == id => {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        first_completed.ok(),
+        Some(true),
+        "first download completion must emit Completed"
+    );
+
+    session.pause_torrent(id).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+    session.resume_torrent(id).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = session.status(id) {
+            if status.state == TorrentState::Completed {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "resumed seeding-only torrent did not return to Completed within 10s (status={:?})",
+            session.status(id)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let duplicate = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match events.recv().await {
+                Ok(SessionEvent::Completed { id: event_id, .. }) if event_id == id => {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "resuming a completed torrent must not emit Completed again: {duplicate:?}"
+    );
+
+    drop(session);
+    seeder_task.abort();
+    tracker_task.abort();
 }
