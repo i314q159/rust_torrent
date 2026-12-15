@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use percent_encoding::percent_decode_str;
 
 use super::{InfoHash, MetainfoError};
@@ -25,6 +27,8 @@ impl MagnetLink {
         let mut display_name: Option<String> = None;
         let mut trackers: Vec<String> = Vec::new();
         let mut web_seeds: Vec<String> = Vec::new();
+        let mut seen_trackers: BTreeSet<String> = BTreeSet::new();
+        let mut seen_web_seeds: BTreeSet<String> = BTreeSet::new();
 
         for pair in query.split('&') {
             if pair.is_empty() {
@@ -44,8 +48,8 @@ impl MagnetLink {
                         display_name = Some(value);
                     }
                 }
-                "tr" => push_unique(&mut trackers, value),
-                "ws" => push_unique(&mut web_seeds, value),
+                "tr" => push_unique(&mut trackers, &mut seen_trackers, value),
+                "ws" => push_unique(&mut web_seeds, &mut seen_web_seeds, value),
                 _ => {}
             }
         }
@@ -103,8 +107,11 @@ fn decode_component(raw: &str) -> Result<String, MetainfoError> {
         .map_err(|_| invalid("parameter is not valid UTF-8 after percent-decoding"))
 }
 
-fn push_unique(list: &mut Vec<String>, value: String) {
-    if !value.is_empty() && !list.iter().any(|item| item == &value) {
+fn push_unique(list: &mut Vec<String>, seen: &mut BTreeSet<String>, value: String) {
+    if value.is_empty() {
+        return;
+    }
+    if seen.insert(value.clone()) {
         list.push(value);
     }
 }

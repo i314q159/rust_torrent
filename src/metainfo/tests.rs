@@ -355,6 +355,21 @@ fn parses_base32_info_hash_and_case_insensitive_scheme() {
 }
 
 #[test]
+fn decodes_nonzero_base32_info_hash() {
+    let expected = InfoHash([
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13,
+    ]);
+    for uri in [
+        "magnet:?xt=urn:btih:AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT",
+        "magnet:?xt=urn:btih:aaaqeayeaudaocajbifqydiob4ibceqt",
+    ] {
+        let magnet = MagnetLink::parse(uri).unwrap();
+        assert_eq!(magnet.info_hash, expected, "uri: {uri}");
+    }
+}
+
+#[test]
 fn ignores_unrelated_xt_values_and_unknown_params() {
     let uri = "magnet:?xt=urn:btmh:1220abcd&xt=urn:btih:0123456789abcdef0123456789abcdef01234567&foo=bar";
     let magnet = MagnetLink::parse(uri).unwrap();

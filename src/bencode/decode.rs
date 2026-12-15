@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{BencodeError, MAX_DEPTH, Value};
 
@@ -169,7 +169,7 @@ pub fn raw_dict_value<'a>(
     }
     parser.pos += 1; // 'd'
     let mut found: Option<(usize, usize)> = None;
-    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
     loop {
         match parser.peek() {
             None => return Err(BencodeError::UnexpectedEof(parser.pos)),
@@ -180,16 +180,16 @@ pub fn raw_dict_value<'a>(
             Some(b'0'..=b'9') => {
                 let key_start = parser.pos;
                 let entry_key = parser.byte_string()?;
-                if seen.iter().any(|existing| existing == &entry_key) {
+                let is_target = entry_key == key;
+                if !seen.insert(entry_key) {
                     return Err(BencodeError::DuplicateKey(key_start));
                 }
                 let value_start = parser.pos;
                 let _ = parser.value(1)?;
                 let value_end = parser.pos;
-                if entry_key == key {
+                if is_target {
                     found = Some((value_start, value_end));
                 }
-                seen.push(entry_key);
             }
             Some(_) => return Err(BencodeError::Invalid(parser.pos, "invalid dictionary key")),
         }
