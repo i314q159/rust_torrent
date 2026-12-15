@@ -116,3 +116,74 @@ async fn announce_rejects_unsupported_scheme() {
         .unwrap_err();
     assert!(matches!(err, TrackerError::UnsupportedScheme(_)));
 }
+
+#[tokio::test]
+async fn http_announce_rejects_oversized_content_length_before_reading_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            1024 * 1024 + 1
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        let mut tail = [0u8; 1];
+        let _ = stream.read(&mut tail).await;
+    });
+
+    let url = format!("http://{addr}/announce");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::http::announce(&url, &sample_request(AnnounceEvent::None)),
+    )
+    .await
+    .expect("oversized Content-Length must be rejected without waiting for a body");
+    assert!(matches!(result, Err(TrackerError::InvalidResponse(_))));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_announce_aborts_streamed_body_after_exceeding_one_mib() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let header =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        stream.write_all(header.as_bytes()).await.unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        let frame = format!("{:x}\r\n", chunk.len());
+        // 16 chunks of 64 KiB = exactly 1 MiB, then 2 more bytes exceed the cap.
+        for _ in 0..16 {
+            stream.write_all(frame.as_bytes()).await.unwrap();
+            stream.write_all(&chunk).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+        }
+        stream.write_all(b"2\r\nxx\r\n").await.unwrap();
+        // Intentionally omit the terminating chunk: the client must abort
+        // immediately and close the connection rather than wait for more data.
+        let mut tail = [0u8; 1];
+        let _ = stream.read(&mut tail).await;
+    });
+
+    let url = format!("http://{addr}/announce");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::http::announce(&url, &sample_request(AnnounceEvent::None)),
+    )
+    .await
+    .expect("streamed body must abort as soon as it exceeds 1 MiB");
+    assert!(matches!(result, Err(TrackerError::InvalidResponse(_))));
+    server.await.unwrap();
+}

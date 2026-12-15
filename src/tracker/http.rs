@@ -18,7 +18,7 @@ pub(super) async fn announce(
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|err| TrackerError::Http(err.to_string()))?;
-    let response = client
+    let mut response = client
         .get(&request_url)
         .send()
         .await
@@ -30,14 +30,25 @@ pub(super) async fn announce(
             status.as_u16()
         )));
     }
-    let body = response
-        .bytes()
+    if let Some(length) = response.content_length() {
+        if length > MAX_RESPONSE_BYTES as u64 {
+            return Err(TrackerError::InvalidResponse(
+                "tracker response exceeds 1 MiB".into(),
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| TrackerError::Http(err.to_string()))?;
-    if body.len() > MAX_RESPONSE_BYTES {
-        return Err(TrackerError::InvalidResponse(
-            "tracker response exceeds 1 MiB".into(),
-        ));
+        .map_err(|err| TrackerError::Http(err.to_string()))?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return Err(TrackerError::InvalidResponse(
+                "tracker response exceeds 1 MiB".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
     }
     parse_announce_response(&body)
 }
