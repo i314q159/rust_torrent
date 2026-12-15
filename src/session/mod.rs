@@ -135,6 +135,8 @@ pub enum SessionError {
     InvalidOptions(String),
     #[error("torrent metadata is not available yet")]
     MetadataUnavailable,
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 pub struct Session {
@@ -258,6 +260,30 @@ impl SessionInner {
                 .collect(),
         };
         persistence.save_resume(&resume)
+    }
+
+    /// 仅当任务代际仍对应当前代际时保存 resume。
+    ///
+    /// 持有 `generations` 锁期间完成代际检查与写盘：与 `set_status_for` 保持相同的
+    /// `generations` -> `statuses` 锁序（`save_progress` 不获取任何其他 Session 锁），
+    /// 从而保证 `set_file_priorities` / `remove_torrent` 移除代际后，旧任务的滞后保存不会
+    /// 覆盖新 resume 或重建已删除的 `.resume.json`。
+    pub(super) fn save_progress_if_current(
+        &self,
+        id: TorrentId,
+        generation: u64,
+        meta: &TorrentMeta,
+        storage: &TorrentStorage,
+        owned: &[bool],
+        priorities: &[FilePriority],
+    ) -> Result<(), StoreError> {
+        let Ok(generations) = self.generations.lock() else {
+            return Ok(());
+        };
+        if generations.get(&id).copied() != Some(generation) {
+            return Ok(());
+        }
+        self.save_progress(meta, storage, owned, priorities)
     }
 
     fn persist_torrent(
@@ -671,14 +697,19 @@ impl Session {
 
     /// 更新任务的文件优先级并立即落盘：读取最新已保存位图，以新优先级写入 resume；
     /// 暂停中的任务保持暂停，其余任务中止旧任务并重启以应用新优先级。
+    ///
+    /// 顺序保证：先只读校验选项，再中止旧任务并立即移除旧代际（使旧任务的滞后保存失效），
+    /// 然后落盘新优先级 resume；若落盘失败直接返回 Store 错误，不改动条目/状态且不重启任务。
     pub fn set_file_priorities(
         &self,
         id: TorrentId,
         priorities: &[FilePriority],
     ) -> Result<(), SessionError> {
+        // 1) 只读校验：未知 id → UnknownTorrent；无元数据 → MetadataUnavailable；长度不符 → InvalidOptions。
         let (meta, storage) = {
-            let Ok(entries) = self.inner.entries.lock() else {
-                return Err(SessionError::UnknownTorrent(id));
+            let entries = match self.inner.entries.lock() {
+                Ok(entries) => entries,
+                Err(_) => return Err(SessionError::Internal("entries lock poisoned".to_owned())),
             };
             let Some(entry) = entries.get(&id) else {
                 return Err(SessionError::UnknownTorrent(id));
@@ -695,24 +726,58 @@ impl Session {
             }
             (meta.clone(), Arc::clone(storage))
         };
-        if let Ok(mut entries) = self.inner.entries.lock() {
-            if let Some(entry) = entries.get_mut(&id) {
-                entry.priorities = priorities.to_vec();
+        // 2) 先中止旧任务并立即移除旧代际；此后旧任务的 save_progress_if_current 全部跳过。
+        match self.inner.tasks.lock() {
+            Ok(mut tasks) => {
+                if let Some(handle) = tasks.remove(&id) {
+                    handle.abort();
+                }
             }
+            Err(_) => return Err(SessionError::Internal("tasks lock poisoned".to_owned())),
         }
-        // 先中止任务，再按固定锁序 generations -> statuses 移除代际并更新状态。
-        if let Ok(mut tasks) = self.inner.tasks.lock() {
-            if let Some(handle) = tasks.remove(&id) {
-                handle.abort();
-            }
-        }
-        let should_restart = {
-            let Ok(mut generations) = self.inner.generations.lock() else {
-                return Err(SessionError::UnknownTorrent(id));
+        {
+            let mut generations = match self.inner.generations.lock() {
+                Ok(generations) => generations,
+                Err(_) => {
+                    return Err(SessionError::Internal(
+                        "generations lock poisoned".to_owned(),
+                    ));
+                }
             };
             generations.remove(&id);
-            let Ok(mut statuses) = self.inner.statuses.lock() else {
+        }
+        // 3) 落盘新优先级 resume；失败时保持条目/状态不变且不重启任务。
+        let piece_count = storage.piece_count() as usize;
+        let owned = self.inner.load_resume_owned(&meta, piece_count);
+        self.inner.save_progress(&meta, &storage, &owned, priorities)?;
+        // 4) 落盘成功后再更新条目优先级与状态：Paused 保持暂停，否则 Queued/清错误并重启。
+        {
+            let mut entries = match self.inner.entries.lock() {
+                Ok(entries) => entries,
+                Err(_) => return Err(SessionError::Internal("entries lock poisoned".to_owned())),
+            };
+            let Some(entry) = entries.get_mut(&id) else {
                 return Err(SessionError::UnknownTorrent(id));
+            };
+            entry.priorities = priorities.to_vec();
+        }
+        let should_restart = {
+            // 持 generations 锁再取 statuses 锁（固定锁序 generations -> statuses）。
+            let _generations = match self.inner.generations.lock() {
+                Ok(generations) => generations,
+                Err(_) => {
+                    return Err(SessionError::Internal(
+                        "generations lock poisoned".to_owned(),
+                    ));
+                }
+            };
+            let mut statuses = match self.inner.statuses.lock() {
+                Ok(statuses) => statuses,
+                Err(_) => {
+                    return Err(SessionError::Internal(
+                        "statuses lock poisoned".to_owned(),
+                    ));
+                }
             };
             let Some(status) = statuses.get_mut(&id) else {
                 return Err(SessionError::UnknownTorrent(id));
@@ -725,40 +790,50 @@ impl Session {
                 true
             }
         };
-        let piece_count = storage.piece_count() as usize;
-        let owned = self.inner.load_resume_owned(&meta, piece_count);
-        let persisted = self
-            .inner
-            .save_progress(&meta, &storage, &owned, priorities);
         if should_restart {
             self.spawn_task(id);
         }
-        persisted?;
         Ok(())
     }
 
     /// 移除任务：先中止并移除任务句柄，再按 generations -> statuses -> entries 锁序清理内存状态，
     /// 随后删除持久化文件，并按需删除数据文件（删除数据失败时内存状态仍保持已移除）。
     pub fn remove_torrent(&self, id: TorrentId, delete_files: bool) -> Result<(), SessionError> {
-        if let Ok(mut tasks) = self.inner.tasks.lock() {
-            if let Some(handle) = tasks.remove(&id) {
-                handle.abort();
+        match self.inner.tasks.lock() {
+            Ok(mut tasks) => {
+                if let Some(handle) = tasks.remove(&id) {
+                    handle.abort();
+                }
             }
+            Err(_) => return Err(SessionError::Internal("tasks lock poisoned".to_owned())),
         }
         let (meta, storage) = {
-            let Ok(mut generations) = self.inner.generations.lock() else {
-                return Err(SessionError::UnknownTorrent(id));
+            let mut generations = match self.inner.generations.lock() {
+                Ok(generations) => generations,
+                Err(_) => {
+                    return Err(SessionError::Internal(
+                        "generations lock poisoned".to_owned(),
+                    ));
+                }
             };
-            let Ok(mut statuses) = self.inner.statuses.lock() else {
-                return Err(SessionError::UnknownTorrent(id));
+            let mut statuses = match self.inner.statuses.lock() {
+                Ok(statuses) => statuses,
+                Err(_) => {
+                    return Err(SessionError::Internal(
+                        "statuses lock poisoned".to_owned(),
+                    ));
+                }
             };
-            let Ok(mut entries) = self.inner.entries.lock() else {
-                return Err(SessionError::UnknownTorrent(id));
+            let mut entries = match self.inner.entries.lock() {
+                Ok(entries) => entries,
+                Err(_) => return Err(SessionError::Internal("entries lock poisoned".to_owned())),
             };
             let Some(entry) = entries.remove(&id) else {
                 return Err(SessionError::UnknownTorrent(id));
             };
             statuses.remove(&id);
+            // 在删除持久化文件前移除代际：save_progress_if_current 要么在持锁期间先完成写盘，
+            // 要么在代际移除后跳过，因此不会重建已删除的 .resume.json。
             generations.remove(&id);
             (entry.meta, entry.storage)
         };
@@ -779,17 +854,25 @@ impl Session {
         self.inner.config()
     }
 
-    /// 规范化并应用全局配置：立即更新全局限速器与内存配置、持久化 config.toml，
+    /// 规范化并应用全局配置：立即更新内存配置与全局限速器、持久化 config.toml，
     /// 返回生效后的配置。
+    ///
+    /// 注意：已创建的下载/做种队列槽位信号量不会在此处重建，
+    /// `max_active_downloads` / `max_active_seeds` 的新值自重启（重新 `Session::open`）后生效；
+    /// 配置已立即持久化，UI 应提示用户重启。
     pub fn apply_config(&self, config: SessionConfig) -> Result<SessionConfig, SessionError> {
         let normalized = normalize_config(config);
+        {
+            let mut current = match self.inner.config.lock() {
+                Ok(current) => current,
+                Err(_) => return Err(SessionError::Internal("config lock poisoned".to_owned())),
+            };
+            *current = normalized.clone();
+        }
         self.inner
             .download_limiter
             .set_limit(normalized.download_limit);
         self.inner.upload_limiter.set_limit(normalized.upload_limit);
-        if let Ok(mut current) = self.inner.config.lock() {
-            *current = normalized.clone();
-        }
         self.inner.save_config()?;
         Ok(normalized)
     }

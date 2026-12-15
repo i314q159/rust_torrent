@@ -705,3 +705,149 @@ async fn set_file_priorities_requires_metadata_for_magnet() {
     ));
     let _ = std::fs::remove_dir_all(&save_dir);
 }
+
+#[test]
+fn save_progress_if_current_skips_stale_or_removed_generation() {
+    let data_dir = temp_dir("stale_save_data");
+    let save_dir = temp_dir("stale_save_files");
+    let session = Session::open(&data_dir).unwrap();
+    let meta = sample_meta();
+    let info_hash = meta.info_hash;
+    let id = session
+        .add_torrent_with_options(
+            meta,
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: vec![crate::picker::FilePriority::Normal],
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+    let (entry_meta, storage) = {
+        let entries = session.inner.entries.lock().unwrap();
+        let entry = entries.get(&id).unwrap();
+        (entry.meta.clone().unwrap(), entry.storage.clone().unwrap())
+    };
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let resume_path = persistence.resume_path(&info_hash);
+    assert!(resume_path.exists());
+    std::fs::remove_file(&resume_path).unwrap();
+
+    // 代际匹配时正常写入（位图与优先级均来自本次调用）。
+    session.inner.generations.lock().unwrap().insert(id, 7);
+    session
+        .inner
+        .save_progress_if_current(
+            id,
+            7,
+            &entry_meta,
+            &storage,
+            &[true],
+            &[crate::picker::FilePriority::High],
+        )
+        .unwrap();
+    let saved = persistence.load_resume(&info_hash).unwrap().unwrap();
+    assert_eq!(saved.owned_bitfield, store::pack_bitfield(&[true]));
+    assert_eq!(
+        saved.file_priorities,
+        vec![crate::picker::FilePriority::High.as_u8()]
+    );
+
+    // 移除代际（模拟 set_file_priorities / remove_torrent）：旧代际的保存不得再写盘。
+    session.inner.generations.lock().unwrap().remove(&id);
+    std::fs::remove_file(&resume_path).unwrap();
+    session
+        .inner
+        .save_progress_if_current(
+            id,
+            7,
+            &entry_meta,
+            &storage,
+            &[true],
+            &[crate::picker::FilePriority::Skip],
+        )
+        .unwrap();
+    assert!(
+        !resume_path.exists(),
+        "removed generation must not write resume"
+    );
+
+    // 新代际已分配时，旧代际的滞后保存同样被跳过；当前代际仍可写。
+    session.inner.generations.lock().unwrap().insert(id, 8);
+    session
+        .inner
+        .save_progress_if_current(
+            id,
+            7,
+            &entry_meta,
+            &storage,
+            &[true],
+            &[crate::picker::FilePriority::Skip],
+        )
+        .unwrap();
+    assert!(
+        !resume_path.exists(),
+        "stale generation must not write resume"
+    );
+    session
+        .inner
+        .save_progress_if_current(
+            id,
+            8,
+            &entry_meta,
+            &storage,
+            &[false],
+            &[crate::picker::FilePriority::Low],
+        )
+        .unwrap();
+    let saved = persistence.load_resume(&info_hash).unwrap().unwrap();
+    assert_eq!(saved.owned_bitfield, store::pack_bitfield(&[false]));
+    assert_eq!(
+        saved.file_priorities,
+        vec![crate::picker::FilePriority::Low.as_u8()]
+    );
+
+    // remove_torrent 移除代际并删除 resume 后，旧代际保存不会重建文件。
+    session.remove_torrent(id, false).unwrap();
+    assert!(!resume_path.exists());
+    session
+        .inner
+        .save_progress_if_current(
+            id,
+            8,
+            &entry_meta,
+            &storage,
+            &[true],
+            &[crate::picker::FilePriority::Normal],
+        )
+        .unwrap();
+    assert!(
+        !resume_path.exists(),
+        "removed torrent must not be recreated by stale save"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn apply_config_returns_internal_error_when_config_lock_poisoned() {
+    let data_dir = temp_dir("apply_config_poison");
+    let session = std::sync::Arc::new(Session::open(&data_dir).unwrap());
+    let poisoned = std::sync::Arc::clone(&session);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = poisoned.inner.config.lock().unwrap();
+        panic!("poison config lock");
+    }));
+
+    let result = session.apply_config(SessionConfig {
+        download_limit: Some(1234),
+        ..SessionConfig::default()
+    });
+    assert!(matches!(result, Err(SessionError::Internal(_))));
+    // 锁中毒时不得静默保存默认配置，也不得部分更新限速器。
+    assert_eq!(session.download_limit(), None);
+    drop(session);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

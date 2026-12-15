@@ -625,7 +625,14 @@ async fn run_torrent_inner(
         let owned = verified_owned.clone();
         let priorities_for_save = priorities.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = shared.save_progress(&meta, &storage, &owned, &priorities_for_save);
+            let _ = shared.save_progress_if_current(
+                id,
+                generation,
+                &meta,
+                &storage,
+                &owned,
+                &priorities_for_save,
+            );
         })
         .await;
     }
@@ -1260,8 +1267,10 @@ impl Downloader<'_> {
         let storage = Arc::clone(&self.storage);
         let owned = self.picker.owned_bits();
         let priorities = self.priorities.clone();
+        let id = self.id;
+        let generation = self.generation;
         let _ = tokio::task::spawn_blocking(move || {
-            shared.save_progress(&meta, &storage, &owned, &priorities)
+            shared.save_progress_if_current(id, generation, &meta, &storage, &owned, &priorities)
         })
         .await;
     }
