@@ -1,0 +1,61 @@
+use std::time::Duration;
+
+use reqwest::Client;
+
+use super::{
+    AnnounceRequest, AnnounceResponse, TrackerError, parse_announce_response, percent_encode,
+};
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+pub(super) async fn announce(
+    url: &str,
+    request: &AnnounceRequest,
+) -> Result<AnnounceResponse, TrackerError> {
+    let request_url = build_announce_url(url, request);
+    let client = Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|err| TrackerError::Http(err.to_string()))?;
+    let response = client
+        .get(&request_url)
+        .send()
+        .await
+        .map_err(|err| TrackerError::Http(err.to_string()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(TrackerError::Http(format!(
+            "unexpected HTTP status {}",
+            status.as_u16()
+        )));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| TrackerError::Http(err.to_string()))?;
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err(TrackerError::InvalidResponse(
+            "tracker response exceeds 1 MiB".into(),
+        ));
+    }
+    parse_announce_response(&body)
+}
+
+pub(super) fn build_announce_url(base: &str, request: &AnnounceRequest) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let mut url = format!(
+        "{base}{separator}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1",
+        percent_encode(&request.info_hash),
+        percent_encode(&request.peer_id),
+        request.port,
+        request.uploaded,
+        request.downloaded,
+        request.left,
+    );
+    if let Some(event) = request.event.as_str() {
+        url.push_str("&event=");
+        url.push_str(event);
+    }
+    url
+}
