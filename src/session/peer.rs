@@ -255,7 +255,10 @@ async fn handle_message(
             )
             .await?;
         }
-        Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {}
+        Message::Cancel { .. }
+        | Message::Extended { .. }
+        | Message::Port(_)
+        | Message::Unknown { .. } => {}
         Message::Have(piece) => {
             send_event(events_tx, PeerEvent::Have { peer, piece }).await?;
         }

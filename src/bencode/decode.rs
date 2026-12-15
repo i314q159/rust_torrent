@@ -12,6 +12,13 @@ pub fn decode(input: &[u8]) -> Result<Value, BencodeError> {
     Ok(value)
 }
 
+/// 解码输入前缀中的一个 bencode 值，返回该值与消耗的字节数（允许尾部剩余数据）。
+pub fn decode_prefix(input: &[u8]) -> Result<(Value, usize), BencodeError> {
+    let mut parser = Parser { input, pos: 0 };
+    let value = parser.value(0)?;
+    Ok((value, parser.pos))
+}
+
 struct Parser<'a> {
     input: &'a [u8],
     pos: usize,

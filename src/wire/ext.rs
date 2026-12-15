@@ -1,0 +1,291 @@
+//! 扩展协议（BEP 10）、ut_metadata（BEP 9）与 ut_pex（BEP 11）编解码。
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use crate::bencode::{BencodeError, Value, decode, decode_prefix, encode};
+
+pub const EXT_HANDSHAKE_ID: u8 = 0;
+pub const UT_METADATA_ID: u8 = 1;
+pub const UT_PEX_ID: u8 = 2;
+pub const METADATA_PIECE_SIZE: usize = 16 * 1024;
+pub const MAX_METADATA_SIZE: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ExtError {
+    #[error("bencode error: {0}")]
+    Bencode(#[from] BencodeError),
+    #[error("invalid extended message: {0}")]
+    Invalid(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtendedHandshake {
+    pub ut_metadata: Option<u8>,
+    pub ut_pex: Option<u8>,
+    pub listen_port: Option<u16>,
+}
+
+impl ExtendedHandshake {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut root = BTreeMap::new();
+        let mut m = BTreeMap::new();
+        if let Some(id) = self.ut_metadata {
+            m.insert(b"ut_metadata".to_vec(), Value::Int(i64::from(id)));
+        }
+        if let Some(id) = self.ut_pex {
+            m.insert(b"ut_pex".to_vec(), Value::Int(i64::from(id)));
+        }
+        root.insert(b"m".to_vec(), Value::Dict(m));
+        if let Some(port) = self.listen_port {
+            root.insert(b"p".to_vec(), Value::Int(i64::from(port)));
+        }
+        root.insert(b"v".to_vec(), Value::Bytes(b"rust_torrent/0.1".to_vec()));
+        encode(&Value::Dict(root))
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ExtError> {
+        let value = decode(payload)?;
+        let dict = value
+            .as_dict()
+            .ok_or(ExtError::Invalid("handshake is not a dictionary"))?;
+        let m = dict.get(b"m".as_slice()).and_then(Value::as_dict);
+        let get_id = |key: &[u8]| -> Option<u8> {
+            m.and_then(|m| m.get(key))
+                .and_then(Value::as_int)
+                .and_then(|value| u8::try_from(value).ok())
+        };
+        let listen_port = dict
+            .get(b"p".as_slice())
+            .and_then(Value::as_int)
+            .and_then(|value| u16::try_from(value).ok());
+        Ok(Self {
+            ut_metadata: get_id(b"ut_metadata"),
+            ut_pex: get_id(b"ut_pex"),
+            listen_port,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataMessage {
+    Request { piece: u32 },
+    Data {
+        piece: u32,
+        total_size: u32,
+        metadata: Vec<u8>,
+    },
+    Reject { piece: u32 },
+}
+
+impl MetadataMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut dict = BTreeMap::new();
+        match self {
+            MetadataMessage::Request { piece } => {
+                dict.insert(b"msg_type".to_vec(), Value::Int(0));
+                dict.insert(b"piece".to_vec(), Value::Int(i64::from(*piece)));
+                encode(&Value::Dict(dict))
+            }
+            MetadataMessage::Reject { piece } => {
+                dict.insert(b"msg_type".to_vec(), Value::Int(2));
+                dict.insert(b"piece".to_vec(), Value::Int(i64::from(*piece)));
+                encode(&Value::Dict(dict))
+            }
+            MetadataMessage::Data {
+                piece,
+                total_size,
+                metadata,
+            } => {
+                dict.insert(b"msg_type".to_vec(), Value::Int(1));
+                dict.insert(b"piece".to_vec(), Value::Int(i64::from(*piece)));
+                dict.insert(b"total_size".to_vec(), Value::Int(i64::from(*total_size)));
+                let mut out = encode(&Value::Dict(dict));
+                out.extend_from_slice(metadata);
+                out
+            }
+        }
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ExtError> {
+        let (value, consumed) = decode_prefix(payload)?;
+        let dict = value
+            .as_dict()
+            .ok_or(ExtError::Invalid("metadata message is not a dictionary"))?;
+        let msg_type = dict
+            .get(b"msg_type".as_slice())
+            .and_then(Value::as_int)
+            .ok_or(ExtError::Invalid("missing msg_type"))?;
+        let piece = dict
+            .get(b"piece".as_slice())
+            .and_then(Value::as_int)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or(ExtError::Invalid("missing piece"))?;
+        match msg_type {
+            0 => Ok(MetadataMessage::Request { piece }),
+            2 => Ok(MetadataMessage::Reject { piece }),
+            1 => {
+                let total_size = dict
+                    .get(b"total_size".as_slice())
+                    .and_then(Value::as_int)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or(ExtError::Invalid("missing total_size"))?;
+                if total_size as usize > MAX_METADATA_SIZE {
+                    return Err(ExtError::Invalid("metadata too large"));
+                }
+                let metadata = payload[consumed..].to_vec();
+                if metadata.is_empty() || metadata.len() > METADATA_PIECE_SIZE {
+                    return Err(ExtError::Invalid("invalid metadata piece length"));
+                }
+                Ok(MetadataMessage::Data {
+                    piece,
+                    total_size,
+                    metadata,
+                })
+            }
+            _ => Err(ExtError::Invalid("unknown metadata message type")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PexMessage {
+    pub added: Vec<SocketAddr>,
+    pub dropped: Vec<SocketAddr>,
+}
+
+impl PexMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut dict = BTreeMap::new();
+        dict.insert(b"added".to_vec(), Value::Bytes(compact_peers(&self.added)));
+        dict.insert(b"dropped".to_vec(), Value::Bytes(compact_peers(&self.dropped)));
+        dict.insert(
+            b"added.f".to_vec(),
+            Value::Bytes(vec![0u8; self.added.len()]),
+        );
+        encode(&Value::Dict(dict))
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ExtError> {
+        let value = decode(payload)?;
+        let dict = value
+            .as_dict()
+            .ok_or(ExtError::Invalid("pex message is not a dictionary"))?;
+        let added = match dict.get(b"added".as_slice()).and_then(Value::as_bytes) {
+            Some(bytes) => parse_compact(bytes)?,
+            None => Vec::new(),
+        };
+        let dropped = match dict.get(b"dropped".as_slice()).and_then(Value::as_bytes) {
+            Some(bytes) => parse_compact(bytes)?,
+            None => Vec::new(),
+        };
+        Ok(Self { added, dropped })
+    }
+}
+
+fn compact_peers(peers: &[SocketAddr]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for peer in peers {
+        if let SocketAddr::V4(v4) = peer {
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_be_bytes());
+        }
+    }
+    out
+}
+
+fn parse_compact(bytes: &[u8]) -> Result<Vec<SocketAddr>, ExtError> {
+    if bytes.len() % 6 != 0 {
+        return Err(ExtError::Invalid("compact peers length is not a multiple of 6"));
+    }
+    let mut peers = Vec::with_capacity(bytes.len() / 6);
+    for chunk in bytes.chunks_exact(6) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        peers.push(SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    Ok(peers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_invalid_metadata(result: Result<MetadataMessage, ExtError>) -> bool {
+        matches!(result, Err(ExtError::Invalid(_)) | Err(ExtError::Bencode(_)))
+    }
+
+    #[test]
+    fn extended_handshake_roundtrip() {
+        let handshake = ExtendedHandshake {
+            ut_metadata: Some(3),
+            ut_pex: Some(4),
+            listen_port: Some(6881),
+        };
+        let encoded = handshake.encode();
+        assert_eq!(ExtendedHandshake::decode(&encoded).unwrap(), handshake);
+        let decoded = ExtendedHandshake::decode(b"d1:md11:ut_metadatai7ee1:pi1234ee").unwrap();
+        assert_eq!(decoded.ut_metadata, Some(7));
+        assert_eq!(decoded.ut_pex, None);
+        assert_eq!(decoded.listen_port, Some(1234));
+        assert!(ExtendedHandshake::decode(b"i1e").is_err());
+    }
+
+    #[test]
+    fn metadata_messages_roundtrip_with_trailing_bytes() {
+        let request = MetadataMessage::Request { piece: 2 };
+        assert_eq!(MetadataMessage::decode(&request.encode()).unwrap(), request);
+        let reject = MetadataMessage::Reject { piece: 5 };
+        assert_eq!(MetadataMessage::decode(&reject.encode()).unwrap(), reject);
+
+        let data = MetadataMessage::Data {
+            piece: 0,
+            total_size: 2048,
+            metadata: vec![0xAB; 1024],
+        };
+        assert_eq!(MetadataMessage::decode(&data.encode()).unwrap(), data);
+
+        let over_limit = MetadataMessage::Data {
+            piece: 0,
+            total_size: 4 * 1024 * 1024 + 1,
+            metadata: vec![1],
+        };
+        assert!(is_invalid_metadata(MetadataMessage::decode(&over_limit.encode())));
+        let oversized_piece = MetadataMessage::Data {
+            piece: 0,
+            total_size: 10,
+            metadata: vec![1; 16 * 1024 + 1],
+        };
+        assert!(is_invalid_metadata(MetadataMessage::decode(
+            &oversized_piece.encode()
+        )));
+        let empty_piece = MetadataMessage::Data {
+            piece: 0,
+            total_size: 10,
+            metadata: Vec::new(),
+        };
+        assert!(is_invalid_metadata(MetadataMessage::decode(&empty_piece.encode())));
+        assert!(is_invalid_metadata(MetadataMessage::decode(b"d1:ai1ee")));
+    }
+
+    #[test]
+    fn pex_messages_roundtrip_and_validate() {
+        let message = PexMessage {
+            added: vec![
+                "127.0.0.1:6881".parse().unwrap(),
+                "10.0.0.2:80".parse().unwrap(),
+            ],
+            dropped: vec!["192.168.1.9:51413".parse().unwrap()],
+        };
+        let encoded = message.encode();
+        assert_eq!(PexMessage::decode(&encoded).unwrap(), message);
+        let decoded = PexMessage::decode(b"d5:added6:\x7f\x00\x00\x01\x1a\xe1e").unwrap();
+        assert_eq!(decoded.added, vec!["127.0.0.1:6881".parse().unwrap()]);
+        assert!(decoded.dropped.is_empty());
+        assert!(matches!(
+            PexMessage::decode(b"d5:added5:abcdee"),
+            Err(ExtError::Invalid(_))
+        ));
+        assert!(matches!(PexMessage::decode(b"i1e"), Err(ExtError::Invalid(_))));
+    }
+}

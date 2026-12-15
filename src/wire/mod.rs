@@ -1,7 +1,9 @@
-//! Peer 握手与 peer wire 协议消息编解码（基础消息；扩展协议在后续里程碑加入）。
+//! Peer 握手与 peer wire 协议消息编解码（含扩展消息与扩展协议）。
 
 #[cfg(test)]
 mod tests;
+
+pub mod ext;
 
 pub const PROTOCOL_NAME: &[u8; 19] = b"BitTorrent protocol";
 pub const HANDSHAKE_LEN: usize = 68;
@@ -17,6 +19,7 @@ const MSG_REQUEST: u8 = 6;
 const MSG_PIECE: u8 = 7;
 const MSG_CANCEL: u8 = 8;
 const MSG_PORT: u8 = 9;
+pub const MSG_EXTENDED: u8 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
@@ -89,6 +92,10 @@ pub enum Message {
         begin: u32,
         length: u32,
     },
+    Extended {
+        id: u8,
+        payload: Vec<u8>,
+    },
     Port(u16),
     Unknown {
         id: u8,
@@ -148,6 +155,13 @@ impl Message {
                 body.extend_from_slice(&index.to_be_bytes());
                 body.extend_from_slice(&begin.to_be_bytes());
                 body.extend_from_slice(&length.to_be_bytes());
+                body
+            }
+            Message::Extended { id, payload } => {
+                let mut body = Vec::with_capacity(2 + payload.len());
+                body.push(MSG_EXTENDED);
+                body.push(*id);
+                body.extend_from_slice(payload);
                 body
             }
             Message::Port(port) => {
@@ -239,6 +253,15 @@ impl Message {
                     });
                 }
                 Ok(Message::Port(u16::from_be_bytes([payload[0], payload[1]])))
+            }
+            MSG_EXTENDED => {
+                if payload.is_empty() {
+                    return Err(WireError::InvalidMessageLength { id, len: 0 });
+                }
+                Ok(Message::Extended {
+                    id: payload[0],
+                    payload: payload[1..].to_vec(),
+                })
             }
             _ => Ok(Message::Unknown {
                 id,

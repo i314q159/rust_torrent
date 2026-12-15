@@ -60,8 +60,12 @@ fn messages_roundtrip_through_length_prefixed_frames() {
             length: 16_384,
         },
         Message::Port(6881),
+        Message::Extended {
+            id: 1,
+            payload: vec![0xde, 0xad, 0xbe, 0xef],
+        },
         Message::Unknown {
-            id: 20,
+            id: 21,
             payload: vec![9, 8, 7],
         },
     ];
@@ -99,6 +103,10 @@ fn rejects_malformed_message_lengths() {
     assert!(matches!(
         Message::decode(&[9, 1]),
         Err(WireError::InvalidMessageLength { id: 9, len: 1 })
+    ));
+    assert!(matches!(
+        Message::decode(&[20]),
+        Err(WireError::InvalidMessageLength { id: 20, len: 0 })
     ));
 }
 

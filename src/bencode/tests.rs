@@ -240,3 +240,13 @@ proptest! {
         let _ = raw_dict_value(&bytes, b"info");
     }
 }
+
+#[test]
+fn decode_prefix_stops_before_trailing_data() {
+    let (value, consumed) = super::decode_prefix(b"d1:ai1eetrailing").unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(b"a".to_vec(), Value::Int(1));
+    assert_eq!(value, Value::Dict(map));
+    assert_eq!(consumed, 8);
+    assert!(super::decode_prefix(b"i1").is_err());
+}
