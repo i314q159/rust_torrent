@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use crate::bencode::{Value, decode, encode};
+
 use super::*;
 
 #[test]
@@ -56,4 +60,267 @@ fn rejects_dangerous_path_components() {
             "{name:?} should be rejected"
         );
     }
+}
+
+fn sha1_of(data: &[u8]) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+
+    let digest = Sha1::digest(data);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
+fn dict(entries: &[(&[u8], Value)]) -> Value {
+    let mut map = BTreeMap::new();
+    for (key, value) in entries {
+        map.insert(key.to_vec(), value.clone());
+    }
+    Value::Dict(map)
+}
+
+fn base_info() -> BTreeMap<Vec<u8>, Value> {
+    let mut map = BTreeMap::new();
+    map.insert(b"length".to_vec(), Value::Int(10));
+    map.insert(b"name".to_vec(), Value::Bytes(b"a.bin".to_vec()));
+    map.insert(b"piece length".to_vec(), Value::Int(16));
+    map.insert(b"pieces".to_vec(), Value::Bytes(vec![0u8; 20]));
+    map
+}
+
+fn torrent_from_info_map(info: BTreeMap<Vec<u8>, Value>) -> Vec<u8> {
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), Value::Dict(info));
+    encode(&Value::Dict(root))
+}
+
+fn assert_invalid_field(info: &BTreeMap<Vec<u8>, Value>, expected_field: &'static str) {
+    let err = TorrentMeta::from_bytes(&torrent_from_info_map(info.clone())).unwrap_err();
+    assert!(
+        matches!(&err, MetainfoError::InvalidField { field, .. } if *field == expected_field),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn parses_single_file_torrent() {
+    let data = b"hello world";
+    let info = dict(&[
+        (b"length", Value::Int(data.len() as i64)),
+        (b"name", Value::Bytes(b"hello.txt".to_vec())),
+        (b"piece length", Value::Int(16)),
+        (b"pieces", Value::Bytes(sha1_of(data).to_vec())),
+    ]);
+    let torrent = encode(&dict(&[
+        (
+            b"announce",
+            Value::Bytes(b"http://tracker.example/announce".to_vec()),
+        ),
+        (
+            b"announce-list",
+            Value::List(vec![
+                Value::List(vec![Value::Bytes(
+                    b"udp://tracker.example:80".to_vec(),
+                )]),
+                Value::List(vec![
+                    Value::Bytes(b"http://tracker.example/announce".to_vec()),
+                    Value::Bytes(b"http://tracker2.example/announce".to_vec()),
+                ]),
+            ]),
+        ),
+        (b"info", info.clone()),
+        (b"comment", Value::Bytes(b"ignored".to_vec())),
+    ]));
+
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.info_hash, InfoHash(sha1_of(&encode(&info))));
+    assert_eq!(meta.name, "hello.txt");
+    assert_eq!(meta.piece_length, 16);
+    assert_eq!(meta.pieces, vec![sha1_of(data)]);
+    assert_eq!(meta.total_length, 11);
+    assert_eq!(
+        meta.files,
+        vec![FileEntry {
+            path: vec!["hello.txt".to_string()],
+            length: 11,
+            offset: 0,
+        }]
+    );
+    assert_eq!(
+        meta.trackers,
+        vec![
+            "http://tracker.example/announce".to_string(),
+            "udp://tracker.example:80".to_string(),
+            "http://tracker2.example/announce".to_string(),
+        ]
+    );
+    assert!(!meta.private);
+}
+
+#[test]
+fn parses_multi_file_torrent() {
+    let content = b"abcdefgh";
+    let info = dict(&[
+        (
+            b"files",
+            Value::List(vec![
+                dict(&[
+                    (b"length", Value::Int(4)),
+                    (
+                        b"path",
+                        Value::List(vec![
+                            Value::Bytes(b"dir".to_vec()),
+                            Value::Bytes(b"a.bin".to_vec()),
+                        ]),
+                    ),
+                ]),
+                dict(&[
+                    (b"length", Value::Int(4)),
+                    (
+                        b"path",
+                        Value::List(vec![Value::Bytes(b"b.bin".to_vec())]),
+                    ),
+                ]),
+            ]),
+        ),
+        (b"name", Value::Bytes(b"bundle".to_vec())),
+        (b"piece length", Value::Int(8)),
+        (b"pieces", Value::Bytes(sha1_of(content).to_vec())),
+        (b"private", Value::Int(1)),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.name, "bundle");
+    assert!(meta.private);
+    assert_eq!(meta.total_length, 8);
+    assert_eq!(meta.files.len(), 2);
+    assert_eq!(
+        meta.files[0],
+        FileEntry {
+            path: vec!["dir".to_string(), "a.bin".to_string()],
+            length: 4,
+            offset: 0,
+        }
+    );
+    assert_eq!(
+        meta.files[1],
+        FileEntry {
+            path: vec!["b.bin".to_string()],
+            length: 4,
+            offset: 4,
+        }
+    );
+    assert_eq!(meta.files[0].display_path(), "dir/a.bin");
+    assert!(meta.trackers.is_empty());
+}
+
+#[test]
+fn info_hash_uses_raw_info_bytes() {
+    let info_raw: &[u8] =
+        b"d4:name1:x6:lengthi1e12:piece lengthi16e6:pieces20:01234567890123456789e";
+    let mut torrent = b"d4:info".to_vec();
+    torrent.extend_from_slice(info_raw);
+    torrent.push(b'e');
+
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.info_hash, InfoHash(sha1_of(info_raw)));
+    assert_eq!(meta.name, "x");
+    assert_eq!(meta.total_length, 1);
+    assert_ne!(encode(&decode(info_raw).unwrap()), info_raw.to_vec());
+}
+
+#[test]
+fn rejects_invalid_torrents() {
+    assert!(matches!(
+        TorrentMeta::from_bytes(b"i1e"),
+        Err(MetainfoError::InvalidField { field: "root", .. })
+    ));
+
+    let root = encode(&dict(&[(
+        b"announce",
+        Value::Bytes(b"http://tracker.example/announce".to_vec()),
+    )]));
+    assert_eq!(
+        TorrentMeta::from_bytes(&root),
+        Err(MetainfoError::MissingField("info"))
+    );
+
+    let torrent = encode(&dict(&[(b"info", Value::Int(1))]));
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField { field: "info", .. })
+    ));
+
+    let mut bad = base_info();
+    bad.insert(b"piece length".to_vec(), Value::Int(24));
+    assert_invalid_field(&bad, "info.piece length");
+
+    let mut bad = base_info();
+    bad.insert(b"piece length".to_vec(), Value::Int(64 * 1024 * 1024));
+    assert_invalid_field(&bad, "info.piece length");
+
+    let mut bad = base_info();
+    bad.insert(b"pieces".to_vec(), Value::Bytes(vec![0u8; 19]));
+    assert_invalid_field(&bad, "info.pieces");
+
+    let mut bad = base_info();
+    bad.insert(b"length".to_vec(), Value::Int(100));
+    assert_invalid_field(&bad, "info.pieces");
+
+    let mut bad = base_info();
+    bad.insert(b"files".to_vec(), Value::List(vec![]));
+    assert_invalid_field(&bad, "info");
+
+    let mut bad = base_info();
+    bad.remove(b"length".as_slice());
+    assert_eq!(
+        TorrentMeta::from_bytes(&torrent_from_info_map(bad)),
+        Err(MetainfoError::MissingField("info.length or info.files"))
+    );
+
+    let mut bad = base_info();
+    bad.insert(b"length".to_vec(), Value::Int(-1));
+    assert_invalid_field(&bad, "info.length");
+
+    let mut bad = base_info();
+    bad.insert(b"length".to_vec(), Value::Int(0));
+    assert_invalid_field(&bad, "info");
+
+    let mut bad = base_info();
+    bad.remove(b"length".as_slice());
+    bad.insert(
+        b"files".to_vec(),
+        Value::List(vec![dict(&[
+            (b"length", Value::Int(10)),
+            (
+                b"path",
+                Value::List(vec![
+                    Value::Bytes(b"..".to_vec()),
+                    Value::Bytes(b"evil".to_vec()),
+                ]),
+            ),
+        ])]),
+    );
+    assert_invalid_field(&bad, "info.files[].path");
+
+    let mut bad = base_info();
+    bad.insert(b"name".to_vec(), Value::Bytes(b"CON".to_vec()));
+    assert_invalid_field(&bad, "info.name");
+
+    let mut bad = base_info();
+    bad.insert(b"name".to_vec(), Value::Bytes(vec![0xff]));
+    assert_invalid_field(&bad, "info.name");
+
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"v2.bin".to_vec())),
+        (b"piece length", Value::Int(16384)),
+        (b"file tree", Value::Dict(BTreeMap::new())),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+    assert_eq!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::Unsupported("BitTorrent v2-only torrents"))
+    );
 }

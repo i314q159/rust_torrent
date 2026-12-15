@@ -3,11 +3,13 @@
 //! 本模块不依赖 tokio，可直接同步调用。
 
 mod path;
+mod torrent;
 
 #[cfg(test)]
 mod tests;
 
 pub use path::validate_path_component;
+pub use torrent::{FileEntry, TorrentMeta};
 
 use std::fmt;
 
