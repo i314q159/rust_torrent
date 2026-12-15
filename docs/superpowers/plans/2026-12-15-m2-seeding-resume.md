@@ -2470,7 +2470,7 @@ async fn restart_restores_resume_progress() {
 
     {
         let session = Session::open(&data_dir.path).unwrap();
-        session.set_download_limit(Some(32_768));
+        session.set_download_limit(Some(32_768)).unwrap();
         let id = session.add_torrent(meta, save_dir.path.clone()).unwrap();
         wait_until_completed_pieces(&session, id, 1, Duration::from_secs(10)).await;
         session.pause_torrent(id).unwrap();
@@ -2542,7 +2542,7 @@ async fn startup_verification_discards_corrupt_owned_pieces() {
 
     {
         let session = Session::open(&data_dir.path).unwrap();
-        session.set_download_limit(Some(32_768));
+        session.set_download_limit(Some(32_768)).unwrap();
         let id = session.add_torrent(meta, save_dir.path.clone()).unwrap();
         wait_until_completed_pieces(&session, id, 1, Duration::from_secs(10)).await;
         session.pause_torrent(id).unwrap();
