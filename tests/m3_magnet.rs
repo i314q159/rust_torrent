@@ -202,3 +202,50 @@ async fn torrent_serves_metadata_to_peer_with_non_default_id() {
     seeder_task.abort();
     tracker_task.abort();
 }
+
+#[tokio::test]
+async fn magnet_abandons_peer_stalled_on_wrong_total_size() {
+    let content: Vec<u8> = (0..70_000u32).map(|i| (i % 227) as u8).collect();
+    let placeholder = common::single_file_torrent(
+        "data.bin",
+        &content,
+        32_768,
+        "http://127.0.0.1:1/announce",
+    );
+    let info_hash = placeholder.info_hash.0;
+    let (stall_addr, stall_task) = common::spawn_stall_metadata_peer(info_hash).await;
+    let (honest_addr, honest_task) =
+        common::spawn_metadata_peer(placeholder, content.clone()).await;
+    let (tracker_addr, _requests, tracker_task) =
+        common::spawn_http_tracker(vec![stall_addr, honest_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::single_file_torrent("data.bin", &content, 32_768, &tracker_url);
+    let encoded_tracker =
+        percent_encoding::utf8_percent_encode(&tracker_url, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+    let magnet_uri = format!(
+        "magnet:?xt=urn:btih:{}&dn=data.bin&tr={}",
+        meta.info_hash.to_hex(),
+        encoded_tracker
+    );
+    let magnet = MagnetLink::parse(&magnet_uri).unwrap();
+
+    let dir = common::TempDir::new();
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_magnet(magnet, dir.path.clone()).unwrap();
+    // 首个来源错误宣告 total_size=20000 后停发分片：应在单次尝试超时（6s）后被放弃，
+    // 并由诚实 peer 在整体 20s 超时内完成。
+    session
+        .wait_for_completion(id, Duration::from_secs(20))
+        .await
+        .unwrap();
+
+    let status = session.status(id).unwrap();
+    assert_eq!(status.state, TorrentState::Completed);
+    assert_eq!(status.name, "data.bin");
+    assert_eq!(std::fs::read(dir.path.join("data.bin")).unwrap(), content);
+
+    stall_task.abort();
+    honest_task.abort();
+    tracker_task.abort();
+}

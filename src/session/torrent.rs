@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -28,7 +28,6 @@ const MAX_UNCHOKED: usize = 4;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 // 单个 peer 连接最多可请求完整 MAX_METADATA_SIZE 元数据（256 * 16 KiB = 4 MiB）。
 const MAX_METADATA_RESPONSES_PER_PEER: u32 = (MAX_METADATA_SIZE / METADATA_PIECE_SIZE) as u32;
-const MAX_METADATA_HASH_FAILURES: u32 = 3;
 
 struct PeerState {
     addr: SocketAddr,
@@ -204,7 +203,6 @@ struct MetadataPeer {
     ctrl_tx: mpsc::UnboundedSender<PeerCommand>,
     remote_metadata_id: Option<u8>,
     handshake_done: bool,
-    rejected_pieces: HashSet<u32>,
 }
 
 impl MetadataPeer {
@@ -226,6 +224,14 @@ impl MetadataPeer {
     }
 }
 
+/// 单一来源元数据获取尝试：同一时刻只向一个 peer 请求，分片不跨 peer 混合。
+struct Attempt {
+    peer: u64,
+    total_size: Option<usize>,
+    chunks: HashMap<u32, Vec<u8>>,
+    started: Instant,
+}
+
 /// 当前应请求的最低缺失分片；总大小未知时始终为 piece 0。
 fn lowest_missing_piece(
     total_size: Option<usize>,
@@ -240,6 +246,19 @@ fn lowest_missing_piece(
     }
 }
 
+/// 选取最低 peer id 的合格来源：未标记为恶意且已宣告非零 ut_metadata id。
+/// 每次失败尝试都会把对应 peer 加入 bad_peers，因此每个 peer 至多被尝试一次。
+fn pick_attempt_peer(
+    peer_links: &HashMap<u64, MetadataPeer>,
+    bad_peers: &HashSet<u64>,
+) -> Option<u64> {
+    peer_links
+        .iter()
+        .filter(|(id, link)| !bad_peers.contains(id) && link.remote_metadata_id.is_some())
+        .map(|(id, _)| *id)
+        .min()
+}
+
 async fn fetch_metadata(
     info_hash: [u8; 20],
     our_peer_id: [u8; 20],
@@ -247,6 +266,8 @@ async fn fetch_metadata(
     peers: &[SocketAddr],
 ) -> Result<Vec<u8>, String> {
     const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+    const METADATA_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+    const MAX_METADATA_ATTEMPTS: usize = 4;
     let (events_tx, mut events_rx) = mpsc::channel::<PeerEvent>(256);
     let mut handles = Vec::new();
     let mut peer_links: HashMap<u64, MetadataPeer> = HashMap::new();
@@ -287,7 +308,6 @@ async fn fetch_metadata(
                 ctrl_tx,
                 remote_metadata_id: None,
                 handshake_done: false,
-                rejected_pieces: HashSet::new(),
             },
         );
         handles.push(handle.task);
@@ -301,13 +321,77 @@ async fn fetch_metadata(
     }
 
     let exchange = timeout(METADATA_TIMEOUT, async move {
-        let mut total_size: Option<usize> = None;
-        let mut chunks: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut attempt: Option<Attempt> = None;
         let mut bad_peers: HashSet<u64> = HashSet::new();
-        let mut hash_failures: u32 = 0;
+        let mut attempts_made: usize = 0;
+        let mut last_error: Option<String> = None;
         loop {
-            let Some(event) = events_rx.recv().await else {
-                return Err("all peers disconnected before metadata".to_owned());
+            // 没有进行中的尝试时，选取最低 peer id 的合格来源并只向它请求 piece 0。
+            if attempt.is_none() {
+                if attempts_made >= MAX_METADATA_ATTEMPTS {
+                    return Err(last_error
+                        .unwrap_or_else(|| "metadata hash mismatch".to_owned()));
+                }
+                match pick_attempt_peer(&peer_links, &bad_peers) {
+                    Some(next) => {
+                        attempts_made += 1;
+                        if let Some(link) = peer_links.get(&next) {
+                            link.send_request(0);
+                        }
+                        attempt = Some(Attempt {
+                            peer: next,
+                            total_size: None,
+                            chunks: HashMap::new(),
+                            started: Instant::now(),
+                        });
+                    }
+                    None => {
+                        if peer_links.is_empty() {
+                            return Err("all peers disconnected before metadata".to_owned());
+                        }
+                        let pending_handshake = peer_links
+                            .iter()
+                            .any(|(id, link)| !bad_peers.contains(id) && !link.handshake_done);
+                        if !pending_handshake {
+                            // 没有可用来源且不会再有新握手：无需等到整体超时。
+                            return Err(last_error
+                                .unwrap_or_else(|| "no peer supports ut_metadata".to_owned()));
+                        }
+                    }
+                }
+            }
+            let event = if let Some(active_peer) = attempt.as_ref().map(|current| current.peer) {
+                let elapsed = attempt
+                    .as_ref()
+                    .map(|current| current.started.elapsed())
+                    .unwrap_or_default();
+                match METADATA_ATTEMPT_TIMEOUT.checked_sub(elapsed) {
+                    Some(remaining) => match timeout(remaining, events_rx.recv()).await {
+                        Ok(Some(event)) => event,
+                        Ok(None) => {
+                            return Err("all peers disconnected before metadata".to_owned());
+                        }
+                        Err(_) => {
+                            bad_peers.insert(active_peer);
+                            last_error = Some("metadata attempt timed out".to_owned());
+                            attempt = None;
+                            continue;
+                        }
+                    },
+                    None => {
+                        bad_peers.insert(active_peer);
+                        last_error = Some("metadata attempt timed out".to_owned());
+                        attempt = None;
+                        continue;
+                    }
+                }
+            } else {
+                match events_rx.recv().await {
+                    Some(event) => event,
+                    None => {
+                        return Err("all peers disconnected before metadata".to_owned());
+                    }
+                }
             };
             match event {
                 PeerEvent::Extended { peer, id, payload } => {
@@ -325,21 +409,16 @@ async fn fetch_metadata(
                         if let Some(id) = handshake.ut_metadata {
                             // BEP 10：仅当本次握手显式携带 ut_metadata 时更新映射；
                             // 0 表示禁用，缺席表示保持原值。
-                            let previous = link.remote_metadata_id;
                             let updated = if id == 0 { None } else { Some(id) };
                             link.remote_metadata_id = updated;
-                            if updated.is_some() && previous.is_none() {
-                                if let Some(next) = lowest_missing_piece(total_size, &chunks) {
-                                    link.send_request(next);
-                                }
+                            if updated.is_none()
+                                && attempt.as_ref().is_some_and(|current| current.peer == peer)
+                            {
+                                // 当前来源在尝试过程中禁用 ut_metadata：该尝试作废。
+                                bad_peers.insert(peer);
+                                attempt = None;
+                                last_error = Some("metadata disabled by peer".to_owned());
                             }
-                        }
-                        let potential_server = peer_links.iter().any(|(other, link)| {
-                            !bad_peers.contains(other)
-                                && (link.remote_metadata_id.is_some() || !link.handshake_done)
-                        });
-                        if hash_failures > 0 && !potential_server {
-                            return Err("metadata hash mismatch".to_owned());
                         }
                     } else if id == UT_METADATA_ID {
                         let Ok(message) = MetadataMessage::decode(&payload) else {
@@ -351,132 +430,98 @@ async fn fetch_metadata(
                                 total_size: declared,
                                 metadata,
                             } => {
-                                // 先完整校验再提交 total_size 与分片，避免恶意 peer 用
-                                // 非法 Data 消息污染候选状态。
+                                // 只接受当前单一来源 peer 的 Data；其他 peer 的数据一律忽略，
+                                // 避免把不同来源的分片混合后误伤诚实 peer。
+                                let Some(active_peer) = attempt.as_ref().map(|current| current.peer)
+                                else {
+                                    continue;
+                                };
+                                if active_peer != peer {
+                                    continue;
+                                }
+                                // 先完整校验再提交 total_size 与分片，
+                                // 非法/不一致的数据不改变当前尝试状态。
                                 let total = declared as usize;
                                 if total == 0 || total > MAX_METADATA_SIZE {
                                     continue;
                                 }
-                                if let Some(existing) = total_size {
-                                    if existing != total {
+                                let completed = {
+                                    let Some(current) = attempt.as_mut() else {
                                         continue;
-                                    }
-                                }
-                                let chunk_count = total.div_ceil(METADATA_PIECE_SIZE);
-                                if piece as usize >= chunk_count {
-                                    continue;
-                                }
-                                let expected_len = (total
-                                    - piece as usize * METADATA_PIECE_SIZE)
-                                    .min(METADATA_PIECE_SIZE);
-                                if metadata.len() != expected_len {
-                                    continue;
-                                }
-                                total_size = Some(total);
-                                chunks.entry(piece).or_insert(metadata);
-                                if chunks.len() == chunk_count {
-                                    let mut info_bytes = Vec::with_capacity(total);
-                                    let mut complete = true;
-                                    for index in 0..chunk_count {
-                                        if let Some(chunk) = chunks.get(&(index as u32)) {
-                                            info_bytes.extend_from_slice(chunk);
-                                        } else {
-                                            complete = false;
-                                            break;
-                                        }
-                                    }
-                                    if !complete {
-                                        continue;
-                                    }
-                                    use sha1::{Digest, Sha1};
-                                    let digest = Sha1::digest(&info_bytes);
-                                    let mut hash = [0u8; 20];
-                                    hash.copy_from_slice(digest.as_slice());
-                                    if hash == info_hash {
-                                        return Ok(info_bytes);
-                                    }
-                                    // SHA-1 不符：标记完成组装的 peer 为恶意、清空候选
-                                    // 状态，并向其他剩余 peer 重试，而不是立即失败。
-                                    bad_peers.insert(peer);
-                                    if let Some(link) = peer_links.get_mut(&peer) {
-                                        link.remote_metadata_id = None;
-                                    }
-                                    total_size = None;
-                                    chunks.clear();
-                                    hash_failures += 1;
-                                    let retry_target =
-                                        peer_links.iter().find_map(|(other, link)| {
-                                            if bad_peers.contains(other) {
-                                                return None;
-                                            }
-                                            link.remote_metadata_id.map(|_| *other)
-                                        });
-                                    let pending_handshake = peer_links.iter().any(|(other, link)| {
-                                        !bad_peers.contains(other) && !link.handshake_done
-                                    });
-                                    match retry_target {
-                                        Some(other)
-                                            if hash_failures < MAX_METADATA_HASH_FAILURES =>
-                                        {
-                                            if let Some(link) = peer_links.get(&other) {
-                                                link.send_request(0);
-                                            }
-                                        }
-                                        None
-                                            if pending_handshake
-                                                && hash_failures < MAX_METADATA_HASH_FAILURES => {}
-                                        _ => {
-                                            return Err("metadata hash mismatch".to_owned());
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if let Some(link) = peer_links.get(&peer) {
-                                    if link.remote_metadata_id.is_some() {
-                                        if let Some(next) =
-                                            lowest_missing_piece(total_size, &chunks)
-                                        {
-                                            link.send_request(next);
-                                        }
-                                    }
-                                }
-                            }
-                            MetadataMessage::Reject { piece } => {
-                                let Some(link) = peer_links.get_mut(&peer) else {
-                                    continue;
-                                };
-                                let relevant = match total_size {
-                                    Some(total) => {
-                                        (piece as usize) < total.div_ceil(METADATA_PIECE_SIZE)
-                                    }
-                                    None => piece == 0,
-                                };
-                                if relevant && link.rejected_pieces.len() < 512 {
-                                    link.rejected_pieces.insert(piece);
-                                }
-                                // 仅当所有剩余非恶意 peer 都已宣告 ut_metadata 且都拒绝了
-                                // 当前所需分片时才提前失败，避免单个恶意 peer 用 Reject 中止。
-                                if let Some(needed) = lowest_missing_piece(total_size, &chunks) {
-                                    let mut any_good = false;
-                                    let mut all_rejected = true;
-                                    for (other, link) in peer_links.iter() {
-                                        if bad_peers.contains(other) {
+                                    };
+                                    if let Some(existing) = current.total_size {
+                                        if existing != total {
                                             continue;
                                         }
-                                        any_good = true;
-                                        let rejected = link.remote_metadata_id.is_some()
-                                            && link.rejected_pieces.contains(&needed);
-                                        if !rejected {
-                                            all_rejected = false;
+                                    }
+                                    let chunk_count = total.div_ceil(METADATA_PIECE_SIZE);
+                                    if piece as usize >= chunk_count {
+                                        continue;
+                                    }
+                                    let expected_len = (total
+                                        - piece as usize * METADATA_PIECE_SIZE)
+                                        .min(METADATA_PIECE_SIZE);
+                                    if metadata.len() != expected_len {
+                                        continue;
+                                    }
+                                    current.total_size = Some(total);
+                                    current.chunks.entry(piece).or_insert(metadata);
+                                    if current.chunks.len() == chunk_count {
+                                        let mut info_bytes = Vec::with_capacity(total);
+                                        let mut complete = true;
+                                        for index in 0..chunk_count {
+                                            if let Some(chunk) = current.chunks.get(&(index as u32))
+                                            {
+                                                info_bytes.extend_from_slice(chunk);
+                                            } else {
+                                                complete = false;
+                                                break;
+                                            }
                                         }
+                                        if complete { Some(info_bytes) } else { None }
+                                    } else {
+                                        // 继续向同一来源请求最低缺失分片。
+                                        if let Some(next) = lowest_missing_piece(
+                                            current.total_size,
+                                            &current.chunks,
+                                        ) {
+                                            if let Some(link) = peer_links.get(&active_peer) {
+                                                link.send_request(next);
+                                            }
+                                        }
+                                        continue;
                                     }
-                                    if any_good && all_rejected {
-                                        return Err("metadata request rejected by all peers".to_owned());
-                                    }
+                                };
+                                let Some(info_bytes) = completed else {
+                                    continue;
+                                };
+                                use sha1::{Digest, Sha1};
+                                let digest = Sha1::digest(&info_bytes);
+                                let mut hash = [0u8; 20];
+                                hash.copy_from_slice(digest.as_slice());
+                                if hash == info_hash {
+                                    return Ok(info_bytes);
+                                }
+                                // 单源组装结果哈希不符：唯一供给者即恶意 peer，标记后
+                                // 丢弃本次尝试，下一轮改向其他 peer 从 piece 0 重试。
+                                let failed_peer = attempt.as_ref().map(|current| current.peer);
+                                if let Some(failed_peer) = failed_peer {
+                                    bad_peers.insert(failed_peer);
+                                }
+                                attempt = None;
+                                last_error = Some("metadata hash mismatch".to_owned());
+                            }
+                            MetadataMessage::Reject { .. } => {
+                                // 仅当前来源的 Reject 会使本次尝试失败；其他 peer 的忽略。
+                                if attempt.as_ref().is_some_and(|current| current.peer == peer) {
+                                    bad_peers.insert(peer);
+                                    attempt = None;
+                                    last_error =
+                                        Some("metadata request rejected by peer".to_owned());
                                 }
                             }
                             MetadataMessage::Request { piece } => {
-                                // 元数据尚未取得，按 BEP 9 向请求方返回 Reject。
+                                // 元数据尚未取得，按 BEP 9 向请求方返回 Reject（有界通道）。
                                 if let Some(link) = peer_links.get(&peer) {
                                     if let Some(remote_id) = link.remote_metadata_id {
                                         link.send_response(
@@ -492,24 +537,12 @@ async fn fetch_metadata(
                 PeerEvent::Disconnected { peer, .. } => {
                     peer_links.remove(&peer);
                     bad_peers.remove(&peer);
+                    if attempt.as_ref().is_some_and(|current| current.peer == peer) {
+                        attempt = None;
+                        last_error = Some("metadata peer disconnected".to_owned());
+                    }
                     if peer_links.is_empty() {
                         return Err("all peers disconnected before metadata".to_owned());
-                    }
-                    if peer_links.keys().all(|id| bad_peers.contains(id)) {
-                        return Err("metadata hash mismatch".to_owned());
-                    }
-                    // 断开的 peer 可能带走了未完成的请求：向剩余已宣告 ut_metadata 的
-                    // 非恶意 peer 重发最低缺失分片（未知总大小时重发 piece 0）。
-                    if let Some(next) = lowest_missing_piece(total_size, &chunks) {
-                        if let Some(link) = peer_links.iter().find_map(|(id, link)| {
-                            if bad_peers.contains(id) {
-                                None
-                            } else {
-                                link.remote_metadata_id.map(|_| link)
-                            }
-                        }) {
-                            link.send_request(next);
-                        }
                     }
                 }
                 _ => {}

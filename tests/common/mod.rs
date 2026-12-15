@@ -998,3 +998,96 @@ async fn serve_metadata_requester(
         }
     }
 }
+
+/// 错误 total_size 的卡死 peer：通告 ut_metadata=1；对 piece 0 返回语法合法且与所宣告
+/// total_size=20000 一致的 16 KiB 分片（chunk_count=2），随后对 piece 1 的请求保持沉默，
+/// 用于验证单一来源尝试会超时放弃并切换到诚实 peer，而不是阻塞到整体超时。
+pub async fn spawn_stall_metadata_peer(info_hash: [u8; 20]) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut hs = [0u8; 68];
+                if socket.read_exact(&mut hs).await.is_err() {
+                    return;
+                }
+                let Ok(handshake) = Handshake::decode(&hs) else {
+                    return;
+                };
+                if handshake.info_hash != info_hash {
+                    return;
+                }
+                let peer_id = *b"-RT9006-stallpeer001";
+                if socket
+                    .write_all(&Handshake::new(info_hash, peer_id).encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let exth = ExtendedHandshake {
+                    ut_metadata: Some(UT_METADATA_ID),
+                    ut_pex: None,
+                    listen_port: None,
+                }
+                .encode();
+                if socket
+                    .write_all(
+                        &Message::Extended {
+                            id: EXT_HANDSHAKE_ID,
+                            payload: exth,
+                        }
+                        .encode(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    let Some(message) = read_test_message(&mut socket).await else {
+                        return;
+                    };
+                    match message {
+                        Message::Interested => {
+                            if socket.write_all(&Message::Unchoke.encode()).await.is_err() {
+                                return;
+                            }
+                        }
+                        Message::Extended { id, payload } if id == UT_METADATA_ID => {
+                            if let Ok(MetadataMessage::Request { piece: 0 }) =
+                                MetadataMessage::decode(&payload)
+                            {
+                                let chunk0 = MetadataMessage::Data {
+                                    piece: 0,
+                                    total_size: 20_000,
+                                    metadata: vec![0xAA; METADATA_PIECE_SIZE],
+                                }
+                                .encode();
+                                if socket
+                                    .write_all(
+                                        &Message::Extended {
+                                            id: UT_METADATA_ID,
+                                            payload: chunk0,
+                                        }
+                                        .encode(),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
