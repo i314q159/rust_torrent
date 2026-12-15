@@ -2,6 +2,7 @@
 //!
 //! 本模块不依赖 tokio，可直接同步调用。
 
+mod decode;
 mod encode;
 
 #[cfg(test)]
@@ -9,6 +10,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 
+pub use decode::decode;
 pub use encode::encode;
 
 /// bencode 解析的嵌套深度上限。

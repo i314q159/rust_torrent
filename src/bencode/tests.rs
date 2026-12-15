@@ -43,3 +43,133 @@ fn value_accessors_return_expected_types() {
     assert!(Value::List(vec![]).as_list().unwrap().is_empty());
     assert_eq!(Value::Int(1).as_bytes(), None);
 }
+
+#[test]
+fn decodes_ints() {
+    assert_eq!(decode(b"i0e").unwrap(), Value::Int(0));
+    assert_eq!(decode(b"i42e").unwrap(), Value::Int(42));
+    assert_eq!(decode(b"i-7e").unwrap(), Value::Int(-7));
+    assert_eq!(
+        decode(b"i-9223372036854775808e").unwrap(),
+        Value::Int(i64::MIN)
+    );
+    assert_eq!(
+        decode(b"i9223372036854775807e").unwrap(),
+        Value::Int(i64::MAX)
+    );
+}
+
+#[test]
+fn rejects_invalid_ints() {
+    for input in [
+        &b"ie"[..],
+        &b"i03e"[..],
+        &b"i-0e"[..],
+        &b"i-03e"[..],
+        &b"i+1e"[..],
+        &b"i 1e"[..],
+        &b"i1xe"[..],
+        &b"i9223372036854775808e"[..],
+        &b"i"[..],
+    ] {
+        assert!(decode(input).is_err(), "should reject {input:?}");
+    }
+}
+
+#[test]
+fn decodes_byte_strings() {
+    assert_eq!(decode(b"4:spam").unwrap(), Value::Bytes(b"spam".to_vec()));
+    assert_eq!(decode(b"0:").unwrap(), Value::Bytes(Vec::new()));
+    assert_eq!(
+        decode(b"3:\x00\xff\x01").unwrap(),
+        Value::Bytes(vec![0, 0xff, 1])
+    );
+}
+
+#[test]
+fn rejects_bad_byte_strings() {
+    for input in [
+        &b"4:spa"[..],
+        &b"-1:a"[..],
+        &b"01:a"[..],
+        &b"00:a"[..],
+        &b":a"[..],
+        &b"3a"[..],
+        &b"18446744073709551616:a"[..],
+    ] {
+        assert!(decode(input).is_err(), "should reject {input:?}");
+    }
+}
+
+#[test]
+fn decodes_containers_and_dicts() {
+    let input = b"d3:bar4:spam3:foo1:z4:listli1ei-2e1:xee";
+    let mut expected = BTreeMap::new();
+    expected.insert(b"bar".to_vec(), Value::Bytes(b"spam".to_vec()));
+    expected.insert(b"foo".to_vec(), Value::Bytes(b"z".to_vec()));
+    expected.insert(
+        b"list".to_vec(),
+        Value::List(vec![
+            Value::Int(1),
+            Value::Int(-2),
+            Value::Bytes(b"x".to_vec()),
+        ]),
+    );
+    assert_eq!(decode(input).unwrap(), Value::Dict(expected));
+}
+
+#[test]
+fn decodes_unsorted_dict_keys() {
+    assert_eq!(
+        decode(b"d1:bi1e1:ai2ee").unwrap(),
+        decode(b"d1:ai2e1:bi1ee").unwrap()
+    );
+}
+
+#[test]
+fn rejects_duplicate_dict_key() {
+    assert_eq!(
+        decode(b"d1:ai1e1:ai2ee"),
+        Err(BencodeError::DuplicateKey(7))
+    );
+}
+
+#[test]
+fn rejects_trailing_data() {
+    assert_eq!(decode(b"i1ei2e"), Err(BencodeError::TrailingData(3)));
+}
+
+#[test]
+fn enforces_depth_limit() {
+    let mut ok = vec![b'l'; MAX_DEPTH];
+    ok.extend_from_slice(b"i1e");
+    ok.extend(std::iter::repeat_n(b'e', MAX_DEPTH));
+    assert!(decode(&ok).is_ok());
+
+    let mut too_deep = vec![b'l'; MAX_DEPTH + 1];
+    too_deep.extend_from_slice(b"i1e");
+    too_deep.extend(std::iter::repeat_n(b'e', MAX_DEPTH + 1));
+    assert!(matches!(
+        decode(&too_deep),
+        Err(BencodeError::DepthLimit {
+            limit: MAX_DEPTH,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rejects_malformed_structure() {
+    for input in [
+        &b""[..],
+        &b"l"[..],
+        &b"d"[..],
+        &b"d1:ae"[..],
+        &b"d1:ai1e"[..],
+        &b"x"[..],
+        &b"l1:a"[..],
+        &b"d1:a"[..],
+    ] {
+        assert!(decode(input).is_err(), "should reject {input:?}");
+    }
+}
