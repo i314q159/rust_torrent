@@ -12,7 +12,7 @@ use super::choke::{ChokeAction, ChokeAlgorithm};
 use super::peer::{PeerCommand, PeerEvent, encode_bitfield, spawn_peer};
 use super::{SessionInner, TorrentId, TorrentState, TorrentStatus};
 use crate::metainfo::{MagnetLink, TorrentMeta};
-use crate::picker::{BlockId, Picker};
+use crate::picker::{BlockId, FilePriority, Picker, piece_priority_map};
 use crate::storage::TorrentStorage;
 use crate::tracker::{self, AnnounceEvent, AnnounceRequest};
 use crate::bencode::raw_dict_value;
@@ -22,7 +22,7 @@ use crate::wire::ext::{
 };
 
 const PER_PEER_PIPELINE: usize = 16;
-const MAX_PEERS: usize = 50;
+const ABSOLUTE_MAX_PEERS: usize = 200;
 const MAX_SEEN_PEERS: usize = 4096;
 const MAX_UNCHOKED: usize = 4;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -76,10 +76,11 @@ pub(super) async fn run_torrent(
     id: TorrentId,
     meta: TorrentMeta,
     storage: Arc<TorrentStorage>,
+    priorities: Vec<FilePriority>,
     shared: Arc<SessionInner>,
     generation: u64,
 ) {
-    let _ = run_torrent_inner(id, &meta, &storage, &shared, generation).await;
+    let _ = run_torrent_inner(id, &meta, &storage, priorities, &shared, generation).await;
 }
 
 pub(super) async fn run_magnet(
@@ -96,9 +97,18 @@ pub(super) async fn run_magnet(
             return;
         }
     };
+    let priorities = vec![FilePriority::Normal; setup.meta.files.len()];
     // 元数据已注册后，下载器的 publish_status 会按代际门控发布 Failed/Completed；
     // 忽略其终止错误，避免完成后的错误（如做种阶段上传失败）把 Completed 覆盖为 Failed。
-    let _ = run_torrent_inner(id, &setup.meta, &setup.storage, &shared, generation).await;
+    let _ = run_torrent_inner(
+        id,
+        &setup.meta,
+        &setup.storage,
+        priorities,
+        &shared,
+        generation,
+    )
+    .await;
 }
 
 struct MagnetSetup {
@@ -113,11 +123,14 @@ async fn prepare_magnet(
     shared: &Arc<SessionInner>,
 ) -> Result<MagnetSetup, String> {
     let peer_addresses = discover_magnet_peers(magnet, shared).await?;
+    let config = shared.config();
+    let max_peers = config.max_connections.clamp(1, ABSOLUTE_MAX_PEERS);
     let info_bytes = fetch_metadata(
         magnet.info_hash.0,
         shared.peer_id(),
-        shared.config().listen_port,
+        config.listen_port,
         &peer_addresses,
+        max_peers,
     )
     .await?;
     let raw_torrent = build_torrent_bytes(magnet, &info_bytes);
@@ -264,6 +277,7 @@ async fn fetch_metadata(
     our_peer_id: [u8; 20],
     listen_port: u16,
     peers: &[SocketAddr],
+    max_peers: usize,
 ) -> Result<Vec<u8>, String> {
     const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
     const METADATA_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -283,7 +297,7 @@ async fn fetch_metadata(
         .iter()
         .copied()
         .filter(|addr| seen.insert(*addr))
-        .take(MAX_PEERS)
+        .take(max_peers)
     {
         let peer = next_peer;
         next_peer += 1;
@@ -563,6 +577,7 @@ async fn run_torrent_inner(
     id: TorrentId,
     meta: &TorrentMeta,
     storage: &Arc<TorrentStorage>,
+    priorities: Vec<FilePriority>,
     shared: &Arc<SessionInner>,
     generation: u64,
 ) -> Result<(), String> {
@@ -608,13 +623,26 @@ async fn run_torrent_inner(
         let meta = meta.clone();
         let storage = Arc::clone(storage);
         let owned = verified_owned.clone();
+        let priorities_for_save = priorities.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = shared.save_progress(&meta, &storage, &owned);
+            let _ = shared.save_progress(&meta, &storage, &owned, &priorities_for_save);
         })
         .await;
     }
 
     let mut picker = Picker::new(meta.total_length, meta.piece_length);
+    let files_layout: Vec<(u64, u64)> = meta
+        .files
+        .iter()
+        .map(|file| (file.offset, file.length))
+        .collect();
+    let piece_priorities = piece_priority_map(
+        meta.total_length,
+        meta.piece_length,
+        &files_layout,
+        &priorities,
+    );
+    picker.set_piece_priorities(&piece_priorities);
     let mut progress = Progress {
         downloaded: 0,
         uploaded: 0,
@@ -672,6 +700,7 @@ async fn run_torrent_inner(
         id,
         meta,
         storage,
+        priorities,
         shared,
         generation,
         picker,
@@ -724,6 +753,7 @@ async fn download(
     id: TorrentId,
     meta: &TorrentMeta,
     storage: &Arc<TorrentStorage>,
+    priorities: Vec<FilePriority>,
     shared: &Arc<SessionInner>,
     generation: u64,
     picker: Picker,
@@ -760,12 +790,18 @@ async fn download(
         }
     };
 
+    let config = shared.config();
     let ext_handshake = ExtendedHandshake {
         ut_metadata: Some(UT_METADATA_ID),
-        ut_pex: Some(UT_PEX_ID),
-        listen_port: Some(shared.config().listen_port),
+        ut_pex: if config.pex_enabled {
+            Some(UT_PEX_ID)
+        } else {
+            None
+        },
+        listen_port: Some(config.listen_port),
     }
     .encode();
+    let max_peers = config.max_connections.clamp(1, ABSOLUTE_MAX_PEERS);
     let metadata_bytes = raw_dict_value(&meta.raw_bytes, b"info")
         .ok()
         .flatten()
@@ -780,7 +816,7 @@ async fn download(
     for address in peer_addresses
         .into_iter()
         .filter(|address| seen.insert(*address))
-        .take(MAX_PEERS)
+        .take(max_peers)
     {
         let peer = next_peer;
         next_peer += 1;
@@ -823,6 +859,7 @@ async fn download(
         id,
         meta,
         storage: Arc::clone(storage),
+        priorities,
         shared: Arc::clone(shared),
         generation,
         progress,
@@ -850,6 +887,7 @@ struct Downloader<'a> {
     id: TorrentId,
     meta: &'a TorrentMeta,
     storage: Arc<TorrentStorage>,
+    priorities: Vec<FilePriority>,
     shared: Arc<SessionInner>,
     generation: u64,
     progress: Progress,
@@ -969,7 +1007,7 @@ impl Downloader<'_> {
                 }
                 PeerEvent::Disconnected { peer, reason } => {
                     if let Some(state) = self.peers.get(&peer) {
-                        if state.pex_announced {
+                        if state.pex_announced && self.shared.config().pex_enabled {
                             let pex_payload = PexMessage {
                                 added: Vec::new(),
                                 dropped: vec![state.addr],
@@ -1082,6 +1120,9 @@ impl Downloader<'_> {
             return Ok(());
         }
         if id == UT_PEX_ID {
+            if !self.shared.config().pex_enabled {
+                return Ok(());
+            }
             let Ok(pex) = PexMessage::decode(&payload) else {
                 return Ok(());
             };
@@ -1096,7 +1137,12 @@ impl Downloader<'_> {
         if !self.seen_peers.contains(&addr) && self.seen_peers.len() >= MAX_SEEN_PEERS {
             return;
         }
-        if self.peers.len() >= MAX_PEERS || !self.seen_peers.insert(addr) {
+        let max_peers = self
+            .shared
+            .config()
+            .max_connections
+            .clamp(1, ABSOLUTE_MAX_PEERS);
+        if self.peers.len() >= max_peers || !self.seen_peers.insert(addr) {
             return;
         }
         let peer = self.next_peer;
@@ -1147,6 +1193,9 @@ impl Downloader<'_> {
     /// peer 首次产生活动事件时，向其他已通告 ut_pex 的 peer 广播该 peer 的 added，
     /// 只在连接真正建立后通告，而不是在地址刚被 spawn 时。
     fn note_peer_activity(&mut self, peer: u64) {
+        if !self.shared.config().pex_enabled {
+            return;
+        }
         let addr = match self.peers.get_mut(&peer) {
             Some(state) if !state.pex_announced => {
                 state.pex_announced = true;
@@ -1210,8 +1259,9 @@ impl Downloader<'_> {
         let meta = self.meta.clone();
         let storage = Arc::clone(&self.storage);
         let owned = self.picker.owned_bits();
+        let priorities = self.priorities.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            shared.save_progress(&meta, &storage, &owned)
+            shared.save_progress(&meta, &storage, &owned, &priorities)
         })
         .await;
     }

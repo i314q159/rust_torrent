@@ -304,6 +304,7 @@ async fn open_loads_persisted_config_and_torrent() {
         upload_limit: Some(1024),
         max_active_downloads: 1,
         max_active_seeds: 2,
+        ..SessionConfig::default()
     };
     persistence.save_config(&config).unwrap();
     let meta = sample_meta();
@@ -314,6 +315,7 @@ async fn open_loads_persisted_config_and_torrent() {
         save_path: save_dir.clone(),
         owned_bitfield: store::pack_bitfield(&[false]),
         files: Vec::new(),
+        file_priorities: Vec::new(),
     };
     persistence.save_resume(&resume).unwrap();
 
@@ -375,6 +377,7 @@ async fn open_skips_corrupt_resume_and_loads_valid_torrent() {
             save_path: valid_save.clone(),
             owned_bitfield: store::pack_bitfield(&[false]),
             files: Vec::new(),
+            file_priorities: Vec::new(),
         })
         .unwrap();
     std::fs::write(
@@ -410,6 +413,7 @@ async fn open_skips_corrupt_torrent_and_loads_valid_torrent() {
             save_path: valid_save.clone(),
             owned_bitfield: store::pack_bitfield(&[false]),
             files: Vec::new(),
+            file_priorities: Vec::new(),
         })
         .unwrap();
     std::fs::write(
@@ -640,4 +644,64 @@ async fn peer_worker_disconnects_on_oversized_extended_payload() {
     assert!(disconnected);
     server.await.unwrap();
     handle.task.await.unwrap();
+}
+
+#[test]
+fn add_torrent_with_options_validates_and_honors_start_paused() {
+    let save_dir = temp_dir("options_paused");
+    let session = Session::new(SessionConfig::default());
+    let meta = sample_meta();
+    assert!(matches!(
+        session.add_torrent_with_options(
+            meta.clone(),
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: vec![crate::picker::FilePriority::Normal; 2],
+                start_paused: false,
+            },
+        ),
+        Err(SessionError::InvalidOptions(_))
+    ));
+
+    let id = session
+        .add_torrent_with_options(
+            meta,
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: vec![crate::picker::FilePriority::Skip],
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+    assert!(session.inner.generations.lock().unwrap().get(&id).is_none());
+    assert!(session.inner.tasks.lock().unwrap().get(&id).is_none());
+    // 全部文件为 Skip 时不创建数据文件。
+    assert!(!save_dir.join("a.bin").exists());
+
+    assert!(matches!(
+        session.set_file_priorities(TorrentId(999), &[]),
+        Err(SessionError::UnknownTorrent(TorrentId(999)))
+    ));
+    assert!(matches!(
+        session.remove_torrent(TorrentId(999), false),
+        Err(SessionError::UnknownTorrent(TorrentId(999)))
+    ));
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn set_file_priorities_requires_metadata_for_magnet() {
+    let session = Session::new(SessionConfig::default());
+    let save_dir = temp_dir("magnet_prio");
+    let magnet = crate::metainfo::MagnetLink::parse(
+        "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce",
+    )
+    .unwrap();
+    let id = session.add_magnet(magnet, save_dir.clone()).unwrap();
+    assert!(matches!(
+        session.set_file_priorities(id, &[crate::picker::FilePriority::Normal]),
+        Err(SessionError::MetadataUnavailable)
+    ));
+    let _ = std::fs::remove_dir_all(&save_dir);
 }

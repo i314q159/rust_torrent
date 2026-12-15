@@ -39,6 +39,13 @@ struct StoredConfig {
     upload_limit: u64,
     max_active_downloads: usize,
     max_active_seeds: usize,
+    max_connections: usize,
+    download_dir: String,
+    dht_enabled: bool,
+    pex_enabled: bool,
+    minimize_to_tray: bool,
+    close_to_tray: bool,
+    start_minimized: bool,
 }
 
 impl Default for StoredConfig {
@@ -55,6 +62,13 @@ impl StoredConfig {
             upload_limit: config.upload_limit.unwrap_or(0),
             max_active_downloads: config.max_active_downloads,
             max_active_seeds: config.max_active_seeds,
+            max_connections: config.max_connections.clamp(1, 200),
+            download_dir: config.download_dir.to_string_lossy().into_owned(),
+            dht_enabled: config.dht_enabled,
+            pex_enabled: config.pex_enabled,
+            minimize_to_tray: config.minimize_to_tray,
+            close_to_tray: config.close_to_tray,
+            start_minimized: config.start_minimized,
         }
     }
 
@@ -69,6 +83,17 @@ impl StoredConfig {
             upload_limit: (self.upload_limit > 0).then_some(self.upload_limit),
             max_active_downloads: self.max_active_downloads.clamp(1, 1024),
             max_active_seeds: self.max_active_seeds.clamp(1, 1024),
+            max_connections: self.max_connections.clamp(1, 200),
+            download_dir: if self.download_dir.is_empty() {
+                PathBuf::new()
+            } else {
+                PathBuf::from(&self.download_dir)
+            },
+            dht_enabled: self.dht_enabled,
+            pex_enabled: self.pex_enabled,
+            minimize_to_tray: self.minimize_to_tray,
+            close_to_tray: self.close_to_tray,
+            start_minimized: self.start_minimized,
         }
     }
 }
@@ -88,6 +113,9 @@ pub struct ResumeData {
     pub owned_bitfield: String,
     #[serde(default)]
     pub files: Vec<ResumeFile>,
+    /// 文件级优先级（`FilePriority::as_u8` 编码，0..=3）；空向量等价于旧数据全 Normal。
+    #[serde(default)]
+    pub file_priorities: Vec<u8>,
 }
 
 /// 把按分片索引的布尔位图打包为 hex 字符串（MSB 优先）。
@@ -257,6 +285,26 @@ impl Persistence {
         (torrents, errors)
     }
 
+    /// 删除该任务的 .torrent 与 .resume.json；缺失文件忽略。
+    pub fn remove_torrent(&self, info_hash: &InfoHash) -> Result<(), StoreError> {
+        let mut first_error: Option<std::io::Error> = None;
+        for path in [self.torrent_path(info_hash), self.resume_path(info_hash)] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(StoreError::Io(error)),
+            None => Ok(()),
+        }
+    }
+
     pub fn save_resume(&self, resume: &ResumeData) -> Result<(), StoreError> {
         let info_hash = InfoHash::from_hex(&resume.info_hash)
             .ok_or_else(|| StoreError::InvalidResume("invalid info hash".into()))?;
@@ -285,6 +333,9 @@ impl Persistence {
         if InfoHash::from_hex(&resume.info_hash) != Some(*info_hash) {
             return Err(StoreError::InvalidResume("info hash mismatch".into()));
         }
+        if resume.file_priorities.iter().any(|&value| value > 3) {
+            return Err(StoreError::InvalidResume("invalid file priority".into()));
+        }
         Ok(Some(resume))
     }
 }
@@ -298,7 +349,8 @@ mod tests {
     use super::*;
     use crate::bencode::{Value, encode};
     use crate::metainfo::{InfoHash, TorrentMeta};
-    use crate::session::SessionConfig;
+    use crate::picker::FilePriority;
+    use crate::session::{DEFAULT_MAX_CONNECTIONS, SessionConfig};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -360,6 +412,7 @@ mod tests {
             upload_limit: None,
             max_active_downloads: 2,
             max_active_seeds: 4,
+            ..SessionConfig::default()
         };
         store.save_config(&config).unwrap();
         assert_eq!(store.load_config().unwrap(), Some(config));
@@ -410,6 +463,7 @@ mod tests {
                 length: 11,
                 modified: Some(1_700_000_000),
             }],
+            file_priorities: Vec::new(),
         };
         store.save_resume(&resume).unwrap();
         assert_eq!(
@@ -444,6 +498,7 @@ mod tests {
             save_path: PathBuf::from("C:/downloads"),
             owned_bitfield: pack_bitfield(&[true]),
             files: vec![],
+            file_priorities: Vec::new(),
         };
         store.save_resume(&resume).unwrap();
         let path = store.resume_path(&meta.info_hash);
@@ -485,6 +540,7 @@ mod tests {
             save_path: PathBuf::from("C:/downloads"),
             owned_bitfield: pack_bitfield(&[true]),
             files: vec![],
+            file_priorities: Vec::new(),
         };
         let text = serde_json::to_string_pretty(&foreign).unwrap();
         std::fs::write(store.resume_path(&meta.info_hash), text).unwrap();
@@ -578,6 +634,7 @@ mod tests {
                 save_path: PathBuf::from("C:/downloads"),
                 owned_bitfield: pack_bitfield(&[true]),
                 files: vec![],
+                file_priorities: Vec::new(),
             })
             .unwrap();
         let mut root_entries = std::fs::read_dir(store.dir()).unwrap();
@@ -596,5 +653,127 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp")
         }));
+    }
+
+    #[test]
+    fn file_priorities_roundtrip_and_invalid_rejected() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        let resume = ResumeData {
+            version: RESUME_VERSION,
+            info_hash: meta.info_hash.to_hex(),
+            save_path: PathBuf::from("C:/downloads"),
+            owned_bitfield: pack_bitfield(&[true]),
+            files: vec![],
+            file_priorities: vec![
+                FilePriority::Skip.as_u8(),
+                FilePriority::Normal.as_u8(),
+                FilePriority::High.as_u8(),
+            ],
+        };
+        store.save_resume(&resume).unwrap();
+        let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
+        assert_eq!(loaded.file_priorities, vec![0, 2, 3]);
+        assert_eq!(loaded, resume);
+
+        // 超过 3 的优先级值必须作为非法 resume 拒绝。
+        let mut invalid = serde_json::to_value(&resume).unwrap();
+        invalid["file_priorities"] = serde_json::json!([9]);
+        std::fs::write(
+            store.resume_path(&meta.info_hash),
+            serde_json::to_string(&invalid).unwrap(),
+        )
+        .unwrap();
+        match store.load_resume(&meta.info_hash) {
+            Err(StoreError::InvalidResume(message)) => {
+                assert_eq!(message, "invalid file priority")
+            }
+            other => panic!("expected InvalidResume, got {other:?}"),
+        }
+
+        // 旧格式（缺少 file_priorities 字段）读回空向量。
+        let mut legacy = serde_json::to_value(&resume).unwrap();
+        legacy.as_object_mut().unwrap().remove("file_priorities");
+        std::fs::write(
+            store.resume_path(&meta.info_hash),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
+        assert!(loaded.file_priorities.is_empty());
+        assert_eq!(loaded.version, RESUME_VERSION);
+    }
+
+    #[test]
+    fn config_roundtrip_preserves_new_settings_and_old_file_defaults() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let config = SessionConfig {
+            listen_port: 7000,
+            download_limit: Some(32_768),
+            upload_limit: Some(1024),
+            max_active_downloads: 2,
+            max_active_seeds: 4,
+            max_connections: 120,
+            download_dir: PathBuf::from("D:/downloads/torrents"),
+            dht_enabled: false,
+            pex_enabled: false,
+            minimize_to_tray: false,
+            close_to_tray: true,
+            start_minimized: true,
+        };
+        store.save_config(&config).unwrap();
+        assert_eq!(store.load_config().unwrap(), Some(config));
+
+        // 仅含旧 5 字段的 config.toml：新字段取默认值。
+        std::fs::write(
+            store.config_path(),
+            "listen_port = 7777\ndownload_limit = 4096\nupload_limit = 0\nmax_active_downloads = 5\nmax_active_seeds = 6\n",
+        )
+        .unwrap();
+        let loaded = store.load_config().unwrap().unwrap();
+        assert_eq!(loaded.listen_port, 7777);
+        assert_eq!(loaded.download_limit, Some(4096));
+        assert_eq!(loaded.upload_limit, None);
+        assert_eq!(loaded.max_active_downloads, 5);
+        assert_eq!(loaded.max_active_seeds, 6);
+        assert_eq!(loaded.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(loaded.max_connections, 50);
+        assert!(loaded.dht_enabled);
+        assert!(loaded.pex_enabled);
+        assert!(loaded.minimize_to_tray);
+        assert!(!loaded.close_to_tray);
+        assert!(!loaded.start_minimized);
+        assert_eq!(loaded.download_dir, PathBuf::new());
+    }
+
+    #[test]
+    fn remove_torrent_deletes_torrent_and_resume_files() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        store.save_torrent(&meta).unwrap();
+        store
+            .save_resume(&ResumeData {
+                version: RESUME_VERSION,
+                info_hash: meta.info_hash.to_hex(),
+                save_path: PathBuf::from("C:/downloads"),
+                owned_bitfield: pack_bitfield(&[true]),
+                files: vec![],
+                file_priorities: Vec::new(),
+            })
+            .unwrap();
+        let torrent_path = store.torrent_path(&meta.info_hash);
+        let resume_path = store.resume_path(&meta.info_hash);
+        assert!(torrent_path.exists());
+        assert!(resume_path.exists());
+        store.remove_torrent(&meta.info_hash).unwrap();
+        assert!(!torrent_path.exists());
+        assert!(!resume_path.exists());
+        // 缺失文件被忽略：重复删除保持成功。
+        store.remove_torrent(&meta.info_hash).unwrap();
     }
 }

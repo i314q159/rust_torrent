@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::metainfo::{MagnetLink, TorrentMeta};
+use crate::picker::FilePriority;
 use crate::storage::{StorageError, TorrentStorage};
 
 use self::rate::RateLimiter;
@@ -29,6 +30,8 @@ use self::store::{Persistence, ResumeData, StoreError, RESUME_VERSION, pack_bitf
 pub const DEFAULT_LISTEN_PORT: u16 = 6881;
 pub const DEFAULT_MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
+/// 每任务默认最大连接数（硬上限 200）。
+pub const DEFAULT_MAX_CONNECTIONS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -37,6 +40,13 @@ pub struct SessionConfig {
     pub upload_limit: Option<u64>,
     pub max_active_downloads: usize,
     pub max_active_seeds: usize,
+    pub max_connections: usize,
+    pub download_dir: PathBuf,
+    pub dht_enabled: bool,
+    pub pex_enabled: bool,
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+    pub start_minimized: bool,
 }
 
 impl Default for SessionConfig {
@@ -47,6 +57,31 @@ impl Default for SessionConfig {
             upload_limit: None,
             max_active_downloads: DEFAULT_MAX_ACTIVE_DOWNLOADS,
             max_active_seeds: DEFAULT_MAX_ACTIVE_SEEDS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            download_dir: PathBuf::new(),
+            dht_enabled: true,
+            pex_enabled: true,
+            minimize_to_tray: true,
+            close_to_tray: false,
+            start_minimized: false,
+        }
+    }
+}
+
+/// 添加任务时的选项：保存目录、文件优先级（空表示全 Normal）与是否暂停启动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddTorrentOptions {
+    pub save_path: PathBuf,
+    pub file_priorities: Vec<FilePriority>,
+    pub start_paused: bool,
+}
+
+impl AddTorrentOptions {
+    pub fn new(save_path: impl Into<PathBuf>) -> Self {
+        Self {
+            save_path: save_path.into(),
+            file_priorities: Vec::new(),
+            start_paused: false,
         }
     }
 }
@@ -96,6 +131,10 @@ pub enum SessionError {
     Timeout,
     #[error("torrent already added: {0}")]
     DuplicateTorrent(String),
+    #[error("invalid options: {0}")]
+    InvalidOptions(String),
+    #[error("torrent metadata is not available yet")]
+    MetadataUnavailable,
 }
 
 pub struct Session {
@@ -108,6 +147,7 @@ struct TorrentEntry {
     storage: Option<Arc<TorrentStorage>>,
     magnet: Option<MagnetLink>,
     save_path: PathBuf,
+    priorities: Vec<FilePriority>,
 }
 
 struct SessionInner {
@@ -187,12 +227,13 @@ impl SessionInner {
         Arc::clone(&self.upload_limiter)
     }
 
-    /// 保存当前已校验分片位图与文件元数据到 resume 文件；无持久化目录时为空操作。
+    /// 保存当前已校验分片位图、文件元数据与文件优先级到 resume 文件；无持久化目录时为空操作。
     pub(super) fn save_progress(
         &self,
         meta: &TorrentMeta,
         storage: &TorrentStorage,
         owned: &[bool],
+        priorities: &[FilePriority],
     ) -> Result<(), StoreError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -211,30 +252,40 @@ impl SessionInner {
                     modified,
                 })
                 .collect(),
+            file_priorities: priorities
+                .iter()
+                .map(|priority| priority.as_u8())
+                .collect(),
         };
         persistence.save_resume(&resume)
     }
 
-    fn persist_torrent(&self, meta: &TorrentMeta, storage: &TorrentStorage) -> Result<(), StoreError> {
+    fn persist_torrent(
+        &self,
+        meta: &TorrentMeta,
+        storage: &TorrentStorage,
+        priorities: &[FilePriority],
+    ) -> Result<(), StoreError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
         persistence.save_torrent(meta)?;
         if persistence.load_resume(&meta.info_hash)?.is_none() {
             let empty = vec![false; storage.piece_count() as usize];
-            self.save_progress(meta, storage, &empty)?;
+            self.save_progress(meta, storage, &empty, priorities)?;
         }
         Ok(())
     }
 
-    /// 磁力任务获取并校验元数据后，写入条目与持久化，并更新状态中的名称/总长/分片数。
+    /// 磁力任务获取并校验元数据后，写入条目与持久化（全 Normal 优先级），并更新状态中的名称/总长/分片数。
     pub(super) fn set_metadata(
         &self,
         id: TorrentId,
         meta: TorrentMeta,
         storage: Arc<TorrentStorage>,
     ) -> Result<(), String> {
-        self.persist_torrent(&meta, &storage)
+        let priorities = vec![FilePriority::Normal; meta.files.len()];
+        self.persist_torrent(&meta, &storage, &priorities)
             .map_err(|err| format!("persist torrent failed: {err}"))?;
         {
             let Ok(mut entries) = self.entries.lock() else {
@@ -246,6 +297,7 @@ impl SessionInner {
             entry.meta = Some(meta.clone());
             entry.storage = Some(Arc::clone(&storage));
             entry.magnet = None;
+            entry.priorities = priorities;
         }
         if let Ok(mut statuses) = self.statuses.lock() {
             if let Some(status) = statuses.get_mut(&id) {
@@ -317,8 +369,12 @@ impl Session {
         }
         for meta in torrents {
             let info_hash = meta.info_hash;
-            let save_path = match persistence.load_resume(&info_hash) {
-                Ok(Some(resume)) => resume.save_path,
+            let (save_path, priorities) = match persistence.load_resume(&info_hash) {
+                Ok(Some(resume)) => {
+                    let priorities =
+                        decode_resume_priorities(&resume.file_priorities, meta.files.len());
+                    (resume.save_path, priorities)
+                }
                 Ok(None) => {
                     session.record_load_error(format!(
                         "{info_hash}: missing resume data"
@@ -332,7 +388,12 @@ impl Session {
                     continue;
                 }
             };
-            if let Err(err) = session.add_torrent(meta, save_path) {
+            let options = AddTorrentOptions {
+                save_path,
+                file_priorities: priorities,
+                start_paused: false,
+            };
+            if let Err(err) = session.add_torrent_with_options(meta, options) {
                 session.record_load_error(format!(
                     "{info_hash}: failed to add persisted torrent: {err}"
                 ));
@@ -391,13 +452,46 @@ impl Session {
         meta: TorrentMeta,
         save_path: impl Into<PathBuf>,
     ) -> Result<TorrentId, SessionError> {
-        let save_path = save_path.into();
-        let storage = Arc::new(TorrentStorage::open(&meta, &save_path)?);
+        self.add_torrent_with_options(meta, AddTorrentOptions::new(save_path))
+    }
+
+    /// 按选项添加任务：空优先级规范化为全 Normal，按非 Skip 选区创建存储，
+    /// 持久化 torrent 与初始 resume，并按 `start_paused` 决定是否立即启动任务。
+    pub fn add_torrent_with_options(
+        &self,
+        meta: TorrentMeta,
+        options: AddTorrentOptions,
+    ) -> Result<TorrentId, SessionError> {
+        let file_count = meta.files.len();
+        let priorities = if options.file_priorities.is_empty() {
+            vec![FilePriority::Normal; file_count]
+        } else if options.file_priorities.len() != file_count {
+            return Err(SessionError::InvalidOptions(format!(
+                "file priorities length {} does not match file count {file_count}",
+                options.file_priorities.len()
+            )));
+        } else {
+            options.file_priorities
+        };
+        let selected: Vec<bool> = priorities
+            .iter()
+            .map(|priority| *priority != FilePriority::Skip)
+            .collect();
+        let storage = Arc::new(TorrentStorage::open_selected(
+            &meta,
+            &options.save_path,
+            &selected,
+        )?);
         let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.inner.persist_torrent(&meta, &storage)?;
+        self.inner.persist_torrent(&meta, &storage, &priorities)?;
+        let start_paused = options.start_paused;
         self.inner.set_status(TorrentStatus {
             id,
-            state: TorrentState::Queued,
+            state: if start_paused {
+                TorrentState::Paused
+            } else {
+                TorrentState::Queued
+            },
             name: meta.name.clone(),
             total_length: meta.total_length,
             downloaded: 0,
@@ -414,11 +508,14 @@ impl Session {
                     meta: Some(meta.clone()),
                     storage: Some(Arc::clone(&storage)),
                     magnet: None,
-                    save_path,
+                    save_path: options.save_path,
+                    priorities,
                 },
             );
         }
-        self.spawn_task(id);
+        if !start_paused {
+            self.spawn_task(id);
+        }
         Ok(id)
     }
 
@@ -461,6 +558,7 @@ impl Session {
                     storage: None,
                     magnet: Some(magnet),
                     save_path,
+                    priorities: Vec::new(),
                 },
             );
         }
@@ -482,15 +580,17 @@ impl Session {
 
     fn spawn_task(&self, id: TorrentId) {
         enum TaskKind {
-            Torrent(TorrentMeta, Arc<TorrentStorage>),
+            Torrent(TorrentMeta, Arc<TorrentStorage>, Vec<FilePriority>),
             Magnet(MagnetLink, PathBuf),
         }
         let task_data = self.inner.entries.lock().ok().and_then(|entries| {
             entries.get(&id).and_then(|entry| {
                 match (&entry.meta, &entry.storage, &entry.magnet) {
-                    (Some(meta), Some(storage), _) => {
-                        Some(TaskKind::Torrent(meta.clone(), Arc::clone(storage)))
-                    }
+                    (Some(meta), Some(storage), _) => Some(TaskKind::Torrent(
+                        meta.clone(),
+                        Arc::clone(storage),
+                        entry.priorities.clone(),
+                    )),
                     (None, _, Some(magnet)) => {
                         Some(TaskKind::Magnet(magnet.clone(), entry.save_path.clone()))
                     }
@@ -513,8 +613,8 @@ impl Session {
         }
         let inner = Arc::clone(&self.inner);
         let handle = match task_data {
-            TaskKind::Torrent(meta, storage) => tokio::spawn(async move {
-                torrent::run_torrent(id, meta, storage, inner, generation).await;
+            TaskKind::Torrent(meta, storage, priorities) => tokio::spawn(async move {
+                torrent::run_torrent(id, meta, storage, priorities, inner, generation).await;
             }),
             TaskKind::Magnet(magnet, save_path) => tokio::spawn(async move {
                 torrent::run_magnet(id, magnet, save_path, inner, generation).await;
@@ -567,6 +667,131 @@ impl Session {
             self.spawn_task(id);
         }
         Ok(())
+    }
+
+    /// 更新任务的文件优先级并立即落盘：读取最新已保存位图，以新优先级写入 resume；
+    /// 暂停中的任务保持暂停，其余任务中止旧任务并重启以应用新优先级。
+    pub fn set_file_priorities(
+        &self,
+        id: TorrentId,
+        priorities: &[FilePriority],
+    ) -> Result<(), SessionError> {
+        let (meta, storage) = {
+            let Ok(entries) = self.inner.entries.lock() else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let Some(entry) = entries.get(&id) else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let (Some(meta), Some(storage)) = (entry.meta.as_ref(), entry.storage.as_ref()) else {
+                return Err(SessionError::MetadataUnavailable);
+            };
+            if priorities.len() != meta.files.len() {
+                return Err(SessionError::InvalidOptions(format!(
+                    "file priorities length {} does not match file count {}",
+                    priorities.len(),
+                    meta.files.len()
+                )));
+            }
+            (meta.clone(), Arc::clone(storage))
+        };
+        if let Ok(mut entries) = self.inner.entries.lock() {
+            if let Some(entry) = entries.get_mut(&id) {
+                entry.priorities = priorities.to_vec();
+            }
+        }
+        // 先中止任务，再按固定锁序 generations -> statuses 移除代际并更新状态。
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            if let Some(handle) = tasks.remove(&id) {
+                handle.abort();
+            }
+        }
+        let should_restart = {
+            let Ok(mut generations) = self.inner.generations.lock() else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            generations.remove(&id);
+            let Ok(mut statuses) = self.inner.statuses.lock() else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let Some(status) = statuses.get_mut(&id) else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            if status.state == TorrentState::Paused {
+                false
+            } else {
+                status.state = TorrentState::Queued;
+                status.error = None;
+                true
+            }
+        };
+        let piece_count = storage.piece_count() as usize;
+        let owned = self.inner.load_resume_owned(&meta, piece_count);
+        let persisted = self
+            .inner
+            .save_progress(&meta, &storage, &owned, priorities);
+        if should_restart {
+            self.spawn_task(id);
+        }
+        persisted?;
+        Ok(())
+    }
+
+    /// 移除任务：先中止并移除任务句柄，再按 generations -> statuses -> entries 锁序清理内存状态，
+    /// 随后删除持久化文件，并按需删除数据文件（删除数据失败时内存状态仍保持已移除）。
+    pub fn remove_torrent(&self, id: TorrentId, delete_files: bool) -> Result<(), SessionError> {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            if let Some(handle) = tasks.remove(&id) {
+                handle.abort();
+            }
+        }
+        let (meta, storage) = {
+            let Ok(mut generations) = self.inner.generations.lock() else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let Ok(mut statuses) = self.inner.statuses.lock() else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let Ok(mut entries) = self.inner.entries.lock() else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let Some(entry) = entries.remove(&id) else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            statuses.remove(&id);
+            generations.remove(&id);
+            (entry.meta, entry.storage)
+        };
+        if let Some(meta) = meta {
+            if let Some(persistence) = &self.inner.persistence {
+                persistence.remove_torrent(&meta.info_hash)?;
+            }
+        }
+        if delete_files {
+            if let Some(storage) = storage {
+                storage.delete_files()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn config(&self) -> SessionConfig {
+        self.inner.config()
+    }
+
+    /// 规范化并应用全局配置：立即更新全局限速器与内存配置、持久化 config.toml，
+    /// 返回生效后的配置。
+    pub fn apply_config(&self, config: SessionConfig) -> Result<SessionConfig, SessionError> {
+        let normalized = normalize_config(config);
+        self.inner
+            .download_limiter
+            .set_limit(normalized.download_limit);
+        self.inner.upload_limiter.set_limit(normalized.upload_limit);
+        if let Ok(mut current) = self.inner.config.lock() {
+            *current = normalized.clone();
+        }
+        self.inner.save_config()?;
+        Ok(normalized)
     }
 
     pub fn set_download_limit(&self, limit: Option<u64>) -> Result<(), SessionError> {
@@ -640,6 +865,40 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// 规范化全局配置：端口 0 回退默认端口，队列与连接数钳制到合法范围，0 限速视为不限速。
+fn normalize_config(config: SessionConfig) -> SessionConfig {
+    SessionConfig {
+        listen_port: if config.listen_port == 0 {
+            DEFAULT_LISTEN_PORT
+        } else {
+            config.listen_port
+        },
+        download_limit: config.download_limit.filter(|&value| value > 0),
+        upload_limit: config.upload_limit.filter(|&value| value > 0),
+        max_active_downloads: config.max_active_downloads.clamp(1, 1024),
+        max_active_seeds: config.max_active_seeds.clamp(1, 1024),
+        max_connections: config.max_connections.clamp(1, 200),
+        ..config
+    }
+}
+
+/// 将 resume 中持久化的优先级字节还原为文件级优先级；空向量（旧数据）、
+/// 长度与文件数不符或含非法值时回退为全 Normal。
+fn decode_resume_priorities(encoded: &[u8], file_count: usize) -> Vec<FilePriority> {
+    let all_normal = || vec![FilePriority::Normal; file_count];
+    if encoded.is_empty() || encoded.len() != file_count {
+        return all_normal();
+    }
+    let mut priorities = Vec::with_capacity(file_count);
+    for &value in encoded {
+        match FilePriority::from_u8(value) {
+            Some(priority) => priorities.push(priority),
+            None => return all_normal(),
+        }
+    }
+    priorities
 }
 
 fn generate_peer_id() -> [u8; 20] {
