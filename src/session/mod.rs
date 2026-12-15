@@ -19,7 +19,7 @@ use sha1::{Digest, Sha1};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::metainfo::TorrentMeta;
+use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::storage::{StorageError, TorrentStorage};
 
 use self::rate::RateLimiter;
@@ -94,6 +94,8 @@ pub enum SessionError {
     DownloadFailed(String),
     #[error("timed out waiting for torrent")]
     Timeout,
+    #[error("torrent already added: {0}")]
+    DuplicateTorrent(String),
 }
 
 pub struct Session {
@@ -102,8 +104,10 @@ pub struct Session {
 }
 
 struct TorrentEntry {
-    meta: TorrentMeta,
-    storage: Arc<TorrentStorage>,
+    meta: Option<TorrentMeta>,
+    storage: Option<Arc<TorrentStorage>>,
+    magnet: Option<MagnetLink>,
+    save_path: PathBuf,
 }
 
 struct SessionInner {
@@ -221,6 +225,52 @@ impl SessionInner {
             self.save_progress(meta, storage, &empty)?;
         }
         Ok(())
+    }
+
+    /// 磁力任务获取并校验元数据后，写入条目与持久化，并更新状态中的名称/总长/分片数。
+    pub(super) fn set_metadata(
+        &self,
+        id: TorrentId,
+        meta: TorrentMeta,
+        storage: Arc<TorrentStorage>,
+    ) -> Result<(), String> {
+        self.persist_torrent(&meta, &storage)
+            .map_err(|err| format!("persist torrent failed: {err}"))?;
+        {
+            let Ok(mut entries) = self.entries.lock() else {
+                return Err("entries lock poisoned".to_owned());
+            };
+            let Some(entry) = entries.get_mut(&id) else {
+                return Err("torrent entry missing".to_owned());
+            };
+            entry.meta = Some(meta.clone());
+            entry.storage = Some(Arc::clone(&storage));
+            entry.magnet = None;
+        }
+        if let Ok(mut statuses) = self.statuses.lock() {
+            if let Some(status) = statuses.get_mut(&id) {
+                status.name = meta.name.clone();
+                status.total_length = meta.total_length;
+                status.total_pieces = storage.piece_count();
+            }
+        }
+        Ok(())
+    }
+
+    /// 以代际门控把当前 torrent 状态置为 Failed（用于磁力元数据阶段失败）。
+    pub(super) fn fail_torrent(&self, generation: u64, id: TorrentId, message: String) {
+        let Ok(generations) = self.generations.lock() else {
+            return;
+        };
+        if generations.get(&id).copied() != Some(generation) {
+            return;
+        }
+        if let Ok(mut statuses) = self.statuses.lock() {
+            if let Some(status) = statuses.get_mut(&id) {
+                status.state = TorrentState::Failed;
+                status.error = Some(message);
+            }
+        }
     }
 
     fn save_config(&self) -> Result<(), StoreError> {
@@ -361,8 +411,64 @@ impl Session {
             entries.insert(
                 id,
                 TorrentEntry {
-                    meta: meta.clone(),
-                    storage: Arc::clone(&storage),
+                    meta: Some(meta.clone()),
+                    storage: Some(Arc::clone(&storage)),
+                    magnet: None,
+                    save_path,
+                },
+            );
+        }
+        self.spawn_task(id);
+        Ok(id)
+    }
+
+    pub fn add_magnet(
+        &self,
+        magnet: MagnetLink,
+        save_path: impl Into<PathBuf>,
+    ) -> Result<TorrentId, SessionError> {
+        let save_path = save_path.into();
+        let info_hash = magnet.info_hash;
+        if let Ok(entries) = self.inner.entries.lock() {
+            let duplicate = entries.values().any(|entry| {
+                entry
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.info_hash == info_hash)
+                    || entry
+                        .magnet
+                        .as_ref()
+                        .is_some_and(|m| m.info_hash == info_hash)
+            });
+            if duplicate {
+                return Err(SessionError::DuplicateTorrent(info_hash.to_hex()));
+            }
+        }
+        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let name = magnet
+            .display_name
+            .clone()
+            .unwrap_or_else(|| info_hash.to_hex());
+        self.inner.set_status(TorrentStatus {
+            id,
+            state: TorrentState::Queued,
+            name,
+            total_length: 0,
+            downloaded: 0,
+            uploaded: 0,
+            total_pieces: 0,
+            completed_pieces: 0,
+            connected_peers: 0,
+            error: None,
+        });
+        if let Ok(mut entries) = self.inner.entries.lock() {
+            entries.insert(
+                id,
+                TorrentEntry {
+                    meta: None,
+                    storage: None,
+                    magnet: Some(magnet),
+                    save_path,
                 },
             );
         }
@@ -372,21 +478,38 @@ impl Session {
 
     fn spawn_task(&self, id: TorrentId) {
         let task_data = self.inner.entries.lock().ok().and_then(|entries| {
-            entries
-                .get(&id)
-                .map(|entry| (entry.meta.clone(), Arc::clone(&entry.storage)))
+            entries.get(&id).map(|entry| {
+                (
+                    entry.meta.clone(),
+                    entry.storage.clone(),
+                    entry.magnet.clone(),
+                    entry.save_path.clone(),
+                )
+            })
         });
-        let Some((meta, storage)) = task_data else {
+        let Some((meta, storage, magnet, save_path)) = task_data else {
             return;
         };
-        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut generations) = self.inner.generations.lock() {
+        let generation = self
+            .inner
+            .next_generation
+            .fetch_add(1, Ordering::Relaxed);
+        {
+            let Ok(mut generations) = self.inner.generations.lock() else {
+                return;
+            };
             generations.insert(id, generation);
         }
         let inner = Arc::clone(&self.inner);
-        let handle = tokio::spawn(async move {
-            torrent::run_torrent(id, meta, storage, inner, generation).await;
-        });
+        let handle = match (meta, storage, magnet) {
+            (Some(meta), Some(storage), _) => tokio::spawn(async move {
+                torrent::run_torrent(id, meta, storage, inner, generation).await;
+            }),
+            (None, _, Some(magnet)) => tokio::spawn(async move {
+                torrent::run_magnet(id, magnet, save_path, inner, generation).await;
+            }),
+            _ => return,
+        };
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(old) = tasks.insert(id, handle) {
                 old.abort();

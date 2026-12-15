@@ -11,8 +11,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use rust_torrent::bencode::{Value, encode};
+use rust_torrent::bencode::raw_dict_value;
 use rust_torrent::metainfo::TorrentMeta;
 use rust_torrent::wire::{Handshake, MAX_MESSAGE_LEN, Message};
+use rust_torrent::wire::ext::{
+    EXT_HANDSHAKE_ID, ExtendedHandshake, METADATA_PIECE_SIZE, MetadataMessage, UT_METADATA_ID,
+};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -476,6 +480,155 @@ async fn serve_bidirectional_peer(
                         *slot = Some(assembled);
                     }
                     return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 同时支持 ut_metadata 与普通下载的假 peer（每个连接独立处理，接受多次连接）。
+pub async fn spawn_metadata_peer(
+    meta: TorrentMeta,
+    content: Vec<u8>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let meta = meta.clone();
+            let content = content.clone();
+            tokio::spawn(async move {
+                serve_metadata_peer(socket, meta, content).await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+async fn serve_metadata_peer(mut socket: TcpStream, meta: TorrentMeta, content: Vec<u8>) {
+    let mut handshake_buf = [0u8; 68];
+    if socket.read_exact(&mut handshake_buf).await.is_err() {
+        return;
+    }
+    let Ok(handshake) = Handshake::decode(&handshake_buf) else {
+        return;
+    };
+    if handshake.info_hash != meta.info_hash.0 {
+        return;
+    }
+    let peer_id = *b"-RT9002-metapeer0001";
+    if socket
+        .write_all(&Handshake::new(meta.info_hash.0, peer_id).encode())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(info_bytes) = raw_dict_value(&meta.raw_bytes, b"info")
+        .ok()
+        .flatten()
+        .map(|bytes| bytes.to_vec())
+    else {
+        return;
+    };
+    let ext_handshake = ExtendedHandshake {
+        ut_metadata: Some(UT_METADATA_ID),
+        ut_pex: None,
+        listen_port: None,
+    }
+    .encode();
+    if socket
+        .write_all(
+            &Message::Extended {
+                id: EXT_HANDSHAKE_ID,
+                payload: ext_handshake,
+            }
+            .encode(),
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let piece_count = meta.pieces.len();
+    let mut bitfield = vec![0u8; piece_count.div_ceil(8)];
+    for index in 0..piece_count {
+        bitfield[index / 8] |= 1 << (7 - (index % 8));
+    }
+    if socket.write_all(&Message::Bitfield(bitfield).encode()).await.is_err() {
+        return;
+    }
+    loop {
+        let Some(message) = read_test_message(&mut socket).await else {
+            return;
+        };
+        match message {
+            Message::Interested => {
+                if socket.write_all(&Message::Unchoke.encode()).await.is_err() {
+                    return;
+                }
+            }
+            Message::Request {
+                index,
+                begin,
+                length,
+            } => {
+                let piece_index = index as usize;
+                if piece_index >= piece_count {
+                    return;
+                }
+                let piece_start = piece_index as u64 * u64::from(meta.piece_length);
+                let piece_len = meta
+                    .total_length
+                    .saturating_sub(piece_start)
+                    .min(u64::from(meta.piece_length)) as u32;
+                if begin.checked_add(length).is_none_or(|end| end > piece_len) {
+                    return;
+                }
+                let start = piece_start + u64::from(begin);
+                let end = start + u64::from(length);
+                if end as usize > content.len() {
+                    return;
+                }
+                let data = content[start as usize..end as usize].to_vec();
+                if socket
+                    .write_all(&Message::Piece { index, begin, data }.encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Message::Extended { id, payload } => {
+                if id == UT_METADATA_ID {
+                    if let Ok(MetadataMessage::Request { piece }) =
+                        MetadataMessage::decode(&payload)
+                    {
+                        let total = info_bytes.len();
+                        let start = piece as usize * METADATA_PIECE_SIZE;
+                        let response = if start >= total {
+                            MetadataMessage::Reject { piece }
+                        } else {
+                            let end = (start + METADATA_PIECE_SIZE).min(total);
+                            MetadataMessage::Data {
+                                piece,
+                                total_size: total as u32,
+                                metadata: info_bytes[start..end].to_vec(),
+                            }
+                        };
+                        let frame = Message::Extended {
+                            id: UT_METADATA_ID,
+                            payload: response.encode(),
+                        }
+                        .encode();
+                        if socket.write_all(&frame).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             _ => {}

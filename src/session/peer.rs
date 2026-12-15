@@ -25,8 +25,6 @@ pub(super) enum PeerCommand {
     Have(u32),
     Bitfield(Vec<u8>),
     Piece { index: u32, begin: u32, data: Vec<u8> },
-    // wired in M3 Tasks 5-6: extended handshake/ut_metadata/ut_pex
-    #[allow(dead_code)]
     Extended { id: u8, payload: Vec<u8> },
 }
 
@@ -42,8 +40,6 @@ pub(super) enum PeerEvent {
     Request { peer: u64, index: u32, begin: u32, length: u32 },
     Block { peer: u64, block: BlockId, data: Vec<u8> },
     Disconnected { peer: u64, reason: String },
-    // wired in M3 Tasks 5-6: extended handshake/ut_metadata/ut_pex
-    #[allow(dead_code)]
     Extended { peer: u64, id: u8, payload: Vec<u8> },
 }
 

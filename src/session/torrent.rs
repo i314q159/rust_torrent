@@ -1,17 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use super::choke::{ChokeAction, ChokeAlgorithm};
 use super::peer::{PeerCommand, PeerEvent, encode_bitfield, spawn_peer};
 use super::{SessionInner, TorrentId, TorrentState, TorrentStatus};
-use crate::metainfo::TorrentMeta;
+use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::{BlockId, Picker};
 use crate::storage::TorrentStorage;
 use crate::tracker::{self, AnnounceEvent, AnnounceRequest};
+use crate::wire::ext::{
+    EXT_HANDSHAKE_ID, ExtendedHandshake, MAX_METADATA_SIZE, METADATA_PIECE_SIZE, MetadataMessage,
+    UT_METADATA_ID,
+};
 
 const PER_PEER_PIPELINE: usize = 16;
 const MAX_PEERS: usize = 50;
@@ -64,6 +71,283 @@ pub(super) async fn run_torrent(
     generation: u64,
 ) {
     let _ = run_torrent_inner(id, &meta, &storage, &shared, generation).await;
+}
+
+pub(super) async fn run_magnet(
+    id: TorrentId,
+    magnet: MagnetLink,
+    save_path: PathBuf,
+    shared: Arc<SessionInner>,
+    generation: u64,
+) {
+    if let Err(message) = run_magnet_inner(id, &magnet, &save_path, &shared, generation).await {
+        shared.fail_torrent(generation, id, message);
+    }
+}
+
+async fn run_magnet_inner(
+    id: TorrentId,
+    magnet: &MagnetLink,
+    save_path: &PathBuf,
+    shared: &Arc<SessionInner>,
+    generation: u64,
+) -> Result<(), String> {
+    let peer_addresses = discover_magnet_peers(magnet, shared).await?;
+    let info_bytes = fetch_metadata(
+        magnet.info_hash.0,
+        shared.peer_id(),
+        shared.config().listen_port,
+        &peer_addresses,
+    )
+    .await?;
+    let raw_torrent = build_torrent_bytes(magnet, &info_bytes);
+    let meta = TorrentMeta::from_bytes(&raw_torrent)
+        .map_err(|err| format!("invalid fetched metadata: {err}"))?;
+    if meta.info_hash != magnet.info_hash {
+        return Err("metadata info hash mismatch".to_owned());
+    }
+    let storage = Arc::new(
+        TorrentStorage::open(&meta, save_path)
+            .map_err(|err| format!("storage open failed: {err}"))?,
+    );
+    shared.set_metadata(id, meta.clone(), Arc::clone(&storage))?;
+    run_torrent_inner(id, &meta, &storage, shared, generation).await
+}
+
+async fn discover_magnet_peers(
+    magnet: &MagnetLink,
+    shared: &SessionInner,
+) -> Result<Vec<SocketAddr>, String> {
+    if magnet.trackers.is_empty() {
+        return Err("magnet has no trackers (DHT peer discovery is not wired into Session yet)".to_owned());
+    }
+    let request = AnnounceRequest {
+        info_hash: magnet.info_hash.0,
+        peer_id: shared.peer_id(),
+        port: shared.config().listen_port,
+        uploaded: 0,
+        downloaded: 0,
+        left: 0,
+        event: AnnounceEvent::Started,
+    };
+    let mut last_error = None;
+    for url in &magnet.trackers {
+        match tracker::announce(url, &request).await {
+            Ok(response) => {
+                if !response.peers.is_empty() {
+                    return Ok(response.peers);
+                }
+                last_error = Some(format!("{url}: tracker returned no peers"));
+            }
+            Err(err) => last_error = Some(format!("{url}: {err}")),
+        }
+    }
+    Err(match last_error {
+        Some(message) => format!("tracker announce failed: {message}"),
+        None => "tracker returned no peers".to_owned(),
+    })
+}
+
+/// 用首个 tracker 作为 announce、原始 info 字典字节作为 info 构造 .torrent 字节。
+fn build_torrent_bytes(magnet: &MagnetLink, info_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'd');
+    if let Some(tracker) = magnet.trackers.first() {
+        let key = b"announce";
+        out.extend_from_slice(key.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(key);
+        let value = tracker.as_bytes();
+        out.extend_from_slice(value.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value);
+    }
+    let key = b"info";
+    out.extend_from_slice(key.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(key);
+    out.extend_from_slice(info_bytes);
+    out.push(b'e');
+    out
+}
+
+struct MetadataPeer {
+    ctrl_tx: mpsc::UnboundedSender<PeerCommand>,
+    remote_metadata_id: Option<u8>,
+}
+
+async fn fetch_metadata(
+    info_hash: [u8; 20],
+    our_peer_id: [u8; 20],
+    listen_port: u16,
+    peers: &[SocketAddr],
+) -> Result<Vec<u8>, String> {
+    const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+    let (events_tx, mut events_rx) = mpsc::channel::<PeerEvent>(256);
+    let mut handles = Vec::new();
+    let mut peer_links: HashMap<u64, MetadataPeer> = HashMap::new();
+    let mut seen = HashSet::new();
+    let handshake_payload = ExtendedHandshake {
+        ut_metadata: Some(UT_METADATA_ID),
+        ut_pex: None,
+        listen_port: Some(listen_port),
+    }
+    .encode();
+    let mut next_peer = 1u64;
+    for addr in peers
+        .iter()
+        .copied()
+        .filter(|addr| seen.insert(*addr))
+        .take(MAX_PEERS)
+    {
+        let peer = next_peer;
+        next_peer += 1;
+        let handle = spawn_peer(
+            peer,
+            addr,
+            info_hash,
+            our_peer_id,
+            0,
+            events_tx.clone(),
+        );
+        let ctrl_tx = handle.ctrl_tx.clone();
+        let _ = ctrl_tx.send(PeerCommand::Extended {
+            id: EXT_HANDSHAKE_ID,
+            payload: handshake_payload.clone(),
+        });
+        peer_links.insert(
+            peer,
+            MetadataPeer {
+                ctrl_tx,
+                remote_metadata_id: None,
+            },
+        );
+        handles.push(handle.task);
+    }
+    drop(events_tx);
+    if peer_links.is_empty() {
+        for handle in handles {
+            handle.abort();
+        }
+        return Err("no peers available for metadata".to_owned());
+    }
+
+    let exchange = timeout(METADATA_TIMEOUT, async move {
+        let mut total_size: Option<usize> = None;
+        let mut chunks: HashMap<u32, Vec<u8>> = HashMap::new();
+        loop {
+            let Some(event) = events_rx.recv().await else {
+                return Err("all peers disconnected before metadata".to_owned());
+            };
+            match event {
+                PeerEvent::Extended { peer, id, payload } => {
+                    if id == EXT_HANDSHAKE_ID {
+                        let Ok(handshake) = ExtendedHandshake::decode(&payload) else {
+                            continue;
+                        };
+                        if let Some(link) = peer_links.get_mut(&peer) {
+                            link.remote_metadata_id = handshake.ut_metadata;
+                            if let Some(remote_id) = handshake.ut_metadata {
+                                let _ = link.ctrl_tx.send(PeerCommand::Extended {
+                                    id: remote_id,
+                                    payload: MetadataMessage::Request { piece: 0 }.encode(),
+                                });
+                            }
+                        }
+                    } else if id == UT_METADATA_ID {
+                        let Ok(message) = MetadataMessage::decode(&payload) else {
+                            continue;
+                        };
+                        match message {
+                            MetadataMessage::Data {
+                                piece,
+                                total_size: declared,
+                                metadata,
+                            } => {
+                                let total = declared as usize;
+                                if total == 0 || total > MAX_METADATA_SIZE {
+                                    continue;
+                                }
+                                if let Some(existing) = total_size {
+                                    if existing != total {
+                                        continue;
+                                    }
+                                } else {
+                                    total_size = Some(total);
+                                }
+                                let chunk_count = total.div_ceil(METADATA_PIECE_SIZE);
+                                if piece as usize >= chunk_count {
+                                    continue;
+                                }
+                                let expected_len = (total
+                                    - piece as usize * METADATA_PIECE_SIZE)
+                                    .min(METADATA_PIECE_SIZE);
+                                if metadata.len() != expected_len {
+                                    continue;
+                                }
+                                chunks.entry(piece).or_insert(metadata);
+                                if chunks.len() == chunk_count {
+                                    let mut info_bytes = Vec::with_capacity(total);
+                                    let mut complete = true;
+                                    for index in 0..chunk_count {
+                                        if let Some(chunk) = chunks.get(&(index as u32)) {
+                                            info_bytes.extend_from_slice(chunk);
+                                        } else {
+                                            complete = false;
+                                            break;
+                                        }
+                                    }
+                                    if !complete {
+                                        continue;
+                                    }
+                                    use sha1::{Digest, Sha1};
+                                    let digest = Sha1::digest(&info_bytes);
+                                    let mut hash = [0u8; 20];
+                                    hash.copy_from_slice(digest.as_slice());
+                                    if hash == info_hash {
+                                        return Ok(info_bytes);
+                                    }
+                                    return Err("metadata hash mismatch".to_owned());
+                                }
+                                if let Some(link) = peer_links.get(&peer) {
+                                    if let Some(remote_id) = link.remote_metadata_id {
+                                        if let Some(next) = (0..chunk_count as u32)
+                                            .find(|index| !chunks.contains_key(index))
+                                        {
+                                            let _ = link.ctrl_tx.send(PeerCommand::Extended {
+                                                id: remote_id,
+                                                payload: MetadataMessage::Request { piece: next }
+                                                    .encode(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            MetadataMessage::Reject { piece } => {
+                                let _ = piece;
+                            }
+                            MetadataMessage::Request { .. } => {}
+                        }
+                    }
+                }
+                PeerEvent::Disconnected { peer, .. } => {
+                    peer_links.remove(&peer);
+                    if peer_links.is_empty() {
+                        return Err("all peers disconnected before metadata".to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+    match exchange {
+        Ok(result) => result,
+        Err(_) => Err("metadata fetch timed out".to_owned()),
+    }
 }
 
 async fn run_torrent_inner(
