@@ -140,8 +140,14 @@ fn publish_port_file(runtime: &Path, token: &str, port: u16) -> Result<PathBuf, 
     let port_file = runtime.join(PORT_FILE_NAME);
     let temp_file = runtime.join(format!(".{PORT_FILE_NAME}.{}.tmp", std::process::id()));
     let content = format!("{token}\n{port}\n");
-    fs::write(&temp_file, content.as_bytes())
-        .map_err(|err| format!("write instance port file {}: {err}", temp_file.display()))?;
+    if let Err(err) = fs::write(&temp_file, content.as_bytes()) {
+        // 写入失败（含部分写入）即清理临时文件，避免残留。
+        let _ = fs::remove_file(&temp_file);
+        return Err(format!(
+            "write instance port file {}: {err}",
+            temp_file.display()
+        ));
+    }
     if let Err(err) = fs::rename(&temp_file, &port_file) {
         let _ = fs::remove_file(&temp_file);
         return Err(format!(
@@ -343,6 +349,18 @@ mod tests {
         )
     }
 
+    /// 测试客户端连接：读写超时 3 s，协议回归时快速失败而不是挂起。
+    fn connect_test(addr: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("set write timeout");
+        stream
+    }
+
     #[test]
     fn parse_startup_args_extracts_magnet_url_and_existing_torrent() {
         let dir = unique_temp_dir("parse");
@@ -447,7 +465,7 @@ mod tests {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
         // 错误 token：收到 err，UI 通道无消息。
-        let mut bad = TcpStream::connect(addr).expect("connect");
+        let mut bad = connect_test(addr);
         bad.write_all(b"wrong-token\n[]\n").expect("write bad");
         let mut reply = String::new();
         BufReader::new(&bad)
@@ -457,7 +475,7 @@ mod tests {
         assert!(receiver.try_recv().is_err());
 
         // 正确 token 但第二行不是 JSON 数组：收到 err。
-        let mut invalid = TcpStream::connect(addr).expect("connect");
+        let mut invalid = connect_test(addr);
         invalid
             .write_all(format!("{token}\nnot-json\n").as_bytes())
             .expect("write invalid");
@@ -468,7 +486,7 @@ mod tests {
         assert_eq!(reply.trim(), "err");
 
         // 正确 token + JSON 数组：收到 ok 并送达 UI 通道。
-        let mut good = TcpStream::connect(addr).expect("connect");
+        let mut good = connect_test(addr);
         good.write_all(format!("{token}\n[\"a\",\"b\"]\n").as_bytes())
             .expect("write good");
         let mut reply = String::new();

@@ -1036,26 +1036,28 @@ pub fn show_settings_dialog(
     saved
 }
 
-/// 渲染注册表写入确认弹窗：只有用户点击“确认写入”才调用对应注册函数。
+/// 渲染注册表写入确认模态框：Modal 背景拦截其余界面交互，确认期间不能误点设置窗口；
+/// 只有用户点击“确认写入”才调用对应注册函数。取消/背景点击/Esc 仅关闭确认框。
 /// 确认结果写入 state.notice 并清除 state.registry_confirm，由 app 取走并转为 toast。
 fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
     let Some(action) = state.registry_confirm else {
         return;
     };
     let exe = integration::current_exe_path();
+    // target_lines 已包含打开命令（第三种/最后一行）；获取 exe 失败时用占位符并在下方显示错误。
     let command_line = match &exe {
         Ok(path) => integration::open_command_value(path),
         Err(_) => strings::EMPTY_VALUE.to_owned(),
     };
     let mut confirm = false;
     let mut cancel = false;
-    let _ = egui::Window::new(strings::REGISTRY_CONFIRM_TITLE)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("rust_torrent_registry_confirm")).show(
+        ctx,
+        |ui| {
+            ui.set_min_width(420.0);
             ui.set_max_width(520.0);
+            ui.heading(strings::REGISTRY_CONFIRM_TITLE);
+            ui.add_space(4.0);
             ui.label(strings::REGISTRY_CONFIRM_INTRO);
             ui.add_space(6.0);
             ui.strong(action.label());
@@ -1063,31 +1065,28 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
             for line in action.target_lines(&command_line) {
                 ui.monospace(line);
             }
-            ui.add_space(6.0);
-            ui.strong(strings::REGISTRY_CONFIRM_COMMAND_LABEL);
-            match &exe {
-                Ok(path) => {
-                    ui.monospace(integration::open_command_value(path));
-                }
-                Err(err) => {
-                    ui.colored_label(ERROR_TEXT, err.as_str());
-                }
+            if let Err(err) = &exe {
+                ui.add_space(6.0);
+                ui.colored_label(ERROR_TEXT, err.as_str());
             }
             ui.add_space(8.0);
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(strings::REGISTRY_CONFIRM_BUTTON).clicked() {
+                let confirm_button = ui.button(strings::REGISTRY_CONFIRM_BUTTON);
+                #[cfg(test)]
+                probe::record_confirm(confirm_button.rect);
+                if confirm_button.clicked() {
                     confirm = true;
                 }
-                if ui.button(strings::DIALOG_CANCEL).clicked() {
+                let cancel_button = ui.button(strings::DIALOG_CANCEL);
+                #[cfg(test)]
+                probe::record_cancel(cancel_button.rect);
+                if cancel_button.clicked() {
                     cancel = true;
                 }
             });
-        });
-    if cancel {
-        state.registry_confirm = None;
-        return;
-    }
+        },
+    );
     if confirm {
         let result = match (&exe, action) {
             (Ok(path), RegistryAction::TorrentAssociation) => {
@@ -1102,6 +1101,8 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
             Ok(()) => (strings::registry_success(action.label()), false),
             Err(err) => (strings::registry_failed(&err), true),
         });
+        state.registry_confirm = None;
+    } else if cancel || modal.should_close() {
         state.registry_confirm = None;
     }
 }
@@ -1975,20 +1976,105 @@ mod tests {
         );
     }
 
+    fn run_settings_frame(
+        ctx: &egui::Context,
+        state: &mut SettingsDialogState,
+        client: &SessionClient,
+        settings: &SessionConfig,
+        events: Vec<egui::Event>,
+    ) -> (Option<SessionConfig>, Vec<UiNotice>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut saved = None;
+        let mut notices = Vec::new();
+        let output = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            saved = show_settings_dialog(&ctx, state, client, settings, &mut notices);
+        });
+        output.drop_without_applying_deltas();
+        (saved, notices)
+    }
+
+    fn click_settings_at(
+        ctx: &egui::Context,
+        state: &mut SettingsDialogState,
+        client: &SessionClient,
+        settings: &SessionConfig,
+        pos: egui::Pos2,
+    ) {
+        let _ = run_settings_frame(
+            ctx,
+            state,
+            client,
+            settings,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let _ = run_settings_frame(
+            ctx,
+            state,
+            client,
+            settings,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_settings_frame(
+            ctx,
+            state,
+            client,
+            settings,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
     #[test]
     fn registry_confirm_modal_renders_without_executing_registration() {
         let (_runtime, client) = test_client();
         let config = SessionConfig::default();
         let mut state = SettingsDialogState::from_config(&config);
         state.registry_confirm = Some(RegistryAction::MagnetProtocol);
-        let mut notices = Vec::new();
         let ctx = egui::Context::default();
-        let saved = show_settings_dialog(&ctx, &mut state, &client, &config, &mut notices);
+        probe::reset();
+        let (saved, notices) = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
         assert!(saved.is_none());
-        // 无指针点击：确认弹窗仅渲染，不写注册表、不产生通知。
+        // 无指针点击：确认框仅渲染，不写注册表、不产生通知。
         assert_eq!(state.registry_confirm, Some(RegistryAction::MagnetProtocol));
         assert!(state.notice.is_none());
         assert!(notices.is_empty());
+        assert!(state.open);
+    }
+
+    #[test]
+    fn registry_confirm_cancel_closes_dialog_without_registration() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.registry_confirm = Some(RegistryAction::TorrentAssociation);
+        let ctx = egui::Context::default();
+        probe::reset();
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let (confirm_rect, cancel_rect) = probe::take().expect("registry confirm button rects");
+        assert_ne!(confirm_rect, cancel_rect);
+
+        // 点击“取消”只关闭确认框，不触发注册、不产生 notice，设置窗口保持打开。
+        click_settings_at(&ctx, &mut state, &client, &config, cancel_rect.center());
+        assert!(state.registry_confirm.is_none());
+        assert!(state.notice.is_none());
         assert!(state.open);
     }
 

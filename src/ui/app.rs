@@ -37,6 +37,9 @@ const TOAST_MAX_VISIBLE: usize = 5;
 const TOAST_MAX_STORED: usize = 32;
 /// 兜底重绘间隔：即使没有快照/事件唤醒也定期刷新计时类展示。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// 隐藏/最小化时的轮询唤醒下限：`App::logic` 每次都会请求该间隔后的重绘，
+/// 保证托盘动作与单实例转发通道即使没有快照发布唤醒也能被及时轮询。
+const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// 详情轮询（`SessionClient::details`）的最小间隔；配合 250ms 兜底重绘约 4Hz。
 const DETAILS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// 发送文件优先级后等待匹配代际详情回包的超时时间（超时即清除 hold）。
@@ -122,6 +125,8 @@ pub struct TorrentApp {
     startup_queue: VecDeque<StartupInput>,
     /// 首帧启动可见性（start_minimized）是否已应用。
     initial_visibility_applied: bool,
+    /// 本 pass 的维护逻辑是否已由 `App::logic` 执行，供同 pass 随后的 `App::ui` 跳过重复执行。
+    maintenance_done_for_ui: bool,
     /// 测试专用：为 true 时跳过 `refresh_snapshot`，避免后台发布器的 250 ms 空快照
     /// 覆盖 `replace_snapshot_for_test` 注入的内容导致测试抖动。
     #[cfg(test)]
@@ -202,6 +207,7 @@ impl TorrentApp {
             restore_pending: false,
             startup_queue,
             initial_visibility_applied: false,
+            maintenance_done_for_ui: false,
             #[cfg(test)]
             freeze_snapshot: false,
         }
@@ -218,10 +224,13 @@ impl TorrentApp {
     /// 每帧渲染入口；由 `eframe::App::ui` 调用，也供无头测试直接驱动。
     pub fn render(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // 与 eframe::App::logic 共用同一套幂等维护逻辑；无头测试直接调用 render 时由这里覆盖。
-        self.poll_tray(&ctx);
-        self.poll_instance(&ctx);
-        self.handle_window_state(&ctx);
+        // 真实 GUI 中 eframe 在同一 pass 先调用 `App::logic`（已执行维护），这里跳过避免重复；
+        // 无头测试直接调用 `render` 时维护逻辑仍每次执行。
+        if self.maintenance_done_for_ui {
+            self.maintenance_done_for_ui = false;
+        } else {
+            self.run_maintenance(&ctx);
+        }
         self.drain_events(&ctx);
         self.poll_pending_ops();
         self.poll_pending_remove();
@@ -242,6 +251,23 @@ impl TorrentApp {
         // 添加对话框关闭后（取消或提交成功）继续打开队列中的下一个启动输入。
         self.open_next_startup_input();
         self.show_toasts(&ctx);
+    }
+
+    /// 运行一次维护逻辑（托盘动作、单实例转发、窗口可见性）；
+    /// 同一 egui pass 内只应执行一次，由 `logic_tick` / `render` 的守卫保证。
+    fn run_maintenance(&mut self, ctx: &egui::Context) {
+        self.poll_tray(ctx);
+        self.poll_instance(ctx);
+        self.handle_window_state(ctx);
+    }
+
+    /// 逻辑阶段入口：eframe 每个可见 pass 先调用 `App::logic` 再调用 `App::ui`，
+    /// 窗口隐藏/最小化时只调用 `App::logic`。在此执行维护逻辑并设置去重标志，
+    /// 同时请求 `HIDDEN_POLL_INTERVAL` 后的重绘作为隐藏时的轮询唤醒下限。
+    fn logic_tick(&mut self, ctx: &egui::Context) {
+        self.run_maintenance(ctx);
+        self.maintenance_done_for_ui = true;
+        ctx.request_repaint_after(HIDDEN_POLL_INTERVAL);
     }
 
     /// 轮询托盘动作：Show 恢复窗口；Quit 标记退出并请求关闭窗口。
@@ -975,9 +1001,7 @@ impl eframe::App for TorrentApp {
     /// 窗口隐藏或最小化时 eframe 不运行 `ui`，仅调用 `logic`：
     /// 在此继续轮询托盘/单实例转发并处理窗口可见性，保证可从托盘或次实例恢复窗口。
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_tray(ctx);
-        self.poll_instance(ctx);
-        self.handle_window_state(ctx);
+        self.logic_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2486,5 +2510,113 @@ mod tests {
                 .iter()
                 .any(|toast| toast.text == "注册完成" && !toast.is_error)
         );
+    }
+
+    #[test]
+    fn maintenance_runs_once_when_logic_and_render_share_a_pass() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut settings = SessionConfig::default();
+        settings.close_to_tray = true;
+        let mut app = TorrentApp::new(
+            client,
+            settings,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(receiver),
+        );
+        let ctx = egui::Context::default();
+        sender
+            .send(vec!["magnet:?xt=urn:btih:CD".to_owned()])
+            .expect("send forwarded args");
+
+        // 模拟 eframe 的一个可见 pass：先 App::logic 再 App::ui。
+        let commands = collect_viewport_commands(&ctx, viewport_input_with_close(), |ui| {
+            app.logic_tick(ui.ctx());
+            app.render(ui);
+        });
+        let count = |commands: &[egui::ViewportCommand], command: egui::ViewportCommand| {
+            commands
+                .iter()
+                .filter(|candidate| **candidate == command)
+                .count()
+        };
+        assert_eq!(count(&commands, egui::ViewportCommand::CancelClose), 1);
+        assert_eq!(
+            count(&commands, egui::ViewportCommand::Visible(false)),
+            1
+        );
+        assert_eq!(count(&commands, egui::ViewportCommand::Visible(true)), 1);
+        assert_eq!(count(&commands, egui::ViewportCommand::Focus), 1);
+        assert!(app.add_dialog.open);
+        assert_eq!(app.add_dialog.text_source, "magnet:?xt=urn:btih:CD");
+
+        // 下一个 pass 仍会执行维护（每 pass 一次，而不是永久跳过）。
+        let commands = collect_viewport_commands(&ctx, viewport_input_with_close(), |ui| {
+            app.logic_tick(ui.ctx());
+            app.render(ui);
+        });
+        assert_eq!(count(&commands, egui::ViewportCommand::CancelClose), 1);
+        assert_eq!(
+            count(&commands, egui::ViewportCommand::Visible(false)),
+            1
+        );
+
+        // 无头测试直接 render（无 logic）时每个新 pass 仍执行维护。
+        sender.send(Vec::new()).expect("send empty args");
+        let commands =
+            collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
+    }
+
+    #[test]
+    fn logic_only_tick_processes_forwarded_args_and_requests_wake() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut app = TorrentApp::new(
+            client,
+            SessionConfig::default(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(receiver),
+        );
+        let ctx = egui::Context::default();
+        sender
+            .send(vec!["magnet:?xt=urn:btih:01".to_owned()])
+            .expect("send forwarded args");
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic_tick(ctx));
+        let commands = output
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default();
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(app.add_dialog.open);
+        assert_eq!(app.add_dialog.text_source, "magnet:?xt=urn:btih:01");
+        // 显式请求下一次轮询唤醒（隐藏/最小化时即使快照发布停止也会在间隔内重绘）。
+        assert!(ctx.has_requested_repaint());
+
+        // 连续 logic-only 调用（没有 ui 消耗去重标志）仍执行维护并处理新转发参数。
+        sender
+            .send(vec!["https://example.com/next.torrent".to_owned()])
+            .expect("send forwarded args");
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic_tick(ctx));
+        let commands = output
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default();
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert_eq!(app.startup_queue.len(), 1);
+        assert!(ctx.has_requested_repaint());
     }
 }

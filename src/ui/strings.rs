@@ -378,7 +378,6 @@ pub const REGISTRY_CONFIRM_TITLE: &str = "确认写入注册表";
 pub const REGISTRY_CONFIRM_INTRO: &str =
     "即将写入当前用户注册表 HKCU\\Software\\Classes，不会修改系统级设置或其他用户配置。";
 pub const REGISTRY_CONFIRM_TARGETS_LABEL: &str = "将写入以下注册表项与值：";
-pub const REGISTRY_CONFIRM_COMMAND_LABEL: &str = "写入的打开命令：";
 pub const REGISTRY_CONFIRM_BUTTON: &str = "确认写入";
 pub const REGISTRY_ACTION_TORRENT: &str = ".torrent 文件关联";
 pub const REGISTRY_ACTION_MAGNET: &str = "magnet: 协议";
