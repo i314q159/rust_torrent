@@ -159,6 +159,8 @@ pub enum SessionError {
     InvalidTorrent(String),
     #[error("torrent fetch failed: {0}")]
     TorrentFetch(String),
+    #[error("session command queue is full")]
+    Busy,
 }
 
 pub struct Session {
@@ -855,12 +857,31 @@ impl Session {
         Ok(id)
     }
 
+    /// 兼容接口：等价于以默认选项（不禁用启动、全部 Normal 优先级）调用
+    /// add_magnet_with_options。
     pub fn add_magnet(
         &self,
         magnet: MagnetLink,
         save_path: impl Into<PathBuf>,
     ) -> Result<TorrentId, SessionError> {
-        let save_path = save_path.into();
+        self.add_magnet_with_options(magnet, AddTorrentOptions::new(save_path))
+    }
+
+    /// 按选项添加磁力任务：磁力尚无元数据与文件列表，非空 file_priorities 返回
+    /// InvalidOptions；start_paused 直接以 Paused 状态登记且不启动任务
+    /// （避免先 spawn 再 pause 的竞态）；其余情况保持 Queued 并立即启动。
+    pub fn add_magnet_with_options(
+        &self,
+        magnet: MagnetLink,
+        options: AddTorrentOptions,
+    ) -> Result<TorrentId, SessionError> {
+        if !options.file_priorities.is_empty() {
+            return Err(SessionError::InvalidOptions(
+                "magnet file priorities require metadata".to_owned(),
+            ));
+        }
+        let save_path = options.save_path;
+        let start_paused = options.start_paused;
         let info_hash = magnet.info_hash;
         let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let name = magnet
@@ -918,7 +939,11 @@ impl Session {
         }
         self.inner.set_status(TorrentStatus {
             id,
-            state: TorrentState::Queued,
+            state: if start_paused {
+                TorrentState::Paused
+            } else {
+                TorrentState::Queued
+            },
             name: name.clone(),
             total_length: 0,
             downloaded: 0,
@@ -936,7 +961,9 @@ impl Session {
         });
         self.ensure_publisher();
         self.inner.emit_event(SessionEvent::TorrentAdded { id, name });
-        self.spawn_task(id);
+        if !start_paused {
+            self.spawn_task(id);
+        }
         Ok(id)
     }
 

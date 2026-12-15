@@ -1228,6 +1228,24 @@ fn client_returns_channel_closed_after_runtime_shutdown() {
         Err(SessionError::ChannelClosed)
     ));
     assert!(matches!(
+        client.add_torrent_file(
+            PathBuf::from("missing.torrent"),
+            AddTorrentOptions::new(".")
+        ),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.add_torrent_url(
+            "http://example.com/x.torrent".to_owned(),
+            AddTorrentOptions::new(".")
+        ),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.set_file_priorities(TorrentId(1), vec![crate::picker::FilePriority::Normal]),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
         client.add_magnet(
             MagnetLink::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
                 .unwrap(),
@@ -1237,16 +1255,56 @@ fn client_returns_channel_closed_after_runtime_shutdown() {
     ));
 }
 
+#[test]
+fn try_send_error_maps_full_to_busy_and_closed_to_channel_closed() {
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel::<u8>(1);
+    tx.try_send(1).unwrap();
+    let full = tx.try_send(2).unwrap_err();
+    let busy = super::client::map_try_send_error(full);
+    assert!(matches!(busy, SessionError::Busy), "{busy:?}");
+    assert_eq!(busy.to_string(), "session command queue is full");
+    drop(rx);
+    let closed = tx.try_send(3).unwrap_err();
+    assert!(matches!(
+        super::client::map_try_send_error(closed),
+        SessionError::ChannelClosed
+    ));
+}
+
 #[tokio::test]
-async fn client_add_magnet_with_start_paused_leaves_task_paused() {
+async fn client_add_magnet_honors_options_and_leaves_paused_task_idle() {
     let client = SessionClient::spawn(Session::new(SessionConfig::default()));
     let hash = "0123456789abcdef0123456789abcdef01234567";
-    let magnet = MagnetLink::parse(&format!("magnet:?xt=urn:btih:{hash}")).unwrap();
+    let magnet = MagnetLink::parse(&format!(
+        "magnet:?xt=urn:btih:{hash}&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce"
+    ))
+    .unwrap();
     let options = AddTorrentOptions {
         save_path: PathBuf::from("unused-save-dir"),
         file_priorities: Vec::new(),
         start_paused: true,
     };
+
+    // 磁力尚无元数据：非空文件优先级被拒绝且不创建任务。
+    let rejected = client
+        .add_magnet(
+            magnet.clone(),
+            AddTorrentOptions {
+                file_priorities: vec![crate::picker::FilePriority::Normal],
+                ..options.clone()
+            },
+        )
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(rejected, SessionError::InvalidOptions(_)),
+        "{rejected:?}"
+    );
+
     let id = client
         .add_magnet(magnet, options)
         .unwrap()
@@ -1274,6 +1332,27 @@ async fn client_add_magnet_with_start_paused_leaves_task_paused() {
     tokio::time::timeout(Duration::from_secs(5), wait)
         .await
         .expect("timed out waiting for paused magnet task");
+
+    // 若错误地启动了任务，本地 tracker 连接被拒绝会很快进入 Failed；跨过一次快照发布后仍为 Paused。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), snapshots.changed())
+        .await
+        .expect("timed out waiting for snapshot tick")
+        .expect("snapshot channel closed");
+    let snapshot = snapshots.borrow_and_update().clone();
+    let status = snapshot
+        .torrents
+        .iter()
+        .find(|status| status.id == id)
+        .expect("paused magnet status");
+    assert_eq!(status.state, TorrentState::Paused);
+    assert!(
+        status.error.is_none(),
+        "paused magnet must not run: {:?}",
+        status.error
+    );
+    assert_eq!(status.completed_pieces, 0);
+
     let details = client
         .details(id)
         .unwrap()
@@ -1282,4 +1361,97 @@ async fn client_add_magnet_with_start_paused_leaves_task_paused() {
         .expect("magnet details should exist");
     assert_eq!(details.name, hash);
     assert_eq!(details.info_hash.as_deref(), Some(hash));
+    assert!(details.files.is_empty());
+}
+
+#[tokio::test]
+async fn client_actor_serves_commands_while_url_add_is_in_flight() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = SessionClient::spawn(Session::new(SessionConfig::default()));
+    let _url_reply = client
+        .add_torrent_url(
+            format!("http://{addr}/slow.torrent"),
+            AddTorrentOptions::new("."),
+        )
+        .unwrap();
+    // 等抓取任务真正连上不回复的服务器，确保 URL 抓取处于进行中。
+    let (held_socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("url fetch task did not connect")
+        .expect("accept failed");
+    // 旧实现中 actor 会卡在 URL 抓取上；现在 details 必须立即得到处理。
+    let details = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.details(TorrentId(42)).unwrap(),
+    )
+    .await
+    .expect("details timed out while url fetch was in flight")
+    .expect("details reply channel dropped");
+    assert!(details.is_none());
+    drop(held_socket);
+    // 不等待抓取结束：测试 runtime 丢弃时中止派生任务。
+}
+
+#[tokio::test]
+async fn add_magnet_with_options_rejects_priorities_and_honors_start_paused() {
+    let session = Session::new(SessionConfig::default());
+    let hash_hex = "0123456789abcdef0123456789abcdef01234567";
+    let magnet = MagnetLink::parse(&format!(
+        "magnet:?xt=urn:btih:{hash_hex}&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce"
+    ))
+    .unwrap();
+    let save_dir = PathBuf::from("unused-magnet-save-dir");
+    let err = session
+        .add_magnet_with_options(
+            magnet.clone(),
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: vec![crate::picker::FilePriority::Normal],
+                start_paused: true,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, SessionError::InvalidOptions(_)), "{err:?}");
+    assert!(session.snapshot().torrents.is_empty());
+
+    let id = session
+        .add_magnet_with_options(
+            magnet.clone(),
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let status = session.status(id).unwrap();
+    assert_eq!(status.state, TorrentState::Paused);
+    assert_eq!(status.save_path, save_dir);
+    assert!(status.error.is_none());
+    let details = session.torrent_details(id).unwrap();
+    assert_eq!(details.save_path, save_dir);
+    assert!(details.files.is_empty());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let status = session.status(id).unwrap();
+    assert_eq!(
+        status.state,
+        TorrentState::Paused,
+        "start_paused magnet must not spawn a task"
+    );
+    assert!(status.error.is_none());
+    assert_eq!(status.completed_pieces, 0);
+
+    let err = session
+        .add_magnet_with_options(magnet.clone(), AddTorrentOptions::new("unused"))
+        .unwrap_err();
+    assert!(matches!(err, SessionError::DuplicateTorrent(found) if found == hash_hex));
+
+    // 旧接口 add_magnet 委托新方法，默认 Queued 并启动任务；末尾不再 await，任务随 runtime 丢弃。
+    let other =
+        MagnetLink::parse("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let other_id = session
+        .add_magnet(other, "unused-other-save-dir")
+        .unwrap();
+    assert_eq!(session.status(other_id).unwrap().state, TorrentState::Queued);
 }

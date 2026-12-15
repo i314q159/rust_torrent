@@ -1,8 +1,11 @@
 //! UI 侧会话客户端：有界命令通道、阻塞操作卸载与 HTTP(S) 种子获取。
 //!
 //! UI 线程只负责把命令非阻塞地投递到有界队列（容量 64），并拿到一个 oneshot 接收端
-//! 在后续帧中轮询结果；实际的解析、文件读取、网络请求与会话变更都在 actor 任务中完成。
+//! 在后续帧中轮询结果。队列满返回 Busy，通道关闭返回 ChannelClosed；快捷会话命令由
+//! 串行 actor 直接处理，文件读取/解析与 HTTP 抓取等长 I/O 派生独立任务执行，
+//! 不阻塞 actor 与其他命令。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +24,7 @@ use crate::picker::FilePriority;
 pub const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
 /// 远端 .torrent 下载的总超时（连接、响应头与响应体合计）。
 pub const TORRENT_URL_TIMEOUT: Duration = Duration::from_secs(30);
-/// 命令通道容量：队列满时非阻塞投递返回 ChannelClosed，避免阻塞 UI 线程。
+/// 命令通道容量：队列满时非阻塞投递返回 Busy，避免阻塞 UI 线程。
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 
 /// 添加来源：磁力链接、HTTP(S) URL 或本地 .torrent 文件。
@@ -92,14 +95,21 @@ fn parse_torrent_meta(data: &[u8]) -> Result<TorrentMeta, SessionError> {
 
 fn read_torrent_file(path: &Path) -> Result<Vec<u8>, SessionError> {
     let display = path.display();
-    let metadata = std::fs::metadata(path)
+    let file = std::fs::File::open(path)
+        .map_err(|err| SessionError::InvalidTorrent(format!("failed to read {display}: {err}")))?;
+    let metadata = file
+        .metadata()
         .map_err(|err| SessionError::InvalidTorrent(format!("failed to read {display}: {err}")))?;
     if metadata.len() > MAX_TORRENT_BYTES as u64 {
         return Err(SessionError::InvalidTorrent(format!(
             "torrent file exceeds maximum size of {MAX_TORRENT_BYTES} bytes"
         )));
     }
-    let data = std::fs::read(path)
+    // 同一已打开句柄按上限 + 1 字节读取：即使文件在 metadata 检查后增长也不会无界读取。
+    let mut data = Vec::new();
+    let mut bounded = file.take(MAX_TORRENT_BYTES as u64 + 1);
+    bounded
+        .read_to_end(&mut data)
         .map_err(|err| SessionError::InvalidTorrent(format!("failed to read {display}: {err}")))?;
     if data.len() > MAX_TORRENT_BYTES {
         return Err(SessionError::InvalidTorrent(format!(
@@ -205,8 +215,17 @@ enum Command {
     },
 }
 
+/// 将非阻塞投递失败映射为错误：队列满 → Busy，接收端关闭 → ChannelClosed。
+pub(super) fn map_try_send_error<T>(err: mpsc::error::TrySendError<T>) -> SessionError {
+    match err {
+        mpsc::error::TrySendError::Full(_) => SessionError::Busy,
+        mpsc::error::TrySendError::Closed(_) => SessionError::ChannelClosed,
+    }
+}
+
 /// 面向 UI 的会话客户端。创建需在 tokio runtime 上下文中调用；命令方法本身同步返回，
-/// 不阻塞 UI 线程，结果通过返回的 oneshot 接收端异步取得。
+/// 不阻塞 UI 线程，结果通过返回的 oneshot 接收端异步取得。队列满返回 Busy，
+/// 通道关闭返回 ChannelClosed。
 pub struct SessionClient {
     commands: mpsc::Sender<Command>,
     snapshot_rx: watch::Receiver<Arc<SessionSnapshot>>,
@@ -217,9 +236,11 @@ pub struct SessionClient {
 
 impl SessionClient {
     /// 启动串行命令 actor 并缓存初始快照订阅读取端、事件发送端、配置与加载错误。
+    /// 快捷会话命令由 actor 直接处理；文件添加/检查与 URL 添加等长 I/O 命令由 actor
+    /// 派生独立任务执行，不阻塞后续命令。
     ///
     /// 无 tokio runtime 时丢弃命令接收端，后续命令立即返回 SessionError::ChannelClosed
-    /// 而不是永久挂起。
+    /// 而不是永久挂起；队列已满时命令方法立即返回 SessionError::Busy。
     pub fn spawn(session: Session) -> Self {
         session.ensure_publisher();
         let snapshot_rx = session.subscribe_snapshot();
@@ -232,7 +253,7 @@ impl SessionClient {
             Ok(handle) => {
                 handle.spawn(async move {
                     while let Some(command) = rx.recv().await {
-                        handle_command(&session, command).await;
+                        handle_command(&session, command);
                     }
                 });
             }
@@ -270,10 +291,12 @@ impl SessionClient {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
             .try_send(make(reply_tx))
-            .map_err(|_| SessionError::ChannelClosed)?;
+            .map_err(map_try_send_error)?;
         Ok(reply_rx)
     }
 
+    /// 添加磁力任务；start_paused 直接以暂停状态登记且不启动任务，非空 file_priorities
+    /// 返回 SessionError::InvalidOptions（磁力需先取得元数据才能映射文件优先级）。
     pub fn add_magnet(
         &self,
         magnet: MagnetLink,
@@ -370,63 +393,64 @@ impl SessionClient {
     }
 }
 
-async fn handle_command(session: &Arc<Session>, command: Command) {
+/// 处理一条命令：快捷会话命令由 actor 串行直接执行并回复；长 I/O 命令（本地文件添加、
+/// 文件检查、URL 添加）派生独立 tokio 任务执行 fetch / spawn_blocking 读取解析与会话调用，
+/// 完成后通过 oneshot 回复恰好一次，期间 actor 继续服务其他命令。spawn_blocking 的
+/// JoinError 转换为错误回复，因此只要任务正常运行调用方必收到恰好一次回复。
+fn handle_command(session: &Arc<Session>, command: Command) {
     match command {
         Command::AddMagnet {
             magnet,
             options,
             reply,
         } => {
-            // Session::add_magnet 仅接收保存目录；start_paused 通过添加后立即暂停实现，
-            // 元数据尚未到达时 file_priorities 暂不适用。
-            let result = session
-                .add_magnet(magnet, options.save_path)
-                .and_then(|id| {
-                    if options.start_paused {
-                        session.pause_torrent(id).map(|()| id)
-                    } else {
-                        Ok(id)
-                    }
-                });
-            let _ = reply.send(result);
+            let _ = reply.send(session.add_magnet_with_options(magnet, options));
         }
         Command::AddTorrentFile {
             path,
             options,
             reply,
         } => {
-            let result = spawn_blocking(move || read_and_parse_torrent_file(path))
-                .await
-                .map_err(|err| {
-                    SessionError::InvalidTorrent(format!("torrent file task failed: {err}"))
-                })
-                .and_then(|parsed| parsed)
-                .and_then(|meta| session.add_torrent_with_options(meta, options));
-            let _ = reply.send(result);
+            let session = Arc::clone(session);
+            tokio::spawn(async move {
+                let result = spawn_blocking(move || read_and_parse_torrent_file(path))
+                    .await
+                    .map_err(|err| {
+                        SessionError::InvalidTorrent(format!("torrent file task failed: {err}"))
+                    })
+                    .and_then(|parsed| parsed)
+                    .and_then(|meta| session.add_torrent_with_options(meta, options));
+                let _ = reply.send(result);
+            });
         }
         Command::AddTorrentUrl {
             url,
             options,
             reply,
         } => {
-            let result = match fetch_torrent_url(&url).await {
-                Ok(data) => parse_torrent_meta(&data)
-                    .and_then(|meta| session.add_torrent_with_options(meta, options)),
-                Err(err) => Err(err),
-            };
-            let _ = reply.send(result);
+            let session = Arc::clone(session);
+            tokio::spawn(async move {
+                let result = match fetch_torrent_url(&url).await {
+                    Ok(data) => parse_torrent_meta(&data)
+                        .and_then(|meta| session.add_torrent_with_options(meta, options)),
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(result);
+            });
         }
         Command::InspectTorrent { path, reply } => {
-            let result = spawn_blocking(move || {
-                let data = read_torrent_file(&path)?;
-                inspect_torrent_bytes(&data)
-            })
-            .await
-            .map_err(|err| {
-                SessionError::InvalidTorrent(format!("torrent inspect task failed: {err}"))
-            })
-            .and_then(|inspected| inspected);
-            let _ = reply.send(result);
+            tokio::spawn(async move {
+                let result = spawn_blocking(move || {
+                    let data = read_torrent_file(&path)?;
+                    inspect_torrent_bytes(&data)
+                })
+                .await
+                .map_err(|err| {
+                    SessionError::InvalidTorrent(format!("torrent inspect task failed: {err}"))
+                })
+                .and_then(|inspected| inspected);
+                let _ = reply.send(result);
+            });
         }
         Command::Pause { id, reply } => {
             let _ = reply.send(session.pause_torrent(id));

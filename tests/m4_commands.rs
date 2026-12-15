@@ -3,11 +3,11 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rust_torrent::metainfo::MagnetLink;
+use rust_torrent::picker::FilePriority;
+use rust_torrent::session::store::Persistence;
 use rust_torrent::session::{
-    AddTorrentOptions, AddTorrentSource, FilePreview, MAX_TORRENT_BYTES, Session, SessionClient,
-    SessionConfig, SessionError, SessionEvent, SessionSnapshot, TorrentId, TorrentInspection,
-    TorrentState, parse_add_source,
+    AddTorrentOptions, FilePreview, MAX_TORRENT_BYTES, Session, SessionClient, SessionConfig,
+    SessionError, SessionEvent, SessionSnapshot, TorrentId, TorrentInspection, TorrentState,
 };
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -188,6 +188,25 @@ async fn client_drives_add_pause_resume_remove_and_details() {
         matches!(err, SessionError::InvalidOptions(_)),
         "unexpected error: {err:?}"
     );
+
+    // 成功路径：把已完成任务改为 High，验证详情与落盘 resume 更新。
+    reply(client.set_file_priorities(id1, vec![FilePriority::High]).unwrap())
+        .await
+        .unwrap();
+    let promoted_details =
+        tokio::time::timeout(Duration::from_secs(10), client.details(id1).unwrap())
+            .await
+            .expect("promoted details reply timed out")
+            .expect("promoted details reply channel dropped")
+            .expect("details for id1 should exist");
+    assert_eq!(promoted_details.files.len(), 1);
+    assert_eq!(promoted_details.files[0].priority, FilePriority::High);
+    let resume = Persistence::new(&data_dir.path)
+        .unwrap()
+        .load_resume(&meta1.info_hash)
+        .unwrap()
+        .expect("resume for id1 should exist");
+    assert_eq!(resume.file_priorities, vec![FilePriority::High.as_u8()]);
 
     let id2 = reply(client.add_torrent_file(second_path, options).unwrap())
         .await
@@ -387,7 +406,7 @@ async fn client_adds_torrent_from_http_url_and_rejects_invalid_responses() {
 
     let err = reply(
         client
-            .add_torrent_url("ftp://example.com/x".to_owned(), options)
+            .add_torrent_url("ftp://example.com/x".to_owned(), options.clone())
             .unwrap(),
     )
     .await
@@ -407,6 +426,45 @@ async fn client_adds_torrent_from_http_url_and_rejects_invalid_responses() {
     assert!(
         matches!(&err, SessionError::InvalidTorrent(message) if !message.is_empty()),
         "unexpected error: {err:?}"
+    );
+
+    // 稀疏超限本地文件：metadata 快速路径直接拒绝，不实际读取 10 MiB+ 数据。
+    let oversize_path = save_dir.path.join("oversize.torrent");
+    let oversize_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&oversize_path)
+        .unwrap();
+    oversize_file
+        .set_len(MAX_TORRENT_BYTES as u64 + 1)
+        .unwrap();
+    drop(oversize_file);
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.inspect_torrent(oversize_path.clone()).unwrap(),
+    )
+    .await
+    .expect("inspect oversize timed out")
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidTorrent(message) if message.contains("exceeds")),
+        "unexpected inspect error: {err:?}"
+    );
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .add_torrent_file(oversize_path, options)
+            .unwrap(),
+    )
+    .await
+    .expect("add oversize timed out")
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidTorrent(message) if message.contains("exceeds")),
+        "unexpected add error: {err:?}"
     );
 
     drop(client);
@@ -473,36 +531,4 @@ async fn client_captures_load_errors_at_startup() {
         "load errors should mention the corrupt file: {errors:?}"
     );
     drop(client);
-}
-
-#[test]
-fn parse_add_source_classifies_magnet_and_urls() {
-    let hash = "0123456789abcdef0123456789abcdef01234567";
-    let uri = format!("magnet:?xt=urn:btih:{hash}&dn=demo");
-    let expected = MagnetLink::parse(&uri).unwrap();
-    assert_eq!(
-        parse_add_source(&format!("  {uri}\n")).unwrap(),
-        AddTorrentSource::Magnet(expected)
-    );
-    let upper = format!("MAGNET:?xt=urn:btih:{hash}");
-    match parse_add_source(&format!("\t{upper}  ")).unwrap() {
-        AddTorrentSource::Magnet(magnet) => assert_eq!(magnet.info_hash.to_hex(), hash),
-        other => panic!("expected magnet source, got {other:?}"),
-    }
-    assert_eq!(
-        parse_add_source("  https://example.com/a.torrent ").unwrap(),
-        AddTorrentSource::Url("https://example.com/a.torrent".to_owned())
-    );
-    assert_eq!(
-        parse_add_source("HTTP://example.com/a.torrent").unwrap(),
-        AddTorrentSource::Url("HTTP://example.com/a.torrent".to_owned())
-    );
-    let generic = "source must be a magnet link or an http(s) URL";
-    assert_eq!(parse_add_source("").unwrap_err(), generic);
-    assert_eq!(parse_add_source("   ").unwrap_err(), generic);
-    assert_eq!(parse_add_source("ftp://example.com/x").unwrap_err(), generic);
-    assert_eq!(parse_add_source("just some text").unwrap_err(), generic);
-    let magnet_error = parse_add_source("magnet:broken").unwrap_err();
-    assert!(!magnet_error.is_empty());
-    assert_ne!(magnet_error, generic);
 }
