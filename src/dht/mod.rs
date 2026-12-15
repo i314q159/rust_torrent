@@ -175,4 +175,65 @@ mod tests {
         let bad_nodes = encode(&Value::Dict(root));
         assert!(matches!(decode(&bad_nodes), Err(KrpcError::Invalid(_))));
     }
+
+    #[test]
+    fn krpc_rejects_wrong_typed_response_fields() {
+        use crate::bencode::{Value, decode as bencode_decode, encode};
+        use std::collections::BTreeMap;
+
+        let build = |key: &[u8], value: Value| {
+            let mut r = BTreeMap::new();
+            r.insert(b"id".to_vec(), Value::Bytes(vec![1u8; 20]));
+            r.insert(key.to_vec(), value);
+            let mut root = BTreeMap::new();
+            root.insert(b"t".to_vec(), Value::Bytes(b"t1".to_vec()));
+            root.insert(b"y".to_vec(), Value::Bytes(b"r".to_vec()));
+            root.insert(b"r".to_vec(), Value::Dict(r));
+            encode(&Value::Dict(root))
+        };
+
+        let bad_nodes = build(b"nodes", Value::Int(1));
+        assert!(matches!(decode(&bad_nodes), Err(KrpcError::Invalid(_))));
+        let bad_values = build(b"values", Value::Bytes(b"abc".to_vec()));
+        assert!(matches!(decode(&bad_values), Err(KrpcError::Invalid(_))));
+        let ok = build(b"unused", Value::Int(0));
+        assert!(matches!(
+            decode(&ok),
+            Ok(KrpcMessage::Response { data, .. })
+                if data.nodes.is_empty() && data.values.is_empty() && data.token.is_none()
+        ));
+
+        // 仅含 IPv6 节点时 nodes 字段不写入，且解码回空列表
+        let ipv6_data = ResponseData {
+            id: NodeId([0x44; 20]),
+            nodes: vec![Node {
+                id: NodeId([0x55; 20]),
+                addr: "[::1]:6881".parse().unwrap(),
+            }],
+            values: Vec::new(),
+            token: None,
+        };
+        let encoded = encode_response(b"v6", &ipv6_data);
+        let raw = bencode_decode(&encoded).unwrap();
+        let r = raw
+            .as_dict()
+            .unwrap()
+            .get(b"r".as_slice())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(!r.contains_key(b"nodes".as_slice()));
+        assert_eq!(
+            decode(&encoded).unwrap(),
+            KrpcMessage::Response {
+                transaction: b"v6".to_vec(),
+                data: ResponseData {
+                    id: NodeId([0x44; 20]),
+                    nodes: Vec::new(),
+                    values: Vec::new(),
+                    token: None,
+                },
+            }
+        );
+    }
 }

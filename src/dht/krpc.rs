@@ -97,8 +97,9 @@ pub fn encode_query(transaction: &[u8], sender: NodeId, query: &Query) -> Vec<u8
 pub fn encode_response(transaction: &[u8], data: &ResponseData) -> Vec<u8> {
     let mut r = BTreeMap::new();
     r.insert(b"id".to_vec(), Value::Bytes(data.id.0.to_vec()));
-    if !data.nodes.is_empty() {
-        r.insert(b"nodes".to_vec(), Value::Bytes(encode_compact_nodes(&data.nodes)));
+    let compact_nodes = encode_compact_nodes(&data.nodes);
+    if !compact_nodes.is_empty() {
+        r.insert(b"nodes".to_vec(), Value::Bytes(compact_nodes));
     }
     if !data.values.is_empty() {
         let values = data
@@ -219,12 +220,20 @@ fn parse_response(
         .and_then(Value::as_dict)
         .ok_or(KrpcError::Invalid("missing response dictionary"))?;
     let id = node_id_from(r, b"id")?;
-    let nodes = match r.get(b"nodes".as_slice()).and_then(Value::as_bytes) {
-        Some(bytes) => decode_compact_nodes(bytes)?,
+    let nodes = match r.get(b"nodes".as_slice()) {
+        Some(value) => {
+            let bytes = value
+                .as_bytes()
+                .ok_or(KrpcError::Invalid("nodes is not a byte string"))?;
+            decode_compact_nodes(bytes)?
+        }
         None => Vec::new(),
     };
-    let values = match r.get(b"values".as_slice()).and_then(Value::as_list) {
-        Some(list) => {
+    let values = match r.get(b"values".as_slice()) {
+        Some(value) => {
+            let list = value
+                .as_list()
+                .ok_or(KrpcError::Invalid("values is not a list"))?;
             let mut peers = Vec::new();
             for item in list {
                 let bytes = item

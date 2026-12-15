@@ -108,7 +108,7 @@ fn set_bit(bytes: &mut [u8; 20], position: usize, value: bool) {
     }
 }
 
-fn split_bucket(bucket: KBucket, local_id: &NodeId) -> (KBucket, KBucket) {
+fn split_bucket(bucket: KBucket) -> (KBucket, KBucket) {
     let child_len = bucket.prefix_len + 1;
     let mut left_prefix = bucket.prefix;
     let mut right_prefix = bucket.prefix;
@@ -123,7 +123,6 @@ fn split_bucket(bucket: KBucket, local_id: &NodeId) -> (KBucket, KBucket) {
             left.nodes.push(node);
         }
     }
-    let _ = local_id;
     (left, right)
 }
 
@@ -172,7 +171,7 @@ impl RoutingTable {
             let contains_local = self.buckets[index].matches(&self.local_id);
             if contains_local && self.buckets[index].prefix_len < 160 {
                 let old = self.buckets.remove(index);
-                let (left, right) = split_bucket(old, &self.local_id);
+                let (left, right) = split_bucket(old);
                 self.buckets.insert(index, right);
                 self.buckets.insert(index, left);
                 continue;
