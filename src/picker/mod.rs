@@ -120,19 +120,29 @@ impl Picker {
         self.peers.insert(peer, normalized);
     }
 
-    /// 记录 peer 新得到一个分片。
+    /// 记录 peer 新得到一个分片；未知 peer 会被懒注册为全 false 位图。
     pub fn peer_has_piece(&mut self, peer: u64, piece: u32) {
         if piece >= self.piece_count {
             return;
         }
         let index = piece as usize;
-        let Some(bitmap) = self.peers.get_mut(&peer) else {
-            return;
-        };
+        let piece_count = self.piece_count as usize;
+        let bitmap = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| vec![false; piece_count]);
         if !bitmap[index] {
             bitmap[index] = true;
             self.availability[index] += 1;
         }
+    }
+
+    /// 返回该 peer 当前在途的块请求数（跨所有块统计）。
+    pub fn in_flight_for(&self, peer: u64) -> usize {
+        self.block_requests
+            .iter()
+            .map(|requests| requests.iter().filter(|&&owner| owner == peer).count())
+            .sum()
     }
 
     /// 移除 peer：扣减可用性并清除它的在途请求。

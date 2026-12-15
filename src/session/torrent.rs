@@ -18,7 +18,6 @@ struct PeerState {
     cmd_tx: mpsc::Sender<BlockId>,
     task: JoinHandle<()>,
     choked: bool,
-    in_flight: usize,
 }
 
 struct Progress {
@@ -144,7 +143,6 @@ async fn download(
                 cmd_tx: handle.cmd_tx,
                 task: handle.task,
                 choked: true,
-                in_flight: 0,
             },
         );
     }
@@ -237,7 +235,6 @@ impl Downloader<'_> {
                 PeerEvent::Choked { peer } => {
                     if let Some(state) = self.peers.get_mut(&peer) {
                         state.choked = true;
-                        state.in_flight = 0;
                     }
                     self.picker.cancel_peer(peer);
                 }
@@ -270,16 +267,13 @@ impl Downloader<'_> {
         if state.choked {
             return;
         }
-        while state.in_flight < PER_PEER_PIPELINE {
+        while self.picker.in_flight_for(peer) < PER_PEER_PIPELINE {
             let Some(block) = self.picker.pick_for_peer(peer) else {
                 break;
             };
-            match state.cmd_tx.try_send(block) {
-                Ok(()) => state.in_flight += 1,
-                Err(_) => {
-                    self.picker.take_block(peer, &block);
-                    break;
-                }
+            if state.cmd_tx.try_send(block).is_err() {
+                self.picker.take_block(peer, &block);
+                break;
             }
         }
     }
@@ -305,9 +299,6 @@ impl Downloader<'_> {
         let piece = block.piece;
         let was_requested = self.picker.take_block(peer, &block);
         if was_requested {
-            if let Some(state) = self.peers.get_mut(&peer) {
-                state.in_flight = state.in_flight.saturating_sub(1);
-            }
             let piece_index = piece as usize;
             if piece_index < self.received_blocks.len() && !self.picker.is_piece_owned(piece) {
                 let expected_len = self.storage.piece_length(piece);
@@ -357,9 +348,6 @@ impl Downloader<'_> {
                     } else {
                         self.picker.discard_piece(piece);
                         self.received_blocks[piece_index].clear();
-                        for state in self.peers.values_mut() {
-                            state.in_flight = 0;
-                        }
                     }
                 }
             }
