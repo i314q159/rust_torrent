@@ -19,7 +19,9 @@ const MAX_UDP_PACKET: usize = 4096;
 const PEER_TTL: Duration = Duration::from_secs(600);
 const MAX_LOOKUP_RPCS: usize = 32;
 const MAX_PEERS_PER_HASH: usize = 100;
+const MAX_HASHES: usize = 1024;
 const MAX_QUEUE_LEN: usize = K * 4;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DhtError {
@@ -33,6 +35,20 @@ pub enum DhtError {
 
 struct Pending {
     tx: oneshot::Sender<KrpcMessage>,
+    addr: SocketAddr,
+}
+
+struct PendingGuard<'a> {
+    shared: &'a DhtShared,
+    transaction: Vec<u8>,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            pending.remove(&self.transaction);
+        }
+    }
 }
 
 struct StoredPeer {
@@ -85,6 +101,16 @@ impl DhtNode {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let local_addr = socket.local_addr()?;
         let local_id = NodeId::random();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let tx_seed = u32::from_be_bytes([
+            local_id.0[0],
+            local_id.0[1],
+            local_id.0[2],
+            local_id.0[3],
+        ]) ^ (nanos as u32);
         let shared = Arc::new(DhtShared {
             local_id,
             socket,
@@ -92,7 +118,7 @@ impl DhtNode {
             tokens: Mutex::new(TokenManager::random()),
             peers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
-            next_tx: AtomicU32::new(1),
+            next_tx: AtomicU32::new(tx_seed),
         });
         let receiver_shared = Arc::clone(&shared);
         let receiver = tokio::spawn(async move {
@@ -121,8 +147,12 @@ impl DhtNode {
             let Ok(mut pending) = self.shared.pending.lock() else {
                 return Err(DhtError::Other("pending map poisoned".into()));
             };
-            pending.insert(transaction.clone(), Pending { tx });
+            pending.insert(transaction.clone(), Pending { tx, addr });
         }
+        let _guard = PendingGuard {
+            shared: self.shared.as_ref(),
+            transaction: transaction.clone(),
+        };
         if let Err(err) = self.shared.socket.send_to(&packet, addr).await {
             if let Ok(mut pending) = self.shared.pending.lock() {
                 pending.remove(&transaction);
@@ -246,9 +276,10 @@ impl DhtNode {
         let mut peers: Vec<SocketAddr> = Vec::new();
         let mut tokens: Vec<(NodeId, SocketAddr, Vec<u8>)> = Vec::new();
         let mut rpc_count = 0usize;
+        let started = Instant::now();
 
         while let Some(node) = queue.pop_front() {
-            if rpc_count >= MAX_LOOKUP_RPCS {
+            if rpc_count >= MAX_LOOKUP_RPCS || started.elapsed() >= LOOKUP_TIMEOUT {
                 break;
             }
             if !queried.insert(node.addr) {
@@ -274,6 +305,9 @@ impl DhtNode {
                 }
             }
             for new_node in response.nodes {
+                if new_node.id == self.shared.local_id || new_node.addr == self.local_addr {
+                    continue;
+                }
                 let known = self
                     .shared
                     .routing
@@ -303,7 +337,7 @@ async fn run_receiver(shared: Arc<DhtShared>) {
         let Ok((size, from)) = shared.socket.recv_from(&mut buf).await else {
             continue;
         };
-        if size == 0 || size > MAX_UDP_PACKET {
+        if size == 0 {
             continue;
         }
         let Ok(message) = krpc::decode(&buf[..size]) else {
@@ -324,11 +358,16 @@ async fn run_receiver(shared: Arc<DhtShared>) {
                 }
             }
             KrpcMessage::Response { transaction, .. } | KrpcMessage::Error { transaction, .. } => {
-                let pending = shared
-                    .pending
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.remove(transaction));
+                let pending = shared.pending.lock().ok().and_then(|mut pending| {
+                    let matches_source = pending
+                        .get(transaction)
+                        .is_some_and(|entry| entry.addr == from);
+                    if matches_source {
+                        pending.remove(transaction)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(pending) = pending {
                     let _ = pending.tx.send(message.clone());
                 }
@@ -409,6 +448,13 @@ fn handle_query(shared: &DhtShared, from: SocketAddr, query: &QueryMessage) -> O
                     "bad token".to_owned(),
                 ));
             }
+            if !*implied_port && *port == 0 {
+                return Some(QueryReply::Error(
+                    query.transaction.clone(),
+                    203,
+                    "invalid port".to_owned(),
+                ));
+            }
             let peer_addr = if *implied_port {
                 from
             } else {
@@ -443,6 +489,17 @@ fn insert_peer(shared: &DhtShared, info_hash: &[u8; 20], addr: SocketAddr, now: 
     let Ok(mut peers) = shared.peers.lock() else {
         return;
     };
+    if !peers.contains_key(info_hash) && peers.len() >= MAX_HASHES {
+        peers.retain(|_, entries| {
+            entries.retain(|peer| peer.expires > now);
+            !entries.is_empty()
+        });
+        if peers.len() >= MAX_HASHES {
+            if let Some(key) = peers.keys().next().copied() {
+                peers.remove(&key);
+            }
+        }
+    }
     let entries = peers.entry(*info_hash).or_default();
     entries.retain(|peer| peer.expires > now && peer.addr != addr);
     entries.push(StoredPeer {
@@ -517,5 +574,141 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data.id, b.node_id());
+    }
+
+    #[tokio::test]
+    async fn rpc_ignores_response_from_wrong_source_address() {
+        let node = DhtNode::bind(localhost()).await.unwrap();
+        let legit = UdpSocket::bind(localhost()).await.unwrap();
+        let spoof = UdpSocket::bind(localhost()).await.unwrap();
+        let legit_addr = legit.local_addr().unwrap();
+        let node_addr = node.local_addr();
+
+        let tx = node.shared.next_transaction();
+        let (sender, mut rx) = oneshot::channel();
+        node.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(tx.clone(), Pending { tx: sender, addr: legit_addr });
+
+        let forged = krpc::encode_response(
+            &tx,
+            &ResponseData {
+                id: NodeId([0x99; 20]),
+                nodes: Vec::new(),
+                values: Vec::new(),
+                token: None,
+            },
+        );
+        spoof.send_to(&forged, node_addr).await.unwrap();
+
+        // A ping from the spoofed socket flushes the receiver loop: the forged
+        // reply must have been ignored without consuming the pending entry.
+        let ping = krpc::encode_query(b"flush", NodeId([0x55; 20]), &Query::Ping);
+        spoof.send_to(&ping, node_addr).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (size, _) = timeout(Duration::from_secs(1), spoof.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(krpc::decode(&buf[..size]).is_ok());
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(node.shared.pending.lock().unwrap().contains_key(&tx));
+
+        let legit_reply = krpc::encode_response(
+            &tx,
+            &ResponseData {
+                id: NodeId([0x77; 20]),
+                nodes: Vec::new(),
+                values: Vec::new(),
+                token: None,
+            },
+        );
+        legit.send_to(&legit_reply, node_addr).await.unwrap();
+        let message = timeout(Duration::from_secs(1), &mut rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            message,
+            KrpcMessage::Response { data, .. } if data.id == NodeId([0x77; 20])
+        ));
+        assert!(!node.shared.pending.lock().unwrap().contains_key(&tx));
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_removes_pending_entry() {
+        let node = DhtNode::bind(localhost()).await.unwrap();
+        let silent = UdpSocket::bind(localhost()).await.unwrap();
+        let result = timeout(
+            Duration::from_millis(50),
+            node.rpc(silent.local_addr().unwrap(), Query::Ping),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(node.shared.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn announce_peer_with_zero_port_is_rejected() {
+        let a = DhtNode::bind(localhost()).await.unwrap();
+        let b = DhtNode::bind(localhost()).await.unwrap();
+        b.bootstrap(a.local_addr()).await.unwrap();
+        let info_hash = [0x24u8; 20];
+        let response = b
+            .rpc(a.local_addr(), Query::GetPeers { info_hash })
+            .await
+            .unwrap();
+        let token = response.token.unwrap();
+        let announce = b
+            .rpc(
+                a.local_addr(),
+                Query::AnnouncePeer {
+                    info_hash,
+                    port: 0,
+                    token,
+                    implied_port: false,
+                },
+            )
+            .await;
+        assert!(announce.is_err());
+        assert!(b.get_peers(info_hash).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_store_bounds_distinct_hashes_and_prunes_expired() {
+        let node = DhtNode::bind(localhost()).await.unwrap();
+        let now = Instant::now();
+        let addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        for index in 0..MAX_HASHES {
+            let mut hash = [0u8; 20];
+            hash[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            insert_peer(&node.shared, &hash, addr, now);
+        }
+        assert_eq!(node.shared.peers.lock().unwrap().len(), MAX_HASHES);
+
+        let mut extra = [0u8; 20];
+        extra[0] = 0xFF;
+        insert_peer(&node.shared, &extra, addr, now);
+        {
+            let peers = node.shared.peers.lock().unwrap();
+            assert_eq!(peers.len(), MAX_HASHES);
+            assert!(peers.contains_key(&extra));
+        }
+
+        let later = now + PEER_TTL + Duration::from_secs(1);
+        let mut fresh = [0u8; 20];
+        fresh[0] = 0xEE;
+        insert_peer(&node.shared, &fresh, addr, later);
+        {
+            let peers = node.shared.peers.lock().unwrap();
+            assert_eq!(peers.len(), 1);
+            assert!(peers.contains_key(&fresh));
+        }
     }
 }
