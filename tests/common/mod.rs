@@ -316,3 +316,169 @@ async fn read_test_message(socket: &mut TcpStream) -> Option<Message> {
     socket.read_exact(&mut body).await.ok()?;
     Message::decode(&body).ok()
 }
+
+/// 双向假 peer：先作为 seeder 供客户端下载；客户端拥有全部分片后，反向请求客户端
+/// 的分片 0 全部块并把收到的数据写入返回的共享槽。
+pub async fn spawn_bidirectional_peer(
+    meta: TorrentMeta,
+    content: Vec<u8>,
+) -> (SocketAddr, Arc<Mutex<Option<Vec<u8>>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let uploaded: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let uploaded_handle = Arc::clone(&uploaded);
+    let task = tokio::spawn(async move {
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        serve_bidirectional_peer(socket, meta, content, uploaded_handle).await;
+    });
+    (addr, uploaded, task)
+}
+
+async fn serve_bidirectional_peer(
+    mut socket: TcpStream,
+    meta: TorrentMeta,
+    content: Vec<u8>,
+    uploaded: Arc<Mutex<Option<Vec<u8>>>>,
+) {
+    let mut handshake_buf = [0u8; 68];
+    if socket.read_exact(&mut handshake_buf).await.is_err() {
+        return;
+    }
+    let Ok(handshake) = Handshake::decode(&handshake_buf) else {
+        return;
+    };
+    if handshake.info_hash != meta.info_hash.0 {
+        return;
+    }
+    let duel_peer_id = *b"-RT9001-dualpeer0001";
+    if socket
+        .write_all(&Handshake::new(meta.info_hash.0, duel_peer_id).encode())
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let piece_count = meta.pieces.len();
+    let mut bitfield = vec![0u8; piece_count.div_ceil(8)];
+    for index in 0..piece_count {
+        bitfield[index / 8] |= 1 << (7 - (index % 8));
+    }
+    if socket.write_all(&Message::Bitfield(bitfield).encode()).await.is_err() {
+        return;
+    }
+
+    let piece_len_of = |piece_index: usize| -> u64 {
+        let start = piece_index as u64 * u64::from(meta.piece_length);
+        meta.total_length
+            .saturating_sub(start)
+            .min(u64::from(meta.piece_length))
+    };
+
+    let mut have_count = 0usize;
+    loop {
+        let Some(message) = read_test_message(&mut socket).await else {
+            return;
+        };
+        match message {
+            Message::Interested => {
+                if socket.write_all(&Message::Unchoke.encode()).await.is_err() {
+                    return;
+                }
+            }
+            Message::Request {
+                index,
+                begin,
+                length,
+            } => {
+                let piece_index = index as usize;
+                if piece_index >= piece_count {
+                    return;
+                }
+                let piece_len = piece_len_of(piece_index) as u32;
+                if begin
+                    .checked_add(length)
+                    .is_none_or(|end| end > piece_len)
+                {
+                    return;
+                }
+                let start = piece_index as u64 * u64::from(meta.piece_length) + u64::from(begin);
+                let end = start + u64::from(length);
+                if end as usize > content.len() {
+                    return;
+                }
+                let data = content[start as usize..end as usize].to_vec();
+                if socket
+                    .write_all(&Message::Piece { index, begin, data }.encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Message::Have(_) => {
+                have_count += 1;
+                if have_count == piece_count {
+                    if socket.write_all(&Message::Interested.encode()).await.is_err() {
+                        return;
+                    }
+                    let piece0_len = piece_len_of(0) as u32;
+                    let mut assembled = vec![0u8; piece0_len as usize];
+                    let mut begin = 0u32;
+                    while begin < piece0_len {
+                        let length = (piece0_len - begin).min(16 * 1024);
+                        if socket
+                            .write_all(
+                                &Message::Request {
+                                    index: 0,
+                                    begin,
+                                    length,
+                                }
+                                .encode(),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            let Some(reply) = read_test_message(&mut socket).await else {
+                                return;
+                            };
+                            match reply {
+                                Message::Unchoke
+                                | Message::Bitfield(_)
+                                | Message::Have(_)
+                                | Message::KeepAlive => {}
+                                Message::Piece {
+                                    index,
+                                    begin: piece_begin,
+                                    data,
+                                } => {
+                                    if index == 0
+                                        && piece_begin == begin
+                                        && data.len() == length as usize
+                                    {
+                                        assembled
+                                            [begin as usize..begin as usize + data.len()]
+                                            .copy_from_slice(&data);
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        begin += length;
+                    }
+                    if let Ok(mut slot) = uploaded.lock() {
+                        *slot = Some(assembled);
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}

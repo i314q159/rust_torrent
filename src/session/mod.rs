@@ -175,8 +175,6 @@ impl SessionInner {
         Arc::clone(&self.download_limiter)
     }
 
-    // Task 9 接入上传限速路径前暂未使用。
-    #[allow(dead_code)]
     pub(super) fn upload_limiter(&self) -> Arc<RateLimiter> {
         Arc::clone(&self.upload_limiter)
     }

@@ -1,6 +1,4 @@
 //! 简化 tit-for-tat choking 选择器（纯同步逻辑）。
-// Task 9 接入 torrent.rs 前，先允许未使用告警（接入后移除此属性）。
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 
@@ -52,6 +50,8 @@ impl ChokeAlgorithm {
         *self.downloaded.entry(peer).or_insert(0) += bytes;
     }
 
+    // 运行时通过 recompute 返回的动作驱动；该查询仅在单元测试中断言内部状态。
+    #[allow(dead_code)]
     pub(super) fn is_choking(&self, peer: u64) -> bool {
         self.choking.get(&peer).copied().unwrap_or(true)
     }

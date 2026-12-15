@@ -1,6 +1,3 @@
-// Task 7-9 接入上传命令与 Interested/Request 事件前，先允许未使用告警（接入后移除此属性）。
-#![allow(dead_code)]
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -252,4 +249,15 @@ pub(super) fn decode_bitfield(bytes: &[u8], piece_count: u32) -> Vec<bool> {
         }
     }
     pieces
+}
+
+/// 将按分片索引的布尔位图编码为 bitfield 字节（MSB 优先）。
+pub(super) fn encode_bitfield(bits: &[bool]) -> Vec<u8> {
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (index, &bit) in bits.iter().enumerate() {
+        if bit {
+            out[index / 8] |= 1 << (7 - (index % 8));
+        }
+    }
+    out
 }

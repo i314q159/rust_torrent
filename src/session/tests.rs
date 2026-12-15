@@ -395,3 +395,13 @@ async fn stale_generation_status_writes_are_ignored() {
     assert_eq!(session.status(id).unwrap().state, TorrentState::Queued);
     let _ = std::fs::remove_dir_all(&save_dir);
 }
+
+#[test]
+fn encode_bitfield_matches_wire_order() {
+    assert_eq!(
+        peer::encode_bitfield(&[
+            true, false, true, false, false, false, false, false, false, true
+        ]),
+        vec![0b1010_0000, 0b0100_0000]
+    );
+}
