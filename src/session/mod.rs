@@ -18,18 +18,28 @@ use tokio::task::JoinHandle;
 use crate::metainfo::TorrentMeta;
 use crate::storage::{StorageError, TorrentStorage};
 
-/// 默认对外通告端口（M1 暂不监听入站连接）。
+/// 默认对外通告端口（M2 仍不监听入站连接）。
 pub const DEFAULT_LISTEN_PORT: u16 = 6881;
+pub const DEFAULT_MAX_ACTIVE_DOWNLOADS: usize = 3;
+pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     pub listen_port: u16,
+    pub download_limit: Option<u64>,
+    pub upload_limit: Option<u64>,
+    pub max_active_downloads: usize,
+    pub max_active_seeds: usize,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             listen_port: DEFAULT_LISTEN_PORT,
+            download_limit: None,
+            upload_limit: None,
+            max_active_downloads: DEFAULT_MAX_ACTIVE_DOWNLOADS,
+            max_active_seeds: DEFAULT_MAX_ACTIVE_SEEDS,
         }
     }
 }

@@ -171,3 +171,13 @@ async fn dropping_session_aborts_running_tasks() {
     .await
     .expect("aborted task should finish promptly");
 }
+
+#[test]
+fn default_config_has_expected_limits_and_queue_sizes() {
+    let config = SessionConfig::default();
+    assert_eq!(config.listen_port, DEFAULT_LISTEN_PORT);
+    assert_eq!(config.download_limit, None);
+    assert_eq!(config.upload_limit, None);
+    assert_eq!(config.max_active_downloads, DEFAULT_MAX_ACTIVE_DOWNLOADS);
+    assert_eq!(config.max_active_seeds, DEFAULT_MAX_ACTIVE_SEEDS);
+}
