@@ -390,3 +390,89 @@ fn picker_orders_priority_tiers_high_normal_low() {
     assert_eq!(priority_first.pick_for_peer(1).unwrap().piece, 0);
 }
 
+#[test]
+fn set_piece_priorities_clears_only_skipped_piece_state() {
+    let mut picker = Picker::new(12, 4);
+    picker.add_peer(1, &[true, false, false]);
+    picker.add_peer(2, &[false, true, false]);
+    picker.add_peer(3, &[false, false, true]);
+
+    // Piece 0 holds an in-flight request, piece 1 a received mark, piece 2 a request.
+    let p0 = picker.pick_for_peer(1).expect("piece 0 request");
+    assert_eq!(p0.piece, 0);
+    let p1 = picker.pick_for_peer(2).expect("piece 1 request");
+    assert_eq!(p1.piece, 1);
+    assert!(picker.take_block(2, &p1));
+    picker.mark_block_received(&p1);
+    let p2 = picker.pick_for_peer(3).expect("piece 2 request");
+    assert_eq!(p2.piece, 2);
+
+    picker.set_piece_priorities(&[
+        FilePriority::Normal,
+        FilePriority::Normal,
+        FilePriority::Skip,
+    ]);
+    // Skipped piece 2 loses its in-flight request.
+    assert_eq!(picker.in_flight_for(3), 0);
+    assert_eq!(picker.pick_for_peer(3), None);
+    // Non-skipped state is preserved: piece 0 stays in flight, piece 1 stays received.
+    assert_eq!(picker.in_flight_for(1), 1);
+    assert_eq!(picker.pick_for_peer(1), None);
+    assert_eq!(picker.pick_for_peer(2), None);
+
+    // Making piece 1 Skip resets its received mark; restoring it makes it pickable.
+    picker.set_piece_priorities(&[
+        FilePriority::Normal,
+        FilePriority::Skip,
+        FilePriority::Normal,
+    ]);
+    assert_eq!(picker.pick_for_peer(2), None);
+    picker.set_piece_priorities(&[
+        FilePriority::Normal,
+        FilePriority::Normal,
+        FilePriority::Normal,
+    ]);
+    assert_eq!(picker.pick_for_peer(2), Some(p1));
+    // Piece 0's original in-flight request survived every priority update.
+    assert_eq!(picker.in_flight_for(1), 1);
+    assert_eq!(picker.pick_for_peer(1), None);
+}
+
+#[test]
+fn piece_priority_map_handles_zero_piece_length_and_gaps() {
+    // Pieces not covered by any file (the gap at piece 1) default to Normal.
+    let files = [(0u64, 4u64), (8, 8)];
+    assert_eq!(
+        piece_priority_map(16, 4, &files, &[FilePriority::High, FilePriority::Low]),
+        vec![
+            FilePriority::High,
+            FilePriority::Normal,
+            FilePriority::Low,
+            FilePriority::Low
+        ]
+    );
+    // A zero-length file on a piece boundary does not contribute its priority.
+    assert_eq!(
+        piece_priority_map(
+            8,
+            4,
+            &[(0, 4), (4, 0), (4, 4)],
+            &[
+                FilePriority::Normal,
+                FilePriority::High,
+                FilePriority::Low
+            ]
+        ),
+        vec![FilePriority::Normal, FilePriority::Low]
+    );
+    // A file extending past total_length is clipped to the last piece.
+    assert_eq!(
+        piece_priority_map(8, 4, &[(4, 100)], &[FilePriority::High]),
+        vec![FilePriority::Normal, FilePriority::High]
+    );
+    // Defensive: zero piece length returns empty instead of dividing by zero.
+    assert!(
+        piece_priority_map(16, 0, &files, &[FilePriority::High, FilePriority::Low]).is_empty()
+    );
+}
+

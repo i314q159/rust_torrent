@@ -149,9 +149,11 @@ impl Picker {
         for (index, slot) in self.piece_priorities.iter_mut().enumerate() {
             *slot = priorities.get(index).copied().unwrap_or_default();
         }
-        for piece in 0..self.piece_count {
-            if self.piece_priorities[piece as usize] == FilePriority::Skip {
-                self.discard_piece(piece);
+        // 单次遍历所有块，仅清理新优先级为 Skip 的分片的在途请求与已接收标记。
+        for (index, block) in self.blocks.iter().enumerate() {
+            if self.piece_priorities[block.piece as usize] == FilePriority::Skip {
+                self.block_requests[index].clear();
+                self.received_blocks[index] = false;
             }
         }
     }

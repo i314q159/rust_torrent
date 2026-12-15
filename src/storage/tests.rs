@@ -365,3 +365,121 @@ fn delete_files_rejects_paths_outside_save_path_without_deleting() {
     assert!(dir.path.is_dir());
 }
 
+#[test]
+fn open_selected_skips_unselected_subdirectories() {
+    let dir = TempDir::new();
+    let files: [(&[&str], &[u8]); 2] = [
+        (&["keep", "a.bin"], &[0, 1, 2, 3]),
+        (&["skipped", "b.bin"], &[4, 5, 6, 7]),
+    ];
+    let meta = nested_multi_file_meta("bundle", &files, 8);
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, false]).unwrap();
+    let root = dir.path.join("bundle");
+
+    assert_eq!(
+        std::fs::metadata(root.join("keep").join("a.bin"))
+            .unwrap()
+            .len(),
+        4
+    );
+    // The unselected file's own subdirectory must not be created.
+    assert!(!root.join("skipped").exists());
+    assert!(!root.join("skipped").join("b.bin").exists());
+    assert_eq!(storage.read_block(0, 0, 8).unwrap(), vec![0u8; 8]);
+}
+
+#[test]
+fn open_selected_all_false_creates_nothing_until_optional_write() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let save_path = dir.path.join("fresh_save");
+    let storage = TorrentStorage::open_selected(&meta, &save_path, &[false, false]).unwrap();
+
+    // No save root, torrent directory, or files are created eagerly.
+    assert!(!save_path.exists());
+    assert!(!save_path.join("bundle").exists());
+    for path in storage.file_paths() {
+        assert!(!path.exists());
+    }
+
+    // Writing later lazily creates parent directories and full-length files.
+    let data = [0u8, 1, 2, 3, 4, 5, 6, 7];
+    storage.write_block(0, 0, &data).unwrap();
+    let first = save_path.join("bundle").join("a.bin");
+    let second = save_path.join("bundle").join("b.bin");
+    assert_eq!(storage.file_paths(), vec![first.clone(), second.clone()]);
+    assert_eq!(std::fs::metadata(&first).unwrap().len(), 4);
+    assert_eq!(std::fs::metadata(&second).unwrap().len(), 4);
+    assert_eq!(std::fs::read(&first).unwrap(), &data[..4]);
+    assert_eq!(std::fs::read(&second).unwrap(), &data[4..]);
+    assert!(storage.verify_piece(0).unwrap());
+}
+
+#[test]
+fn invalid_selection_does_not_create_directories_or_files() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let save_path = dir.path.join("never_created");
+
+    assert!(matches!(
+        TorrentStorage::open_selected(&meta, &save_path, &[true]),
+        Err(StorageError::InvalidSelection(_))
+    ));
+    assert!(!save_path.exists());
+    assert!(matches!(
+        TorrentStorage::open_selected(&meta, &save_path, &[true, true, true]),
+        Err(StorageError::InvalidSelection(_))
+    ));
+    assert!(!save_path.exists());
+    assert!(!save_path.join("bundle").exists());
+}
+
+#[test]
+fn delete_files_attempts_all_files_and_skips_pruning_on_error() {
+    let dir = TempDir::new();
+    let sub = dir.path.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let first = sub.join("first.bin");
+    let blocked = sub.join("blocked_dir");
+    let second = sub.join("second.bin");
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"second").unwrap();
+    // remove_file on a directory fails with a non-NotFound error.
+    std::fs::create_dir(&blocked).unwrap();
+
+    let storage = TorrentStorage {
+        files: vec![
+            StoredFile {
+                path: first.clone(),
+                offset: 0,
+                length: 5,
+                optional: false,
+            },
+            StoredFile {
+                path: blocked.clone(),
+                offset: 5,
+                length: 1,
+                optional: false,
+            },
+            StoredFile {
+                path: second.clone(),
+                offset: 6,
+                length: 6,
+                optional: false,
+            },
+        ],
+        piece_length: 16,
+        piece_hashes: vec![[0u8; 20]],
+        total_length: 12,
+        save_path: dir.path.clone(),
+    };
+
+    assert!(matches!(storage.delete_files(), Err(StorageError::Io(_))));
+    // Every file is attempted even after the failure.
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert!(blocked.is_dir());
+    // Pruning is skipped because an error occurred.
+    assert!(sub.is_dir());
+}
+

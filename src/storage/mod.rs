@@ -50,6 +50,7 @@ impl TorrentStorage {
 
     /// 按文件选择打开存储：选中文件立即创建目录、文件并 set_len；
     /// 未选中文件记为可选（不创建文件/目录），缺失区域读取为全 0，写入时按需创建。
+    /// 仅当至少选中一个文件时才创建保存目录及其父目录。
     pub fn open_selected(
         meta: &TorrentMeta,
         save_path: impl AsRef<Path>,
@@ -63,7 +64,6 @@ impl TorrentStorage {
             )));
         }
         let root_path = save_path.as_ref().to_path_buf();
-        std::fs::create_dir_all(&root_path)?;
         let single_file = meta.files.len() == 1
             && meta.files[0].path.len() == 1
             && meta.files[0].path[0] == meta.name;
@@ -165,7 +165,9 @@ impl TorrentStorage {
     /// 删除本任务的全部文件，并自内向外清理位于保存目录内的空父目录。
     ///
     /// 删除前先校验所有路径都位于保存目录内且不等于保存目录本身；
-    /// 任一不满足即返回 `OutOfBounds` 且不删除任何文件。
+    /// 任一不满足即返回 `OutOfBounds` 且不删除任何文件。校验通过后逐个尝试删除
+    /// 所有文件（`NotFound` 忽略），记录第一个非 `NotFound` 错误；仅当全部文件
+    /// 删除成功时才清理空父目录，最后返回记录的第一个错误（若有）。
     pub fn delete_files(&self) -> Result<(), StorageError> {
         for file in &self.files {
             if !file.path.starts_with(&self.save_path) || file.path == self.save_path {
@@ -175,12 +177,23 @@ impl TorrentStorage {
                 )));
             }
         }
+        let mut first_error: Option<std::io::Error> = None;
         for file in &self.files {
             match std::fs::remove_file(&file.path) {
-                Ok(()) => self.prune_empty_parents(&file.path),
+                Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error.into());
+        }
+        for file in &self.files {
+            self.prune_empty_parents(&file.path);
         }
         Ok(())
     }
