@@ -10,7 +10,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-pub use decode::decode;
+pub use decode::{decode, raw_dict_value};
 pub use encode::encode;
 
 /// bencode 解析的嵌套深度上限。

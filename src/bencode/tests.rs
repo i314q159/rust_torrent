@@ -173,3 +173,70 @@ fn rejects_malformed_structure() {
         assert!(decode(input).is_err(), "should reject {input:?}");
     }
 }
+
+use proptest::prelude::*;
+
+#[test]
+fn raw_dict_value_returns_exact_slice() {
+    let input = b"d4:infod1:ai1eee";
+    assert_eq!(
+        raw_dict_value(input, b"info").unwrap(),
+        Some(&b"d1:ai1ee"[..])
+    );
+    assert_eq!(raw_dict_value(input, b"missing").unwrap(), None);
+}
+
+#[test]
+fn raw_dict_value_rejects_bad_input() {
+    assert!(matches!(
+        raw_dict_value(b"li1ee", b"info"),
+        Err(BencodeError::Invalid(0, _))
+    ));
+    assert!(matches!(
+        raw_dict_value(b"d3:fooi1e", b"info"),
+        Err(BencodeError::UnexpectedEof(_))
+    ));
+    assert!(matches!(
+        raw_dict_value(b"d1:ai1e1:ai2ee", b"a"),
+        Err(BencodeError::DuplicateKey(_))
+    ));
+    assert!(matches!(
+        raw_dict_value(b"d3:fooi1ee!", b"info"),
+        Err(BencodeError::TrailingData(_))
+    ));
+}
+
+fn value_strategy() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        proptest::arbitrary::any::<i64>().prop_map(Value::Int),
+        proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..16)
+            .prop_map(Value::Bytes),
+    ];
+    leaf.prop_recursive(4, 64, 4, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..6).prop_map(Value::List),
+            proptest::collection::btree_map(
+                proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..8),
+                inner,
+                0..6,
+            )
+            .prop_map(Value::Dict),
+        ]
+    })
+}
+
+proptest! {
+    #[test]
+    fn roundtrips_arbitrary_values(value in value_strategy()) {
+        let encoded = encode(&value);
+        prop_assert_eq!(decode(&encoded).unwrap(), value);
+    }
+
+    #[test]
+    fn decode_never_panics(
+        bytes in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..64)
+    ) {
+        let _ = decode(&bytes);
+        let _ = raw_dict_value(&bytes, b"info");
+    }
+}

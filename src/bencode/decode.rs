@@ -156,3 +156,46 @@ fn parse_int_body(body: &[u8]) -> Option<i64> {
     }
     std::str::from_utf8(body).ok()?.parse::<i64>().ok()
 }
+
+/// 返回顶层字典中 `key` 对应值的原始字节切片（用于计算 info hash）。
+/// 同时完整校验顶层字典的结构、重复键与尾部数据。
+pub fn raw_dict_value<'a>(
+    input: &'a [u8],
+    key: &[u8],
+) -> Result<Option<&'a [u8]>, BencodeError> {
+    let mut parser = Parser { input, pos: 0 };
+    if parser.peek() != Some(b'd') {
+        return Err(BencodeError::Invalid(0, "top-level value is not a dictionary"));
+    }
+    parser.pos += 1; // 'd'
+    let mut found: Option<(usize, usize)> = None;
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    loop {
+        match parser.peek() {
+            None => return Err(BencodeError::UnexpectedEof(parser.pos)),
+            Some(b'e') => {
+                parser.pos += 1;
+                break;
+            }
+            Some(b'0'..=b'9') => {
+                let key_start = parser.pos;
+                let entry_key = parser.byte_string()?;
+                if seen.iter().any(|existing| existing == &entry_key) {
+                    return Err(BencodeError::DuplicateKey(key_start));
+                }
+                let value_start = parser.pos;
+                let _ = parser.value(1)?;
+                let value_end = parser.pos;
+                if entry_key == key {
+                    found = Some((value_start, value_end));
+                }
+                seen.push(entry_key);
+            }
+            Some(_) => return Err(BencodeError::Invalid(parser.pos, "invalid dictionary key")),
+        }
+    }
+    if parser.pos != input.len() {
+        return Err(BencodeError::TrailingData(parser.pos));
+    }
+    Ok(found.map(|(start, end)| &input[start..end]))
+}
