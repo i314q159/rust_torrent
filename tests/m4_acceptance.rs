@@ -117,16 +117,30 @@ async fn wait_for_file_priority(
     }
 }
 
-fn drain_events(events: &mut broadcast::Receiver<SessionEvent>) -> Vec<SessionEvent> {
-    let mut collected = Vec::new();
-    loop {
-        match events.try_recv() {
-            Ok(event) => collected.push(event),
-            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-            Err(_) => break,
+/// 在超时内等待匹配的 Completed 事件（容忍广播滞后；不依赖一次性 drain 的事件时序）。
+async fn wait_for_completed_event(
+    events: &mut broadcast::Receiver<SessionEvent>,
+    id: TorrentId,
+    name: &str,
+) {
+    let wait = async {
+        loop {
+            match events.recv().await {
+                Ok(SessionEvent::Completed {
+                    id: event_id,
+                    name: event_name,
+                }) if event_id == id && event_name.as_str() == name => return,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("event channel closed while waiting for Completed of {id:?}")
+                }
+            }
         }
-    }
-    collected
+    };
+    tokio::time::timeout(SHORT_TIMEOUT, wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for Completed event of {id:?} ({name})"));
 }
 
 #[tokio::test]
@@ -207,14 +221,7 @@ async fn m4_acceptance_flow_through_client() {
     assert_eq!(completed.save_path, save_dir.path);
     assert!(completed.error.is_none(), "unexpected error: {:?}", completed.error);
 
-    let completed_events = drain_events(&mut events);
-    assert!(
-        completed_events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Completed { id: event_id, name } if *event_id == id && name == "bundle"
-        )),
-        "missing Completed event in {completed_events:?}"
-    );
+    wait_for_completed_event(&mut events, id, "bundle").await;
 
     let root = save_dir.path.join("bundle");
     for (name, expected) in &files_data {

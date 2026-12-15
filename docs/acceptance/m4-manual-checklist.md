@@ -55,33 +55,35 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 
 | 测试目标 | 通过数 | 失败数 | 输出显示用时 |
 | --- | --- | --- | --- |
-| 单元测试 `src/lib.rs`（含引擎与 `ui` 无头/纯逻辑测试） | 279 | 0 | 1.12 s |
+| 单元测试 `src/lib.rs`（含引擎与 `ui` 无头/纯逻辑测试） | 279 | 0 | 1.11 s |
 | 单元测试 `src/main.rs` | 0 | 0 | 0.00 s |
 | `tests/m0_acceptance.rs` | 1 | 0 | 0.00 s |
 | `tests/m1_download.rs` | 2 | 0 | 0.04 s |
-| `tests/m2_resume.rs` | 5 | 0 | 3.76 s |
-| `tests/m2_upload.rs` | 1 | 0 | 0.04 s |
-| `tests/m3_magnet.rs` | 6 | 0 | 6.04 s |
-| `tests/m3_pex.rs` | 1 | 0 | 0.04 s |
-| `tests/m4_acceptance.rs` | 1 | 0 | 1.03 s |
-| `tests/m4_commands.rs` | 4 | 0 | 1.28 s |
-| `tests/m4_details.rs` | 4 | 0 | 2.27 s |
+| `tests/m2_resume.rs` | 5 | 0 | 3.30 s |
+| `tests/m2_upload.rs` | 1 | 0 | 0.07 s |
+| `tests/m3_magnet.rs` | 6 | 0 | 6.06 s |
+| `tests/m3_pex.rs` | 1 | 0 | 0.03 s |
+| `tests/m4_acceptance.rs` | 1 | 0 | 1.02 s |
+| `tests/m4_commands.rs` | 4 | 0 | 1.29 s |
+| `tests/m4_details.rs` | 4 | 0 | 2.26 s |
 | `tests/m4_priority.rs` | 3 | 0 | 0.13 s |
 | `tests/m4_remove.rs` | 3 | 0 | 0.04 s |
 | Doc-tests | 0 | 0 | 0.00 s |
 | **合计** | **310**（lib 279 + 集成 31） | **0** | — |
 
+> 复审修复后已重跑 `cargo test` 与 `cargo build`：计数与上表一致（310 passed / 0 failed / 0 ignored，零警告），上表用时取自最终一轮 `cargo test` 输出。
+
 ## 3. 引擎与命令通道自动化验收清单（全部已勾选）
 
-以下各项均由本次 `cargo test` 实际执行并通过（0 failed；测试全部使用本机回环 tracker/seeder，不访问公网、不写注册表，带 15 s 等有界超时）。
+以下各项（除特别注明的平台条件编译项外）均由本次 `cargo test` 实际执行并通过（0 failed；引擎/命令通道集成测试仅使用本机回环 `127.0.0.1` tracker/seeder，纯 UI/逻辑单元测试使用内存会话且不访问网络；所有测试均不访问外部网络、不写注册表，带 15 s 等有界超时）。
 
 ### 3.1 综合验收测试 `tests/m4_acceptance.rs`
 
-- [x] `m4_acceptance_flow_through_client` — 通过（1.03 s）。覆盖：
+- [x] `m4_acceptance_flow_through_client` — 通过（1.02 s）。覆盖：
   - 3 文件各 32 KiB、`piece_length = 16_384`（共 6 分片）的多文件种子，本地 seeder + 本地 HTTP tracker；
   - `Session::open` 临时数据目录 → `SessionClient::spawn`；默认配置为 `SessionConfig::default()`、无加载错误；
   - 写入临时 `.torrent` 文件并通过 `client.add_torrent_file` + 默认选项（全部 Normal、立即开始）添加任务；
-  - 通过 `snapshot_receiver` 等待 `Completed`（15 s 超时），校验状态字段（6/6 分片、总长/已选长度/已下载 98 304 字节）与 `Completed` 事件；
+  - 通过 `snapshot_receiver` 等待 `Completed`（15 s 超时），校验状态字段（6/6 分片、总长/已选长度/已下载 98 304 字节），并在 5 s 有界超时内等待匹配的 `Completed` 事件；
   - 校验保存目录 `bundle/part_a.bin`、`part_b.bin`、`part_c.bin` 内容与输入逐字节一致；校验 `client.details` 的文件列表、优先级、`pieces_owned`；
   - `client.pause` 等待快照 `Paused`，再 `client.resume` 等待回到 `Completed`；seeder 请求日志无新增请求，证明恢复时校验通过且不重复下载；
   - `client.set_file_priorities(id, [Normal, Skip, Normal])` 后轮询详情确认文件 1 优先级为 `Skip`；读取 `.resume.json` 原始 JSON 与 `Persistence::load_resume` 均确认 `file_priorities == [2, 0, 2]`；
@@ -132,7 +134,8 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 - [x] 筛选/排序/多选/右键/表格：`ui::state::tests::*`、`ui::table::tests::*`、`ui::app::tests::pointer_click_on_filter_label_switches_filter_and_prunes_hidden_selection` 等 — 通过。
 - [x] 托盘菜单与窗口行为纯逻辑：`ui::tray::tests::menu_ids_map_to_show_and_quit_only`、`ui::app::tests::close_requested_with_close_to_tray_cancels_close_and_hides`、`tray_quit_sets_quitting_and_does_not_cancel_close`、`start_minimized_hides_on_first_frame_without_startup_input`、`start_minimized_keeps_window_visible_when_startup_input_opens_dialog`、`minimize_to_tray_hides_once_and_restore_is_not_rehidden`、`window_hide_decision_helpers` — 通过（仅逻辑/无头，未创建真实托盘图标）。
 - [x] 单实例 IPC 与启动参数：`ui::instance::tests::single_instance_forwards_args_and_releases_after_drop`、`token_line_must_match_and_payload_is_json_array`、`parse_startup_args_extracts_magnet_url_and_existing_torrent`、`parse_startup_args_accepts_lowercase_magnet_and_http`；`ui::app::tests::startup_prefill_opens_add_dialog`、`torrent_startup_input_prefills_selected_file`、`queued_startup_inputs_open_next_after_dialog_closes`、`forwarded_instance_args_restore_window_and_open_add_dialog`、`forwarded_empty_args_only_restore_window` — 通过（未在真实 GUI 下验证跨进程联动）。
-- [x] 注册表确认流程与命令字符串（不写真实注册表）：`ui::dialogs::tests::registry_actions_list_target_keys_and_open_command`、`registry_confirm_modal_renders_without_executing_registration`、`registry_confirm_cancel_closes_dialog_without_registration`、`reopen_clears_pending_registry_confirm_and_notice`；`ui::integration::tests::open_command_value_quotes_exe_path_and_placeholder`、`open_command_value_neutralizes_embedded_quotes`、`non_windows_registration_returns_unsupported_error` — 通过。
+- [x] 注册表确认流程与命令字符串（不写真实注册表）：`ui::dialogs::tests::registry_actions_list_target_keys_and_open_command`、`registry_confirm_modal_renders_without_executing_registration`、`registry_confirm_cancel_closes_dialog_without_registration`、`reopen_clears_pending_registry_confirm_and_notice`；`ui::integration::tests::open_command_value_quotes_exe_path_and_placeholder`、`open_command_value_neutralizes_embedded_quotes` — 通过。
+- 补充：`ui::integration::tests::non_windows_registration_returns_unsupported_error` 带 `#[cfg(not(windows))]`，仅在非 Windows 平台编译；本次 Windows 运行**未编译也未执行**该测试，不计入 lib 279 个通过数。
 - [x] 设置与持久化：`session::tests::open_loads_persisted_config_and_torrent`、`set_limits_updates_config_and_persists_to_disk`；`ui::dialogs::tests::settings_draft_roundtrip_preserves_all_fields`、`dht_note_explains_save_only_behavior`、`reopen_settings_while_save_in_flight_keeps_receipt_and_updates_settings` — 通过。
 - [x] 错误提示链路：`ui::app::tests::events_map_to_toasts`、`headless_render_error_banner_and_toasts`、`pending_ops_report_failures_as_error_toasts`；`ui::dialogs::tests::closed_add_dialog_keeps_polling_pending_receipts_and_surfaces_errors`（以及 3.2/3.3 的错误路径集成测试）— 通过。
 
@@ -195,10 +198,10 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 
 1. 打开“设置”对话框，修改：监听端口（如 6887）、默认下载目录、下载限速/上传限速（KiB/s，0 表示不限）、最大同时下载数/最大同时做种数、每任务最大连接数、取消“启用 PEX”、修改“启动时最小化到托盘/最小化到托盘/关闭按钮最小化到托盘”开关，点击“保存”。
 2. 观察保存成功提示（toast“设置已保存”）；“最大同时下载数/最大同时做种数”两个字段应标注“重启后生效”。
-3. 通过托盘菜单“退出”关闭客户端，再以同一 `RUST_TORRENT_DATA_DIR` 重启，重新打开“设置”确认上述值全部保留；观察限速即时生效、PEX/托盘行为按新值生效，活跃并发队列按重启后的新值生效。
+3. 通过托盘菜单“退出”关闭客户端，再以同一 `RUST_TORRENT_DATA_DIR` 重启，重新打开“设置”确认上述值全部保留；观察限速与托盘相关开关（启动时最小化到托盘/最小化到托盘/关闭按钮最小化到托盘）保存后即时生效；观察活跃并发队列（最大同时下载数/最大同时做种数）重启后按新值生效。
 4. 检查数据目录下 `config.toml` 已保存相应值；检查 DHT 区域仍显示“当前版本仅保存设置，DHT 自动发现将在后续里程碑接入”。
 
-预期：设置保存后重启保留；最大同时下载数/最大同时做种数有“重启后生效”提示且重启后生效；DHT 仅保存并明确标注未接入（`dht_enabled` 不触发 DHT 自动发现）。自动化对应：`apply_config_clamps_and_persists`、`open_loads_persisted_config_and_torrent`、`set_limits_updates_config_and_persists_to_disk`、`dht_note_explains_save_only_behavior`。
+预期：设置保存后重启保留；最大同时下载数/最大同时做种数有“重启后生效”提示且重启后生效；限速与托盘开关保存后即时生效；PEX 开关对之后新开始或重启的任务生效（扩展握手 `ut_pex` 在任务启动时确定，运行中的已有任务不会被即时改变，可通过暂停/恢复任务或重启客户端后重新开始任务验证）；DHT 仅保存并明确标注未接入（`dht_enabled` 不触发 DHT 自动发现）。自动化对应：`apply_config_clamps_and_persists`、`open_loads_persisted_config_and_torrent`、`set_limits_updates_config_and_persists_to_disk`、`dht_note_explains_save_only_behavior`。
 
 ### 4.5 [ ] 托盘图标与窗口最小化行为
 
@@ -285,7 +288,7 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 - 真实窗口行为：最小化到托盘、关闭按钮最小化到托盘、启动时最小化在真实窗口中的隐藏/恢复（仅逻辑与无头测试）。
 - 单实例跨进程在真实 GUI 下唤起窗口、打开添加对话框并预填的联动（IPC 与参数解析/预填状态逻辑有测试，真实双 GUI 进程未操作）。
 - 注册表写入：未执行任何 `HKCU\Software\Classes` 写入，未测试 `.torrent`/`magnet:` 双击启动；仅命令字符串与确认弹窗逻辑被测试，测试套件没有触碰注册表。
-- 真实网络下载：未使用公网 tracker/peer/真实 `.torrent`/HTTP URL 下载；所有集成测试仅使用本机回环（`127.0.0.1`）的 tracker/seeder 与有界超时。
+- 真实网络下载：未使用公网 tracker/peer/真实 `.torrent`/HTTP URL 下载；使用网络的集成测试仅连接本机回环（`127.0.0.1`）的 tracker/seeder 与有界超时，纯逻辑测试不访问网络。
 - 与 qBittorrent 互操作冒烟：未执行。
 - 第 4 节的 10 项手动验收项本次均未由人工执行，全部保持未勾选。
 
