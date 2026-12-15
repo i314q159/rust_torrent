@@ -13,12 +13,13 @@ use eframe::egui;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::session::{
-    SessionClient, SessionConfig, SessionError, SessionEvent, SessionSnapshot, TorrentId,
-    TorrentState, TorrentStatus,
+    SessionClient, SessionConfig, SessionError, SessionEvent, SessionSnapshot, TorrentDetails,
+    TorrentId, TorrentState, TorrentStatus,
 };
 
+use super::details::{DetailsAction, show_details_panel};
 use super::format;
-use super::state::{FilterState, SelectionState, SortSpec, filtered_sorted};
+use super::state::{DetailTab, FilterState, SelectionState, SortSpec, filtered_sorted};
 use super::strings;
 use super::table::{TableAction, show_task_table};
 
@@ -30,6 +31,12 @@ const TOAST_MAX_VISIBLE: usize = 5;
 const TOAST_MAX_STORED: usize = 32;
 /// 兜底重绘间隔：即使没有快照/事件唤醒也定期刷新计时类展示。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// 详情轮询（`SessionClient::details`）的最小间隔。
+const DETAILS_POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// 发送文件优先级后暂缓详情轮询的时长，避免旧详情回包覆盖乐观更新。
+const PRIORITIES_REFRESH_HOLD: Duration = Duration::from_secs(1);
+/// 详情面板默认高度。
+const DETAILS_PANEL_HEIGHT: f32 = 230.0;
 
 const BANNER_BG: egui::Color32 = egui::Color32::from_rgb(255, 243, 196);
 const BANNER_TEXT: egui::Color32 = egui::Color32::from_rgb(66, 48, 0);
@@ -63,6 +70,20 @@ pub struct TorrentApp {
     pending_ops: Vec<oneshot::Receiver<Result<(), SessionError>>>,
     /// 右键/工具栏删除选中的待确认任务 id（确认弹窗由后续任务接入）。
     pending_remove: Option<Vec<TorrentId>>,
+    /// 详情面板当前页签。
+    detail_tab: DetailTab,
+    /// 当前焦点任务的详情快照。
+    details: Option<TorrentDetails>,
+    /// 已发出但尚未收到回执的详情请求（任务 id + oneshot 接收端）。
+    details_pending: Option<(TorrentId, oneshot::Receiver<Option<TorrentDetails>>)>,
+    /// 上一次发出详情请求的时间（节流至每 300 ms 最多一次）。
+    details_last_request: Option<Instant>,
+    /// 当前详情面板对应的任务 id（来自选择焦点且仍存在于快照）。
+    details_id: Option<TorrentId>,
+    /// 最近一次发送文件优先级的时间；1 秒内暂缓详情轮询，收到新详情后解除。
+    priorities_pending: Option<Instant>,
+    /// 当前详情请求的 oneshot 已关闭并提示过，避免重复 toast。
+    details_closed_reported: bool,
     dismissed_errors: bool,
     /// 测试专用：为 true 时跳过 `refresh_snapshot`，避免后台发布器的 250 ms 空快照
     /// 覆盖 `replace_snapshot_for_test` 注入的内容导致测试抖动。
@@ -105,6 +126,13 @@ impl TorrentApp {
             toasts: VecDeque::new(),
             pending_ops: Vec::new(),
             pending_remove: None,
+            detail_tab: DetailTab::General,
+            details: None,
+            details_pending: None,
+            details_last_request: None,
+            details_id: None,
+            priorities_pending: None,
+            details_closed_reported: false,
             dismissed_errors: false,
             #[cfg(test)]
             freeze_snapshot: false,
@@ -125,12 +153,16 @@ impl TorrentApp {
         self.drain_events(&ctx);
         self.poll_pending_ops();
         self.refresh_snapshot();
+        self.update_details();
         self.expire_toasts();
         ctx.request_repaint_after(REPAINT_INTERVAL);
 
         self.show_toolbar(ui);
         self.show_error_banner(ui);
+        // 先加状态栏再加详情面板：bottom 面板按添加顺序由外向内占据底部，
+        // 因此状态栏贴底、详情面板位于其正上方。
         self.show_status_bar(ui);
+        self.show_details(ui);
         self.show_filter_sidebar(ui);
         self.show_central(ui);
         self.show_toasts(&ctx);
@@ -212,6 +244,87 @@ impl TorrentApp {
                 .map(|status| status.id)
                 .collect();
             self.selection.prune(&existing);
+        }
+    }
+
+    /// 同步详情面板对应的焦点任务，轮询回包并在节流间隔后发起点查。
+    fn update_details(&mut self) {
+        let desired = self
+            .selection
+            .focus()
+            .filter(|id| self.snapshot.torrents.iter().any(|status| status.id == *id));
+        if desired != self.details_id {
+            self.details_id = desired;
+            self.details = None;
+            self.details_pending = None;
+            self.details_last_request = None;
+            self.priorities_pending = None;
+            self.details_closed_reported = false;
+        }
+
+        self.poll_details_pending();
+
+        let Some(id) = self.details_id else {
+            return;
+        };
+        if let Some(sent_at) = self.priorities_pending {
+            if sent_at.elapsed() >= PRIORITIES_REFRESH_HOLD {
+                self.priorities_pending = None;
+            } else {
+                return;
+            }
+        }
+        if self.details_pending.is_some() {
+            return;
+        }
+        if self
+            .details_last_request
+            .is_some_and(|last| last.elapsed() < DETAILS_POLL_INTERVAL)
+        {
+            return;
+        }
+        self.details_last_request = Some(Instant::now());
+        match self.client.details(id) {
+            Ok(receiver) => {
+                self.details_pending = Some((id, receiver));
+                self.details_closed_reported = false;
+            }
+            // 队列满/通道关闭属于瞬时失败：不刷 toast，由 300ms 节流后重试。
+            Err(SessionError::Busy) | Err(SessionError::ChannelClosed) => {}
+            Err(err) => {
+                self.push_toast(strings::command_failed(&err.to_string()), true);
+            }
+        }
+    }
+
+    fn poll_details_pending(&mut self) {
+        let Some((pending_id, mut receiver)) = self.details_pending.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Some(details)) => {
+                if pending_id == details.id && self.details_id == Some(details.id) {
+                    self.details = Some(details);
+                    self.priorities_pending = None;
+                }
+            }
+            Ok(None) => {
+                if self.details_id == Some(pending_id) {
+                    self.details = None;
+                }
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {
+                self.details_pending = Some((pending_id, receiver));
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                if self.details_id == Some(pending_id) && !self.details_closed_reported {
+                    self.details_closed_reported = true;
+                    self.push_toast(
+                        strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                        true,
+                    );
+                }
+            }
         }
     }
 
@@ -403,6 +516,53 @@ impl TorrentApp {
         });
     }
 
+    fn show_details(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.details_id else {
+            return;
+        };
+        // 先在独立作用域内借用各字段完成渲染；闭包只捕获分离后的局部借用，
+        // 返回的动作在本帧渲染结束后再处理，避免与 self 的可变借用冲突。
+        let action = {
+            let status = self
+                .snapshot
+                .torrents
+                .iter()
+                .find(|status| status.id == id);
+            let details = self.details.as_ref();
+            let tab = &mut self.detail_tab;
+            let mut action = None;
+            egui::Panel::bottom("details_panel")
+                .resizable(true)
+                .default_size(DETAILS_PANEL_HEIGHT)
+                .show(ui, |ui| {
+                    action = show_details_panel(ui, details, status, tab);
+                });
+            action
+        };
+        if let Some(action) = action {
+            self.handle_details_action(action);
+        }
+    }
+
+    fn handle_details_action(&mut self, action: DetailsAction) {
+        match action {
+            DetailsAction::SetFilePriorities { id, priorities } => {
+                // 乐观更新本地详情，随后再以会话回执与下一次 details 轮询校正。
+                if let Some(details) = self.details.as_mut()
+                    && details.id == id
+                {
+                    for (file, priority) in details.files.iter_mut().zip(priorities.iter().copied())
+                    {
+                        file.priority = priority;
+                    }
+                }
+                self.priorities_pending = Some(Instant::now());
+                let result = self.client.set_file_priorities(id, priorities);
+                self.track_command(result);
+            }
+        }
+    }
+
     fn show_filter_sidebar(&mut self, ui: &mut egui::Ui) {
         #[cfg(test)]
         let capture_rects = filter_probe::is_active();
@@ -561,9 +721,49 @@ pub(crate) mod filter_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Session;
+    use crate::session::{
+        FileDetails, FilePriority, PeerDetails, Session, TorrentDetails, TrackerDetails,
+    };
     use crate::ui::state::{SelectModifiers, SortColumn, SortDirection};
     use crate::ui::table::TableAction;
+
+    fn sample_details(id: TorrentId) -> TorrentDetails {
+        TorrentDetails {
+            id,
+            name: "sample".to_owned(),
+            info_hash: Some("abcdef0123456789".to_owned()),
+            save_path: std::path::PathBuf::from(r"C:\downloads"),
+            files: vec![
+                FileDetails {
+                    index: 0,
+                    path: "movie/file1.bin".to_owned(),
+                    length: 1024,
+                    downloaded: 512,
+                    priority: FilePriority::Normal,
+                },
+                FileDetails {
+                    index: 1,
+                    path: "movie/file2.bin".to_owned(),
+                    length: 2048,
+                    downloaded: 2048,
+                    priority: FilePriority::Low,
+                },
+            ],
+            trackers: vec![TrackerDetails {
+                url: "udp://tracker.example:80/announce".to_owned(),
+                message: "ok".to_owned(),
+            }],
+            peers: vec![PeerDetails {
+                addr: "127.0.0.1:6881".parse().expect("valid socket addr"),
+                pieces_have: 2,
+                total_pieces: 4,
+                is_seed: false,
+                is_choked: false,
+                am_choking: true,
+            }],
+            pieces_owned: vec![true, false, true, true],
+        }
+    }
 
     fn render_frames(ctx: &egui::Context, app: &mut TorrentApp, frames: usize) {
         for _ in 0..frames {
@@ -1095,5 +1295,202 @@ mod tests {
             app.pending_remove,
             Some(vec![TorrentId(2), TorrentId(4)])
         );
+    }
+
+    #[test]
+    fn headless_render_selected_details_tabs_with_panel() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "sample")]);
+        let ids = [TorrentId(1)];
+        app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
+        let ctx = egui::Context::default();
+        // 首帧建立 details_id 并发出点查。
+        render_frames(&ctx, &mut app, 1);
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+
+        // 注入 2 文件/1 peer/1 tracker/4 分片的详情；用未完成的 oneshot 占住 pending，
+        // 使空会话的 None 回包无法覆盖注入内容（不依赖 1 秒定时）。
+        let (keep_tx, keep_rx) = oneshot::channel::<Option<TorrentDetails>>();
+        app.details_pending = Some((TorrentId(1), keep_rx));
+        app.details = Some(sample_details(TorrentId(1)));
+        app.priorities_pending = None;
+        for tab in DetailTab::ALL {
+            app.detail_tab = tab;
+            render_frames(&ctx, &mut app, 2);
+            assert_eq!(app.detail_tab, tab);
+            assert_eq!(
+                app.details.as_ref().map(|details| details.id),
+                Some(TorrentId(1))
+            );
+        }
+        // 800x500 最小窗口下分片页签同样可渲染。
+        app.detail_tab = DetailTab::Pieces;
+        run_app_frame(&ctx, &mut app, Vec::new(), 800.0, 500.0);
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+        drop(keep_tx);
+    }
+
+    #[test]
+    fn details_polling_tracks_focus_and_clears_on_id_change() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "one"),
+            status(2, TorrentState::Paused, "two"),
+        ]);
+        let ids = [TorrentId(1), TorrentId(2)];
+        app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
+        app.update_details();
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+        assert_eq!(
+            app.details_pending.as_ref().map(|(id, _)| *id),
+            Some(TorrentId(1))
+        );
+        assert!(app.details_last_request.is_some());
+
+        // 切换焦点：旧详情与 pending 清空，并立即为新 id 重新点查。
+        app.details = Some(sample_details(TorrentId(1)));
+        app.selection.click(TorrentId(2), &ids, SelectModifiers::default());
+        app.update_details();
+        assert_eq!(app.details_id, Some(TorrentId(2)));
+        assert!(app.details.is_none());
+        assert_eq!(
+            app.details_pending.as_ref().map(|(id, _)| *id),
+            Some(TorrentId(2))
+        );
+
+        // 焦点 id 不在快照中：不显示详情也不发请求。
+        app.selection.click(
+            TorrentId(99),
+            &[TorrentId(1), TorrentId(2), TorrentId(99)],
+            SelectModifiers::default(),
+        );
+        app.update_details();
+        assert_eq!(app.details_id, None);
+        assert!(app.details.is_none());
+        assert!(app.details_pending.is_none());
+
+        // 清空选择：详情 id 置空。
+        app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
+        app.update_details();
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+        app.selection.clear();
+        app.update_details();
+        assert_eq!(app.details_id, None);
+        assert!(app.details.is_none());
+        assert!(app.details_pending.is_none());
+    }
+
+    #[test]
+    fn poll_details_pending_handles_matching_other_none_empty_and_closed() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+        app.details_id = Some(TorrentId(1));
+        app.priorities_pending = Some(Instant::now());
+
+        // 匹配当前 id 的 Some：存入详情并解除优先级 hold。
+        let (tx, rx) = oneshot::channel();
+        let mut fresh = sample_details(TorrentId(1));
+        fresh.name = "fresh".to_owned();
+        app.details_pending = Some((TorrentId(1), rx));
+        tx.send(Some(fresh)).expect("send details");
+        app.poll_details_pending();
+        assert_eq!(
+            app.details.as_ref().map(|details| details.name.as_str()),
+            Some("fresh")
+        );
+        assert!(app.details_pending.is_none());
+        assert!(app.priorities_pending.is_none());
+
+        // 不匹配当前 id 的回包被忽略。
+        let (tx, rx) = oneshot::channel();
+        tx.send(Some(sample_details(TorrentId(9)))).expect("send details");
+        app.details_pending = Some((TorrentId(1), rx));
+        app.poll_details_pending();
+        assert_eq!(
+            app.details.as_ref().map(|details| details.id),
+            Some(TorrentId(1))
+        );
+
+        // Ok(None) 清空详情。
+        let (tx, rx) = oneshot::channel::<Option<TorrentDetails>>();
+        tx.send(None).expect("send none");
+        app.details_pending = Some((TorrentId(1), rx));
+        app.poll_details_pending();
+        assert!(app.details.is_none());
+
+        // 未就绪时保留 pending。
+        let (tx, rx) = oneshot::channel::<Option<TorrentDetails>>();
+        app.details_pending = Some((TorrentId(1), rx));
+        app.poll_details_pending();
+        assert!(app.details_pending.is_some());
+
+        // 发送端丢弃：清空 pending 并只提示一次通道关闭。
+        drop(tx);
+        app.poll_details_pending();
+        assert!(app.details_pending.is_none());
+        assert_eq!(app.toasts.len(), 1);
+        assert!(app.toasts.front().is_some_and(|toast| toast.is_error));
+
+        let (tx2, rx2) = oneshot::channel::<Option<TorrentDetails>>();
+        drop(tx2);
+        app.details_pending = Some((TorrentId(1), rx2));
+        app.poll_details_pending();
+        assert!(app.details_pending.is_none());
+        assert_eq!(app.toasts.len(), 1);
+    }
+
+    #[test]
+    fn details_polling_respects_interval_and_priorities_hold() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+        let ids = [TorrentId(1)];
+        app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
+        app.update_details();
+        assert!(app.details_pending.is_some());
+
+        // 丢弃 pending 后立即重试仍被 300ms 节流挡住。
+        app.details_pending = None;
+        app.update_details();
+        assert!(app.details_pending.is_none());
+
+        // 已过 300ms 但处于优先级 hold：不点查。
+        app.details_last_request =
+            Some(Instant::now() - DETAILS_POLL_INTERVAL - Duration::from_millis(10));
+        app.priorities_pending = Some(Instant::now());
+        app.update_details();
+        assert!(app.details_pending.is_none());
+        assert!(app.priorities_pending.is_some());
+
+        // hold 超过 1 秒后解除并恢复点查。
+        app.priorities_pending =
+            Some(Instant::now() - PRIORITIES_REFRESH_HOLD - Duration::from_millis(10));
+        app.update_details();
+        assert!(app.priorities_pending.is_none());
+        assert_eq!(
+            app.details_pending.as_ref().map(|(id, _)| *id),
+            Some(TorrentId(1))
+        );
+    }
+
+    #[test]
+    fn handle_details_action_updates_optimistically_and_dispatches() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "sample")]);
+        app.details_id = Some(TorrentId(1));
+        app.details = Some(sample_details(TorrentId(1)));
+        app.handle_details_action(DetailsAction::SetFilePriorities {
+            id: TorrentId(1),
+            priorities: vec![FilePriority::High, FilePriority::Skip],
+        });
+        let updated = app.details.as_ref().expect("details retained");
+        assert_eq!(updated.files[0].priority, FilePriority::High);
+        assert_eq!(updated.files[1].priority, FilePriority::Skip);
+        assert_eq!(app.pending_ops.len(), 1);
+        assert!(app.priorities_pending.is_some());
     }
 }

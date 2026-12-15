@@ -84,6 +84,46 @@ pub const DETAILS_TAB_PIECES: &str = "分片";
 pub const NO_PEERS: &str = "暂无已连接节点";
 pub const NO_TRACKERS: &str = "暂无 Tracker";
 
+// ---- 详情面板：常规页签 ----
+pub const DETAILS_LABEL_NAME: &str = "名称";
+pub const DETAILS_LABEL_INFO_HASH: &str = "信息哈希";
+pub const DETAILS_LABEL_STATE: &str = "状态";
+pub const DETAILS_LABEL_SAVE_PATH: &str = "保存路径";
+pub const DETAILS_LABEL_TOTAL_SIZE: &str = "总大小";
+pub const DETAILS_LABEL_DOWNLOADED: &str = "已下载";
+pub const DETAILS_LABEL_UPLOADED: &str = "已上传";
+pub const DETAILS_LABEL_SELECTED_SIZE: &str = "已选大小";
+pub const DETAILS_LABEL_SELECTED_DOWNLOADED: &str = "已选已下载";
+pub const DETAILS_LABEL_DOWNLOAD_RATE: &str = "下载速度";
+pub const DETAILS_LABEL_UPLOAD_RATE: &str = "上传速度";
+pub const DETAILS_LABEL_RATIO: &str = "分享率";
+pub const DETAILS_LABEL_PIECES: &str = "分片";
+pub const DETAILS_LABEL_SEEDS_PEERS: &str = "种子/连接";
+pub const DETAILS_LABEL_ERROR: &str = "错误信息";
+
+// ---- 详情面板：节点页签 ----
+pub const PEERS_COL_ADDR: &str = "地址";
+pub const PEERS_COL_PROGRESS: &str = "进度";
+pub const PEERS_COL_SEED: &str = "种子";
+pub const PEERS_COL_CHOKED_BY_PEER: &str = "对方阻塞我";
+pub const PEERS_COL_CHOKING_PEER: &str = "我阻塞对方";
+pub const YES: &str = "是";
+pub const NO: &str = "否";
+
+// ---- 详情面板：Tracker 页签 ----
+pub const TRACKER_COL_URL: &str = "地址";
+pub const TRACKER_COL_MESSAGE: &str = "状态";
+
+// ---- 详情面板：文件页签 ----
+pub const FILES_COL_PATH: &str = "路径";
+pub const FILES_COL_SIZE: &str = "大小";
+pub const FILES_COL_DOWNLOADED: &str = "已下载";
+pub const FILES_COL_PRIORITY: &str = "优先级";
+pub const NO_FILES: &str = "暂无文件信息（磁力任务获取元数据后显示）";
+
+// ---- 详情面板：分片页签 ----
+pub const NO_PIECE_MAP: &str = "暂无分片进度数据";
+
 // ---- 对话框与托盘（任务 7/8 使用） ----
 pub const ADD_DIALOG_TITLE: &str = "添加任务";
 pub const DIALOG_CONFIRM: &str = "确定";
@@ -157,4 +197,39 @@ pub fn toast_metadata_loaded(name: &str) -> String {
 /// 新任务添加成功通知。
 pub fn toast_torrent_added(name: &str) -> String {
     format!("已添加任务: {name}")
+}
+
+/// 分片完成比例文本，如 `3/10`。
+pub fn piece_ratio(completed: usize, total: usize) -> String {
+    format!("{completed}/{total}")
+}
+
+/// 种子/连接数量文本，如 `1/4`。
+pub fn seed_peer_ratio(seeds: usize, peers: usize) -> String {
+    format!("{seeds}/{peers}")
+}
+
+/// 节点进度文本：已拥有分片/总分片 + 百分比。
+pub fn peer_progress(pieces_have: u32, total_pieces: u32) -> String {
+    let percent = if total_pieces == 0 {
+        0.0
+    } else {
+        f64::from(pieces_have) / f64::from(total_pieces) * 100.0
+    };
+    format!("{pieces_have}/{total_pieces} ({percent:.1}%)")
+}
+
+/// 文件已下载量 + 百分比文本（如 `1.00 KiB (50.0%)`）。
+pub fn file_progress(downloaded: &str, downloaded_bytes: u64, total_bytes: u64) -> String {
+    let percent = if total_bytes == 0 {
+        0.0
+    } else {
+        (downloaded_bytes.min(total_bytes) as f64 / total_bytes as f64) * 100.0
+    };
+    format!("{downloaded} ({percent:.1}%)")
+}
+
+/// 分片页签摘要，如 `已完成 3 / 10 分片`。
+pub fn pieces_summary(completed: usize, total: usize) -> String {
+    format!("已完成 {completed} / {total} 分片")
 }

@@ -3,6 +3,7 @@
 //! 模块依赖方向：`ui → session`（仅使用 `crate::session` 的公共接口）与 ui 内部模块。
 
 pub mod app;
+pub mod details;
 pub mod format;
 pub mod icon;
 pub mod paths;

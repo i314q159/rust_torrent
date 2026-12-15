@@ -98,6 +98,39 @@ impl FilterState {
     }
 }
 
+/// 详情面板页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DetailTab {
+    #[default]
+    General,
+    Peers,
+    Trackers,
+    Files,
+    Pieces,
+}
+
+impl DetailTab {
+    /// 按展示顺序排列的全部页签。
+    pub const ALL: [DetailTab; 5] = [
+        DetailTab::General,
+        DetailTab::Peers,
+        DetailTab::Trackers,
+        DetailTab::Files,
+        DetailTab::Pieces,
+    ];
+
+    /// 页签中文文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            DetailTab::General => strings::DETAILS_TAB_GENERAL,
+            DetailTab::Peers => strings::DETAILS_TAB_PEERS,
+            DetailTab::Trackers => strings::DETAILS_TAB_TRACKERS,
+            DetailTab::Files => strings::DETAILS_TAB_FILES,
+            DetailTab::Pieces => strings::DETAILS_TAB_PIECES,
+        }
+    }
+}
+
 /// 过滤并按指定列排序任务快照，返回借用视图。
 /// 无排序时保持 id 升序；排序列值相等时始终以 id 升序打破平局（不随方向反转）。
 pub fn filtered_sorted<'a>(
