@@ -107,3 +107,98 @@ async fn duplicate_magnet_is_rejected() {
     ));
     let _ = session.pause_torrent(id);
 }
+
+#[tokio::test]
+async fn magnet_ignores_poisoned_metadata_from_malicious_peer() {
+    let content: Vec<u8> = (0..70_000u32).map(|i| (i % 227) as u8).collect();
+    let placeholder = common::single_file_torrent(
+        "data.bin",
+        &content,
+        32_768,
+        "http://127.0.0.1:1/announce",
+    );
+    let info_hash = placeholder.info_hash.0;
+    let (evil_addr, evil_task) = common::spawn_poison_metadata_peer(info_hash).await;
+    let (honest_addr, honest_task) =
+        common::spawn_metadata_peer(placeholder, content.clone()).await;
+    let (tracker_addr, _requests, tracker_task) =
+        common::spawn_http_tracker(vec![evil_addr, honest_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::single_file_torrent("data.bin", &content, 32_768, &tracker_url);
+    let encoded_tracker =
+        percent_encoding::utf8_percent_encode(&tracker_url, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+    let magnet_uri = format!(
+        "magnet:?xt=urn:btih:{}&dn=data.bin&tr={}",
+        meta.info_hash.to_hex(),
+        encoded_tracker
+    );
+    let magnet = MagnetLink::parse(&magnet_uri).unwrap();
+
+    let dir = common::TempDir::new();
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_magnet(magnet, dir.path.clone()).unwrap();
+    session
+        .wait_for_completion(id, Duration::from_secs(20))
+        .await
+        .unwrap();
+
+    let status = session.status(id).unwrap();
+    assert_eq!(status.state, TorrentState::Completed);
+    assert_eq!(status.name, "data.bin");
+    assert_eq!(status.total_length, content.len() as u64);
+    assert_eq!(std::fs::read(dir.path.join("data.bin")).unwrap(), content);
+
+    evil_task.abort();
+    honest_task.abort();
+    tracker_task.abort();
+}
+
+#[tokio::test]
+async fn torrent_serves_metadata_to_peer_with_non_default_id() {
+    let content: Vec<u8> = (0..70_000u32).map(|i| (i % 227) as u8).collect();
+    let placeholder = common::single_file_torrent(
+        "data.bin",
+        &content,
+        32_768,
+        "http://127.0.0.1:1/announce",
+    );
+    let info_bytes = rust_torrent::bencode::raw_dict_value(&placeholder.raw_bytes, b"info")
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let (requester_addr, requester_result, requester_task) =
+        common::spawn_metadata_requester(placeholder.clone(), content.clone()).await;
+    let (seeder_addr, seeder_task) = common::spawn_seeder(placeholder, content.clone()).await;
+    let (tracker_addr, _requests, tracker_task) =
+        common::spawn_http_tracker(vec![requester_addr, seeder_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::single_file_torrent("data.bin", &content, 32_768, &tracker_url);
+
+    let dir = common::TempDir::new();
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_torrent(meta, dir.path.clone()).unwrap();
+    session
+        .wait_for_completion(id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Completed);
+    assert_eq!(std::fs::read(dir.path.join("data.bin")).unwrap(), content);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let served = loop {
+        if let Some(bytes) = requester_result.lock().unwrap().clone() {
+            break bytes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "requester peer did not receive metadata Data and out-of-range Reject"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(served, info_bytes);
+
+    requester_task.abort();
+    seeder_task.abort();
+    tracker_task.abort();
+}

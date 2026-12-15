@@ -77,6 +77,32 @@ mod tests {
     }
 
     #[test]
+    fn insert_if_absent_keeps_existing_address_and_adds_new_nodes() {
+        let local = NodeId([0u8; 20]);
+        let mut table = RoutingTable::new(local);
+        let mut id_bytes = [0u8; 20];
+        id_bytes[1] = 7;
+        let node_id = NodeId(id_bytes);
+        let known: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let spoofed: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        table.insert(Node { id: node_id, addr: known });
+        table.insert_if_absent(Node { id: node_id, addr: spoofed });
+        assert_eq!(table.len(), 1);
+        let closest = table.closest(&node_id, 1);
+        assert_eq!(closest[0].id, node_id);
+        assert_eq!(closest[0].addr, known);
+
+        let mut other_bytes = [0u8; 20];
+        other_bytes[1] = 8;
+        let other_id = NodeId(other_bytes);
+        table.insert_if_absent(Node { id: other_id, addr: spoofed });
+        assert_eq!(table.len(), 2);
+        let closest = table.closest(&other_id, 1);
+        assert_eq!(closest[0].id, other_id);
+        assert_eq!(closest[0].addr, spoofed);
+    }
+
+    #[test]
     fn token_is_ip_bound_and_verifies_constant_time() {
         let manager = TokenManager::new([7u8; 16]);
         let addr_a: SocketAddr = "127.0.0.1:1000".parse().unwrap();

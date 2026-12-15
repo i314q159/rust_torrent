@@ -180,6 +180,15 @@ impl RoutingTable {
         }
     }
 
+    /// 仅当路由表中不存在该节点 ID 时插入；已存在时保留原有地址，
+    /// 用于处理第三方响应中未经直接验证的节点推荐。
+    pub fn insert_if_absent(&mut self, node: Node) {
+        if self.contains(&node.id) {
+            return;
+        }
+        self.insert(node);
+    }
+
     pub fn contains(&self, id: &NodeId) -> bool {
         self.buckets
             .iter()

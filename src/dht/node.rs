@@ -77,6 +77,13 @@ impl DhtShared {
             routing.insert(node);
         }
     }
+
+    /// 记录来自第三方响应 `nodes` 的推荐节点：绝不覆盖已有条目（尤其是已直接验证的地址）。
+    fn note_referral(&self, node: Node) {
+        if let Ok(mut routing) = self.routing.lock() {
+            routing.insert_if_absent(node);
+        }
+    }
 }
 
 enum QueryReply {
@@ -195,7 +202,7 @@ impl DhtNode {
             addr,
         });
         for node in &data.nodes {
-            self.shared.note_node(node.clone());
+            self.shared.note_referral(node.clone());
         }
         Ok(data.nodes)
     }
@@ -222,7 +229,7 @@ impl DhtNode {
                     addr: node.addr,
                 });
                 for returned in data.nodes {
-                    self.shared.note_node(returned);
+                    self.shared.note_referral(returned);
                 }
             }
         }
@@ -314,7 +321,7 @@ impl DhtNode {
                     .lock()
                     .map(|routing| routing.contains(&new_node.id))
                     .unwrap_or(true);
-                self.shared.note_node(new_node.clone());
+                self.shared.note_referral(new_node.clone());
                 if !known && !queried.contains(&new_node.addr) {
                     queue.push_back(new_node);
                 }
@@ -710,5 +717,37 @@ mod tests {
             assert_eq!(peers.len(), 1);
             assert!(peers.contains_key(&fresh));
         }
+    }
+
+    #[tokio::test]
+    async fn referral_does_not_overwrite_directly_verified_node_address() {
+        let node = DhtNode::bind(localhost()).await.unwrap();
+        let verified_id = NodeId([0x71; 20]);
+        let verified_addr: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let referred_addr: SocketAddr = "127.0.0.1:7001".parse().unwrap();
+        node.shared.note_node(Node {
+            id: verified_id,
+            addr: verified_addr,
+        });
+        node.shared.note_referral(Node {
+            id: verified_id,
+            addr: referred_addr,
+        });
+        let closest = node
+            .shared
+            .routing
+            .lock()
+            .unwrap()
+            .closest(&verified_id, 1);
+        assert_eq!(closest[0].addr, verified_addr);
+
+        let fresh_id = NodeId([0x72; 20]);
+        node.shared.note_referral(Node {
+            id: fresh_id,
+            addr: referred_addr,
+        });
+        let closest = node.shared.routing.lock().unwrap().closest(&fresh_id, 1);
+        assert_eq!(closest[0].id, fresh_id);
+        assert_eq!(closest[0].addr, referred_addr);
     }
 }

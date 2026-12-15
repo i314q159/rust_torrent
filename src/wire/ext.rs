@@ -10,6 +10,8 @@ pub const UT_METADATA_ID: u8 = 1;
 pub const UT_PEX_ID: u8 = 2;
 pub const METADATA_PIECE_SIZE: usize = 16 * 1024;
 pub const MAX_METADATA_SIZE: usize = 4 * 1024 * 1024;
+/// 单条扩展消息负载的硬上限，用于把有界事件通道的内存占用限制在可预期范围内。
+pub const MAX_EXTENDED_PAYLOAD: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ExtError {

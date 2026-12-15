@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::picker::BlockId;
+use crate::wire::ext::MAX_EXTENDED_PAYLOAD;
 use crate::wire::{Handshake, MAX_MESSAGE_LEN, Message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,6 +23,7 @@ pub(super) enum PeerCommand {
     Request(BlockId),
     Unchoke,
     Choke,
+    Interested,
     Have(u32),
     Bitfield(Vec<u8>),
     Piece { index: u32, begin: u32, data: Vec<u8> },
@@ -41,6 +43,24 @@ pub(super) enum PeerEvent {
     Block { peer: u64, block: BlockId, data: Vec<u8> },
     Disconnected { peer: u64, reason: String },
     Extended { peer: u64, id: u8, payload: Vec<u8> },
+}
+
+impl PeerEvent {
+    /// 事件所属的 peer id（所有事件都携带 peer 字段）。
+    pub(super) fn peer(&self) -> u64 {
+        match self {
+            PeerEvent::Bitfield { peer, .. }
+            | PeerEvent::Have { peer, .. }
+            | PeerEvent::Unchoked { peer }
+            | PeerEvent::Choked { peer }
+            | PeerEvent::Interested { peer }
+            | PeerEvent::NotInterested { peer }
+            | PeerEvent::Request { peer, .. }
+            | PeerEvent::Block { peer, .. }
+            | PeerEvent::Disconnected { peer, .. }
+            | PeerEvent::Extended { peer, .. } => *peer,
+        }
+    }
 }
 
 /// 编排器持有的 peer 句柄。
@@ -121,11 +141,6 @@ async fn run_peer(
     if remote.peer_id == our_peer_id {
         return "connected to self".to_owned();
     }
-    match timeout(HANDSHAKE_TIMEOUT, stream.write_all(&Message::Interested.encode())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return format!("interested write failed: {err}"),
-        Err(_) => return "interested write timed out".to_owned(),
-    }
 
     let (mut reader, mut writer) = stream.into_split();
     let writer_task = tokio::spawn(async move {
@@ -159,6 +174,7 @@ async fn run_peer(
                 },
                 PeerCommand::Unchoke => Message::Unchoke,
                 PeerCommand::Choke => Message::Choke,
+                PeerCommand::Interested => Message::Interested,
                 PeerCommand::Have(piece) => Message::Have(piece),
                 PeerCommand::Bitfield(bytes) => Message::Bitfield(bytes),
                 PeerCommand::Piece { index, begin, data } => Message::Piece { index, begin, data },
@@ -259,6 +275,9 @@ async fn handle_message(
             .await?;
         }
         Message::Extended { id, payload } => {
+            if payload.len() > MAX_EXTENDED_PAYLOAD {
+                return Err("extended message too large".to_owned());
+            }
             send_event(events_tx, PeerEvent::Extended { peer, id, payload }).await?;
         }
         Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {}

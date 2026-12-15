@@ -728,3 +728,273 @@ pub async fn spawn_pex_announcer(
     });
     (addr, task)
 }
+
+/// 恶意元数据 peer：完成握手并通告 ut_metadata=1；收到 Request 后返回语法合法但哈希错误的
+/// Data（total_size=1、metadata=[0xFF]），不提供任何真实分片。
+pub async fn spawn_poison_metadata_peer(info_hash: [u8; 20]) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut hs = [0u8; 68];
+                if socket.read_exact(&mut hs).await.is_err() {
+                    return;
+                }
+                let Ok(handshake) = Handshake::decode(&hs) else {
+                    return;
+                };
+                if handshake.info_hash != info_hash {
+                    return;
+                }
+                let peer_id = *b"-RT9004-evilpeer0001";
+                if socket
+                    .write_all(&Handshake::new(info_hash, peer_id).encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let exth = ExtendedHandshake {
+                    ut_metadata: Some(UT_METADATA_ID),
+                    ut_pex: None,
+                    listen_port: None,
+                }
+                .encode();
+                if socket
+                    .write_all(
+                        &Message::Extended {
+                            id: EXT_HANDSHAKE_ID,
+                            payload: exth,
+                        }
+                        .encode(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    let Some(message) = read_test_message(&mut socket).await else {
+                        return;
+                    };
+                    match message {
+                        Message::Interested => {
+                            if socket.write_all(&Message::Unchoke.encode()).await.is_err() {
+                                return;
+                            }
+                        }
+                        Message::Extended { id, payload } if id == UT_METADATA_ID => {
+                            if let Ok(MetadataMessage::Request { .. }) =
+                                MetadataMessage::decode(&payload)
+                            {
+                                let poison = MetadataMessage::Data {
+                                    piece: 0,
+                                    total_size: 1,
+                                    metadata: vec![0xFF],
+                                }
+                                .encode();
+                                if socket
+                                    .write_all(
+                                        &Message::Extended {
+                                            id: UT_METADATA_ID,
+                                            payload: poison,
+                                        }
+                                        .encode(),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// 既作为 seeder 供客户端下载，又作为 ut_metadata 请求方（使用非默认 id 5）验证客户端的
+/// 元数据服务：请求 piece 0 校验 Data 内容，并请求越界分片 99 校验 Reject；两者都收到后
+/// 将组装出的 info 字节写入共享槽。
+pub async fn spawn_metadata_requester(
+    meta: TorrentMeta,
+    content: Vec<u8>,
+) -> (SocketAddr, Arc<Mutex<Option<Vec<u8>>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let result: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let result_handle = Arc::clone(&result);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let meta = meta.clone();
+            let content = content.clone();
+            let result = Arc::clone(&result_handle);
+            tokio::spawn(async move {
+                serve_metadata_requester(socket, meta, content, result).await;
+            });
+        }
+    });
+    (addr, result, task)
+}
+
+async fn serve_metadata_requester(
+    mut socket: TcpStream,
+    meta: TorrentMeta,
+    content: Vec<u8>,
+    result: Arc<Mutex<Option<Vec<u8>>>>,
+) {
+    const REQUESTER_UT_METADATA_ID: u8 = 5;
+    let mut handshake_buf = [0u8; 68];
+    if socket.read_exact(&mut handshake_buf).await.is_err() {
+        return;
+    }
+    let Ok(handshake) = Handshake::decode(&handshake_buf) else {
+        return;
+    };
+    if handshake.info_hash != meta.info_hash.0 {
+        return;
+    }
+    let requester_peer_id = *b"-RT9005-reqpeer00001";
+    if socket
+        .write_all(&Handshake::new(meta.info_hash.0, requester_peer_id).encode())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let ext_handshake = ExtendedHandshake {
+        ut_metadata: Some(REQUESTER_UT_METADATA_ID),
+        ut_pex: None,
+        listen_port: None,
+    }
+    .encode();
+    if socket
+        .write_all(
+            &Message::Extended {
+                id: EXT_HANDSHAKE_ID,
+                payload: ext_handshake,
+            }
+            .encode(),
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let piece_count = meta.pieces.len();
+    let mut bitfield = vec![0u8; piece_count.div_ceil(8)];
+    for index in 0..piece_count {
+        bitfield[index / 8] |= 1 << (7 - (index % 8));
+    }
+    if socket.write_all(&Message::Bitfield(bitfield).encode()).await.is_err() {
+        return;
+    }
+
+    let mut requested = false;
+    let mut got_data = false;
+    let mut got_reject = false;
+    let mut metadata_buf = Vec::new();
+    loop {
+        let Some(message) = read_test_message(&mut socket).await else {
+            return;
+        };
+        match message {
+            Message::Interested => {
+                if socket.write_all(&Message::Unchoke.encode()).await.is_err() {
+                    return;
+                }
+            }
+            Message::Request {
+                index,
+                begin,
+                length,
+            } => {
+                let piece_index = index as usize;
+                if piece_index >= piece_count {
+                    return;
+                }
+                let piece_start = piece_index as u64 * u64::from(meta.piece_length);
+                let piece_len = meta
+                    .total_length
+                    .saturating_sub(piece_start)
+                    .min(u64::from(meta.piece_length)) as u32;
+                if begin.checked_add(length).is_none_or(|end| end > piece_len) {
+                    return;
+                }
+                let start = piece_start + u64::from(begin);
+                let end = start + u64::from(length);
+                if end as usize > content.len() {
+                    return;
+                }
+                let data = content[start as usize..end as usize].to_vec();
+                if socket
+                    .write_all(&Message::Piece { index, begin, data }.encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Message::Extended { id, payload } => {
+                if id == EXT_HANDSHAKE_ID {
+                    let Ok(remote) = ExtendedHandshake::decode(&payload) else {
+                        continue;
+                    };
+                    if let Some(client_metadata_id) = remote.ut_metadata.filter(|id| *id != 0) {
+                        if !requested {
+                            requested = true;
+                            for piece in [0u32, 99u32] {
+                                let request = MetadataMessage::Request { piece }.encode();
+                                if socket
+                                    .write_all(
+                                        &Message::Extended {
+                                            id: client_metadata_id,
+                                            payload: request,
+                                        }
+                                        .encode(),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else if id == REQUESTER_UT_METADATA_ID {
+                    let Ok(metadata_message) = MetadataMessage::decode(&payload) else {
+                        continue;
+                    };
+                    match metadata_message {
+                        MetadataMessage::Data { piece: 0, metadata, .. } => {
+                            got_data = true;
+                            metadata_buf = metadata;
+                        }
+                        MetadataMessage::Reject { piece: 99 } => {
+                            got_reject = true;
+                        }
+                        _ => {}
+                    }
+                    if got_data && got_reject {
+                        // 即使内容不符也写入槽位，让测试断言给出明确失败。
+                        if let Ok(mut slot) = result.lock() {
+                            *slot = Some(metadata_buf.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

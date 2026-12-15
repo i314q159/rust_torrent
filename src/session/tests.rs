@@ -92,6 +92,7 @@ async fn peer_worker_handshakes_and_emits_events() {
 
     let (events_tx, mut events_rx) = mpsc::channel(16);
     let handle = peer::spawn_peer(7, addr, info_hash, our_peer_id, 3, events_tx);
+    handle.ctrl_tx.send(peer::PeerCommand::Interested).unwrap();
     handle.cmd_tx.send(peer::PeerCommand::Request(BlockId { piece: 2, begin: 0, length: 16 })).await.unwrap();
 
     let mut bitfield = None;
@@ -208,6 +209,7 @@ async fn peer_worker_surfaces_interested_and_request_events() {
 
     let (events_tx, mut events_rx) = mpsc::channel(16);
     let handle = peer::spawn_peer(9, addr, info_hash, our_peer_id, 4, events_tx);
+    handle.ctrl_tx.send(peer::PeerCommand::Interested).unwrap();
     let mut saw_interested = false;
     let mut saw_request = None;
     for _ in 0..2 {
@@ -562,6 +564,7 @@ async fn peer_worker_exchanges_extended_messages() {
 
     let (events_tx, mut events_rx) = mpsc::channel(16);
     let handle = peer::spawn_peer(5, addr, info_hash, our_peer_id, 2, events_tx);
+    handle.ctrl_tx.send(peer::PeerCommand::Interested).unwrap();
     handle
         .ctrl_tx
         .send(peer::PeerCommand::Extended {
@@ -589,3 +592,52 @@ async fn peer_worker_exchanges_extended_messages() {
     handle.task.abort();
 }
 
+#[tokio::test]
+async fn peer_worker_disconnects_on_oversized_extended_payload() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let info_hash = [0xAAu8; 20];
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut hs = [0u8; 68];
+        socket.read_exact(&mut hs).await.unwrap();
+        socket
+            .write_all(&Handshake::new(info_hash, [0xBBu8; 20]).encode())
+            .await
+            .unwrap();
+        let payload = vec![0u8; crate::wire::ext::MAX_EXTENDED_PAYLOAD + 1];
+        socket
+            .write_all(&Message::Extended { id: 1, payload }.encode())
+            .await
+            .unwrap();
+        // 保持连接直到客户端读完该帧并因超限断开（EOF），避免提前关闭触发 RST。
+        let mut sink = Vec::new();
+        let _ = socket.read_to_end(&mut sink).await;
+    });
+
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let handle = peer::spawn_peer(11, addr, info_hash, [0xCCu8; 20], 1, events_tx);
+    handle.ctrl_tx.send(peer::PeerCommand::Interested).unwrap();
+    let mut disconnected = false;
+    for _ in 0..4 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            PeerEvent::Extended { .. } => {
+                panic!("oversized extended payload must not be emitted as event")
+            }
+            PeerEvent::Disconnected { peer, reason } => {
+                assert_eq!(peer, 11);
+                assert!(reason.contains("extended message too large"), "{reason}");
+                disconnected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(disconnected);
+    server.await.unwrap();
+    handle.task.await.unwrap();
+}
