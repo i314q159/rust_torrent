@@ -131,6 +131,139 @@ pub const DIALOG_CANCEL: &str = "取消";
 pub const TRAY_SHOW: &str = "显示主窗口";
 pub const TRAY_QUIT: &str = "退出";
 
+// ---- 工具栏操作提示 ----
+pub const TOOLBAR_ADD_HINT: &str = "添加磁力链接、URL 或 .torrent 文件";
+pub const TOOLBAR_DELETE_HINT: &str = "删除选中的任务";
+pub const TOOLBAR_SETTINGS_HINT: &str = "打开设置";
+
+// ---- 添加任务对话框 ----
+pub const ADD_SOURCE_LABEL: &str = "磁力链接或 HTTP(S) URL";
+pub const ADD_SOURCE_HINT: &str = "magnet:?xt=urn:btih:... 或 https://example.com/file.torrent";
+pub const ADD_SOURCE_HELP: &str =
+    "粘贴磁力链接或种子下载地址，也可从本地选择 .torrent 文件；已检视文件时优先按文件添加。";
+pub const ADD_FILE_LABEL: &str = "种子文件";
+pub const ADD_CHOOSE_FILE: &str = "选择 .torrent 文件…";
+pub const ADD_FILE_FILTER: &str = "Torrent";
+pub const ADD_FILE_FILTER_EXT: &str = "torrent";
+pub const ADD_INSPECTING: &str = "正在读取种子信息…";
+pub const ADD_SELECT_ALL: &str = "全选";
+pub const ADD_SELECT_NONE: &str = "全不选";
+pub const ADD_NO_FILES: &str = "此种子不包含文件";
+pub const ADD_SAVE_PATH_LABEL: &str = "保存路径";
+pub const DIALOG_BROWSE: &str = "浏览…";
+pub const ADD_START_NOW: &str = "立即开始";
+pub const ADD_SUCCESS: &str = "已添加任务";
+pub const ADD_SUBMITTING: &str = "正在添加…";
+pub const ADD_SAVE_PATH_REQUIRED: &str = "请填写保存路径";
+pub const ADD_SOURCE_REQUIRED: &str = "请输入磁力链接或 HTTP(S) URL，或选择 .torrent 文件";
+pub const ADD_INSPECT_IN_PROGRESS: &str = "正在检视 .torrent 文件，请稍候";
+
+// ---- 设置对话框 ----
+pub const SETTINGS_DIALOG_TITLE: &str = "设置";
+pub const SETTINGS_SECTION_CONNECTION: &str = "连接";
+pub const SETTINGS_SECTION_DIRECTORIES: &str = "目录";
+pub const SETTINGS_SECTION_LIMITS: &str = "限速";
+pub const SETTINGS_SECTION_PROTOCOL: &str = "协议";
+pub const SETTINGS_SECTION_TRAY: &str = "启动与托盘";
+pub const SETTINGS_LISTEN_PORT: &str = "监听端口";
+pub const SETTINGS_MAX_CONNECTIONS: &str = "每任务最大连接数";
+pub const SETTINGS_MAX_ACTIVE_DOWNLOADS: &str = "最大同时下载数";
+pub const SETTINGS_MAX_ACTIVE_SEEDS: &str = "最大同时做种数";
+pub const SETTINGS_RESTART_REQUIRED: &str = "重启后生效";
+pub const SETTINGS_DOWNLOAD_DIR: &str = "默认下载目录";
+pub const SETTINGS_DOWNLOAD_LIMIT: &str = "下载限速 (KiB/s)";
+pub const SETTINGS_UPLOAD_LIMIT: &str = "上传限速 (KiB/s)";
+pub const SETTINGS_LIMIT_HINT: &str = "0 表示不限速";
+pub const SETTINGS_ENABLE_PEX: &str = "启用 PEX";
+pub const SETTINGS_ENABLE_DHT: &str = "启用 DHT";
+pub const SETTINGS_DHT_NOTE: &str = "当前版本仅保存设置，DHT 自动发现将在后续里程碑接入";
+pub const SETTINGS_START_MINIMIZED: &str = "启动时最小化到托盘";
+pub const SETTINGS_MINIMIZE_TO_TRAY: &str = "最小化到托盘";
+pub const SETTINGS_CLOSE_TO_TRAY: &str = "关闭按钮最小化到托盘";
+pub const SETTINGS_SAVE: &str = "保存";
+pub const SETTINGS_SAVING: &str = "正在保存…";
+pub const SETTINGS_SAVED: &str = "设置已保存";
+
+// ---- 删除确认 ----
+pub const DELETE_CONFIRM_TITLE: &str = "删除任务";
+pub const DELETE_CONFIRM_FILES: &str = "同时删除下载的文件";
+pub const DELETE_CONFIRM_BUTTON: &str = "删除";
+
+// ---- 输入校验提示 ----
+pub const INVALID_NON_NEGATIVE_INT: &str = "请输入非负整数";
+pub const NUMBER_TOO_LARGE: &str = "数值过大";
+pub const SETTINGS_ERR_DOWNLOAD_DIR: &str = "默认下载目录不能为空";
+
+/// 整数范围校验失败的统一提示。
+pub fn invalid_int_range(min: impl std::fmt::Display, max: impl std::fmt::Display) -> String {
+    format!("请输入 {min} 到 {max} 之间的整数")
+}
+
+/// 带字段名的设置校验错误，如 `监听端口: 请输入 1 到 65535 之间的整数`。
+pub fn settings_field_error(field: &str, message: &str) -> String {
+    format!("{field}: {message}")
+}
+
+/// 标注需要重启后生效的配置项标题。
+pub fn settings_restart_hint(label: &str) -> String {
+    format!("{label}（{SETTINGS_RESTART_REQUIRED}）")
+}
+
+/// 已选 .torrent 文件路径文本。
+pub fn add_selected_file(path: &str) -> String {
+    format!("已选文件: {path}")
+}
+
+/// 检视结果的种子名称。
+pub fn add_inspection_name(name: &str) -> String {
+    format!("名称: {name}")
+}
+
+/// 检视结果的总大小。
+pub fn add_inspection_size(size: &str) -> String {
+    format!("总大小: {size}")
+}
+
+/// 检视结果的信息哈希。
+pub fn add_inspection_hash(hash: &str) -> String {
+    format!("信息哈希: {hash}")
+}
+
+/// 检视结果的文件选择摘要。
+pub fn add_files_summary(selected: usize, total: usize) -> String {
+    format!("文件（已选 {selected}/{total}）")
+}
+
+/// 添加来源解析失败的提示。
+pub fn add_source_invalid(message: &str) -> String {
+    format!("无效的添加来源: {message}")
+}
+
+/// 读取 .torrent 检视失败的提示。
+pub fn inspect_failed(message: &str) -> String {
+    format!("读取种子失败: {message}")
+}
+
+/// 添加任务命令失败的提示。
+pub fn add_failed(message: &str) -> String {
+    format!("添加任务失败: {message}")
+}
+
+/// 保存设置失败的提示。
+pub fn settings_save_failed(message: &str) -> String {
+    format!("保存设置失败: {message}")
+}
+
+/// 删除确认说明。
+pub fn delete_confirm_message(count: usize) -> String {
+    format!("确定删除选中的 {count} 个任务吗？")
+}
+
+/// 删除成功后的汇总通知。
+pub fn toast_removed(count: usize) -> String {
+    format!("已删除 {count} 个任务")
+}
+
 /// 工具栏标题：应用名 + 版本号。
 pub fn app_title() -> String {
     format!("{} v{}", APP_NAME, env!("CARGO_PKG_VERSION"))

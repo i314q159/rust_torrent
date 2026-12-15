@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod details;
+pub mod dialogs;
 pub mod format;
 pub mod icon;
 pub mod paths;

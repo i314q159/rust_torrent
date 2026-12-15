@@ -18,6 +18,10 @@ use crate::session::{
 };
 
 use super::details::{DetailsAction, show_details_panel};
+use super::dialogs::{
+    AddDialogState, DeleteConfirmOutcome, DeleteConfirmState, SettingsDialogState, UiNotice,
+    show_add_dialog, show_delete_confirm, show_settings_dialog,
+};
 use super::format;
 use super::state::{DetailTab, FilterState, SelectionState, SortSpec, filtered_sorted};
 use super::strings;
@@ -75,8 +79,16 @@ pub struct TorrentApp {
     toasts: VecDeque<Toast>,
     /// 已发出但尚未收到回执的会话命令（pause/resume）。
     pending_ops: Vec<oneshot::Receiver<Result<(), SessionError>>>,
-    /// 右键/工具栏删除选中的待确认任务 id（确认弹窗由后续任务接入）。
-    pending_remove: Option<Vec<TorrentId>>,
+    /// 添加任务对话框状态。
+    add_dialog: AddDialogState,
+    /// 设置对话框状态。
+    settings_dialog: SettingsDialogState,
+    /// 删除确认模态框状态（`Some` 时每帧渲染）。
+    delete_confirm: Option<DeleteConfirmState>,
+    /// 已发出但尚未收到回执的删除命令。
+    pending_remove: Vec<oneshot::Receiver<Result<(), SessionError>>>,
+    /// 自上次汇总提示以来已成功完成的删除数量。
+    remove_succeeded: usize,
     /// 详情面板当前页签。
     detail_tab: DetailTab,
     /// 当前焦点任务的详情快照。
@@ -134,7 +146,11 @@ impl TorrentApp {
             sort: None,
             toasts: VecDeque::new(),
             pending_ops: Vec::new(),
-            pending_remove: None,
+            add_dialog: AddDialogState::default(),
+            settings_dialog: SettingsDialogState::default(),
+            delete_confirm: None,
+            pending_remove: Vec::new(),
+            remove_succeeded: 0,
             detail_tab: DetailTab::General,
             details: None,
             details_pending: None,
@@ -162,6 +178,7 @@ impl TorrentApp {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
         self.poll_pending_ops();
+        self.poll_pending_remove();
         self.refresh_snapshot();
         self.update_details();
         self.expire_toasts();
@@ -175,6 +192,7 @@ impl TorrentApp {
         self.show_details(ui);
         self.show_filter_sidebar(ui);
         self.show_central(ui);
+        self.show_dialogs(&ctx);
         self.show_toasts(&ctx);
     }
 
@@ -234,6 +252,42 @@ impl TorrentApp {
             }
         }
         self.pending_ops = remaining;
+    }
+
+    /// 轮询删除命令回执：失败逐个 toast；全部在途回执结束后汇总成功提示。
+    fn poll_pending_remove(&mut self) {
+        let pending = std::mem::take(&mut self.pending_remove);
+        let mut remaining = Vec::with_capacity(pending.len());
+        for mut receiver in pending {
+            match receiver.try_recv() {
+                Ok(Ok(())) => self.remove_succeeded += 1,
+                Ok(Err(err)) => {
+                    self.push_toast(strings::command_failed(&err.to_string()), true);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => remaining.push(receiver),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.push_toast(
+                        strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                        true,
+                    );
+                }
+            }
+        }
+        self.pending_remove = remaining;
+        if self.pending_remove.is_empty() && self.remove_succeeded > 0 {
+            let count = std::mem::take(&mut self.remove_succeeded);
+            self.push_toast(strings::toast_removed(count), false);
+        }
+    }
+
+    /// 对确认删除的每个任务发送删除命令；发送失败立即 toast，成功回执入队等待汇总。
+    fn confirm_delete(&mut self, ids: Vec<TorrentId>, delete_files: bool) {
+        for id in ids {
+            match self.client.remove(id, delete_files) {
+                Ok(receiver) => self.pending_remove.push(receiver),
+                Err(err) => self.push_toast(strings::command_failed(&err.to_string()), true),
+            }
+        }
     }
 
     fn refresh_snapshot(&mut self) {
@@ -412,15 +466,23 @@ impl TorrentApp {
         }
     }
 
-    /// 记录待删除任务：合并去重（确认弹窗由后续任务接入并消费该列表）。
+    /// 记录待删除任务并打开删除确认：按快照存在过滤、合并去重（保留已有勾选状态）；
+    /// 没有有效 id 时不打开确认框。
     fn record_pending_remove(&mut self, ids: Vec<TorrentId>) {
-        let mut pending = self.pending_remove.take().unwrap_or_default();
+        let mut state = self.delete_confirm.take().unwrap_or(DeleteConfirmState {
+            ids: Vec::new(),
+            delete_files: false,
+            error: None,
+        });
         for id in ids {
-            if !pending.contains(&id) {
-                pending.push(id);
+            let exists = self.snapshot.torrents.iter().any(|status| status.id == id);
+            if exists && !state.ids.contains(&id) {
+                state.ids.push(id);
             }
         }
-        self.pending_remove = Some(pending);
+        if !state.ids.is_empty() {
+            self.delete_confirm = Some(state);
+        }
     }
 
     /// 切换过滤条件，并把选择集裁剪到新过滤条件下仍可见的任务，
@@ -478,6 +540,27 @@ impl TorrentApp {
                     .on_hover_text(strings::TOOLBAR_PAUSE_HINT);
                 if pause.clicked() {
                     self.pause_selected(&selected);
+                }
+                ui.separator();
+                if ui
+                    .button(strings::TOOLBAR_ADD)
+                    .on_hover_text(strings::TOOLBAR_ADD_HINT)
+                    .clicked()
+                {
+                    self.add_dialog.open_new(&self.settings);
+                }
+                let delete = ui
+                    .add_enabled(has_selection, egui::Button::new(strings::TOOLBAR_DELETE))
+                    .on_hover_text(strings::TOOLBAR_DELETE_HINT);
+                if delete.clicked() {
+                    self.record_pending_remove(selected.clone());
+                }
+                if ui
+                    .button(strings::TOOLBAR_SETTINGS)
+                    .on_hover_text(strings::TOOLBAR_SETTINGS_HINT)
+                    .clicked()
+                {
+                    self.settings_dialog = SettingsDialogState::from_config(&self.settings);
                 }
             });
             ui.add_space(2.0);
@@ -642,6 +725,37 @@ impl TorrentApp {
         });
         for action in actions {
             self.handle_table_action(action);
+        }
+    }
+
+    /// 渲染添加、设置与删除确认对话框，并把对话框产生的通知转为 toast；
+    /// 设置保存生效后更新本地 `settings`（托盘与默认下载目录随后立即使用新值）。
+    fn show_dialogs(&mut self, ctx: &egui::Context) {
+        let mut notices: Vec<UiNotice> = Vec::new();
+        show_add_dialog(ctx, &mut self.add_dialog, &self.client, &mut notices);
+        if let Some(effective) = show_settings_dialog(
+            ctx,
+            &mut self.settings_dialog,
+            &self.client,
+            &self.settings,
+            &mut notices,
+        ) {
+            self.settings = effective;
+        }
+        if let Some(state) = self.delete_confirm.as_mut() {
+            match show_delete_confirm(ctx, state) {
+                Some(DeleteConfirmOutcome::Confirm { ids, delete_files }) => {
+                    self.delete_confirm = None;
+                    self.confirm_delete(ids, delete_files);
+                }
+                Some(DeleteConfirmOutcome::Cancel) => {
+                    self.delete_confirm = None;
+                }
+                None => {}
+            }
+        }
+        for notice in notices {
+            self.push_toast(notice.text, notice.is_error);
         }
     }
 
@@ -1143,18 +1257,24 @@ mod tests {
     }
 
     #[test]
-    fn pending_remove_deduplicates_ids() {
+    fn record_pending_remove_deduplicates_and_filters_missing_ids() {
         let runtime = runtime();
         let _enter = runtime.enter();
-        let session = Session::new(SessionConfig::default());
-        let client = SessionClient::spawn(session);
-        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
-        app.record_pending_remove(vec![TorrentId(1), TorrentId(2)]);
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "one"),
+            status(2, TorrentState::Paused, "two"),
+            status(3, TorrentState::Completed, "three"),
+        ]);
+        app.record_pending_remove(vec![TorrentId(1), TorrentId(2), TorrentId(99)]);
         app.record_pending_remove(vec![TorrentId(2), TorrentId(3)]);
-        assert_eq!(
-            app.pending_remove,
-            Some(vec![TorrentId(1), TorrentId(2), TorrentId(3)])
-        );
+        let state = app.delete_confirm.as_ref().expect("delete confirm opened");
+        assert_eq!(state.ids, vec![TorrentId(1), TorrentId(2), TorrentId(3)]);
+        assert!(!state.delete_files);
+
+        // 不存在的 id 不会打开确认框。
+        let mut empty_app = app_with_snapshot(Vec::new());
+        empty_app.record_pending_remove(vec![TorrentId(42)]);
+        assert!(empty_app.delete_confirm.is_none());
     }
 
     #[test]
@@ -1330,7 +1450,7 @@ mod tests {
         assert_eq!(app.pending_ops.len(), 8);
         app.handle_table_action(TableAction::Remove(vec![TorrentId(2), TorrentId(4)]));
         assert_eq!(
-            app.pending_remove,
+            app.delete_confirm.as_ref().map(|state| state.ids.clone()),
             Some(vec![TorrentId(2), TorrentId(4)])
         );
     }
@@ -1677,5 +1797,114 @@ mod tests {
         assert_eq!(app.pending_ops.len(), 1);
         assert_eq!(app.details_epoch, initial_epoch + 1);
         assert!(app.priorities_pending.is_some());
+    }
+
+    #[test]
+    fn headless_render_dialogs_open_does_not_panic() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "one"),
+            status(2, TorrentState::Paused, "two"),
+        ]);
+        app.add_dialog.open_new(&app.settings);
+        app.settings_dialog = SettingsDialogState::from_config(&app.settings);
+        app.delete_confirm = Some(DeleteConfirmState {
+            ids: vec![TorrentId(1), TorrentId(2)],
+            delete_files: true,
+            error: Some("retry later".to_owned()),
+        });
+        let ctx = egui::Context::default();
+        render_frames(&ctx, &mut app, 3);
+        assert!(app.add_dialog.open);
+        assert!(app.settings_dialog.open);
+        assert!(app.delete_confirm.is_some());
+        // 设置对话框包含 DHT 说明文案常量。
+        assert!(!strings::SETTINGS_DHT_NOTE.is_empty());
+        assert!(strings::SETTINGS_DHT_NOTE.contains("DHT"));
+        assert!(strings::SETTINGS_DHT_NOTE.contains("后续里程碑"));
+    }
+
+    #[test]
+    fn pending_remove_polls_receipts_and_reports_summary_and_failures() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+
+        // confirm_delete 为每个 id 发送一条 remove 命令并入队回执。
+        app.confirm_delete(vec![TorrentId(1), TorrentId(2)], true);
+        assert_eq!(app.pending_remove.len(), 2);
+
+        // 用可控回执替换在途命令，验证“全部成功”汇总与未就绪保留。
+        app.pending_remove.clear();
+        let (a_tx, a_rx) = oneshot::channel();
+        let (b_tx, b_rx) = oneshot::channel();
+        app.pending_remove.push(a_rx);
+        app.pending_remove.push(b_rx);
+        app.poll_pending_remove();
+        assert_eq!(app.pending_remove.len(), 2);
+        assert!(app.toasts.is_empty());
+        let _ = a_tx.send(Ok(()));
+        app.poll_pending_remove();
+        assert_eq!(app.pending_remove.len(), 1);
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.remove_succeeded, 1);
+        let _ = b_tx.send(Ok(()));
+        app.poll_pending_remove();
+        assert!(app.pending_remove.is_empty());
+        assert_eq!(app.remove_succeeded, 0);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(
+            app.toasts.front().map(|toast| toast.text.as_str()),
+            Some("已删除 2 个任务")
+        );
+        assert!(!app.toasts.front().expect("toast").is_error);
+
+        // 失败与通道关闭回执逐个 toast，不产生成功汇总。
+        let (err_tx, err_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel::<Result<(), SessionError>>();
+        drop(closed_tx);
+        app.pending_remove.push(err_rx);
+        app.pending_remove.push(closed_rx);
+        let _ = err_tx.send(Err(SessionError::UnknownTorrent(TorrentId(9))));
+        app.poll_pending_remove();
+        assert!(app.pending_remove.is_empty());
+        assert_eq!(app.toasts.len(), 3);
+        assert!(app.toasts.iter().skip(1).all(|toast| toast.is_error));
+    }
+
+    #[test]
+    fn dialog_success_responses_update_state_and_toasts() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+
+        // 添加成功：关闭对话框并产生成功 toast。
+        app.add_dialog.open_new(&app.settings);
+        let (add_tx, add_rx) = oneshot::channel();
+        app.add_dialog.pending_add = Some(add_rx);
+        let _ = add_tx.send(Ok(TorrentId(7)));
+
+        // 设置保存成功：返回生效配置，更新 app.settings 并关闭窗口。
+        app.settings_dialog = SettingsDialogState::from_config(&app.settings);
+        let mut effective = app.settings.clone();
+        effective.listen_port = 7001;
+        effective.max_connections = 77;
+        effective.download_dir = std::path::PathBuf::from(r"C:\downloads\new");
+        let (save_tx, save_rx) = oneshot::channel();
+        app.settings_dialog.pending_save = Some(save_rx);
+        let _ = save_tx.send(Ok(effective.clone()));
+
+        let ctx = egui::Context::default();
+        render_frames(&ctx, &mut app, 1);
+
+        assert!(!app.add_dialog.open);
+        assert!(app.add_dialog.pending_add.is_none());
+        assert!(!app.settings_dialog.open);
+        assert_eq!(app.settings, effective);
+        let texts: Vec<&str> = app.toasts.iter().map(|toast| toast.text.as_str()).collect();
+        assert!(texts.contains(&strings::ADD_SUCCESS));
+        assert!(texts.contains(&strings::SETTINGS_SAVED));
+        assert!(app.toasts.iter().all(|toast| !toast.is_error));
     }
 }
