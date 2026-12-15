@@ -1,4 +1,4 @@
-//! Session：torrent 任务生命周期与下载编排（M1 单 torrent 下载）。
+//! Session：torrent 任务生命周期、队列/限速与持久化（M2）。
 
 mod choke;
 mod peer;
@@ -9,17 +9,21 @@ mod torrent;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::metainfo::TorrentMeta;
 use crate::storage::{StorageError, TorrentStorage};
+
+use self::rate::RateLimiter;
+use self::store::{Persistence, ResumeData, StoreError, RESUME_VERSION, pack_bitfield};
 
 /// 默认对外通告端口（M2 仍不监听入站连接）。
 pub const DEFAULT_LISTEN_PORT: u16 = 6881;
@@ -52,8 +56,10 @@ pub struct TorrentId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentState {
+    Queued,
     Downloading,
     Completed,
+    Paused,
     Failed,
 }
 
@@ -64,6 +70,7 @@ pub struct TorrentStatus {
     pub name: String,
     pub total_length: u64,
     pub downloaded: u64,
+    pub uploaded: u64,
     pub total_pieces: u32,
     pub completed_pieces: u32,
     pub connected_peers: usize,
@@ -79,6 +86,8 @@ pub struct SessionSnapshot {
 pub enum SessionError {
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
     #[error("unknown torrent: {0:?}")]
     UnknownTorrent(TorrentId),
     #[error("download failed: {0}")]
@@ -92,21 +101,21 @@ pub struct Session {
     next_id: AtomicU64,
 }
 
-struct SessionInner {
-    config: SessionConfig,
-    peer_id: [u8; 20],
-    statuses: Mutex<BTreeMap<TorrentId, TorrentStatus>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+struct TorrentEntry {
+    meta: TorrentMeta,
+    storage: Arc<TorrentStorage>,
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Ok(tasks) = self.inner.tasks.lock() {
-            for task in tasks.iter() {
-                task.abort();
-            }
-        }
-    }
+struct SessionInner {
+    config: Mutex<SessionConfig>,
+    peer_id: [u8; 20],
+    statuses: Mutex<BTreeMap<TorrentId, TorrentStatus>>,
+    entries: Mutex<BTreeMap<TorrentId, TorrentEntry>>,
+    tasks: Mutex<HashMap<TorrentId, JoinHandle<()>>>,
+    persistence: Option<Arc<Persistence>>,
+    download_slots: Arc<Semaphore>,
+    download_limiter: Arc<RateLimiter>,
+    upload_limiter: Arc<RateLimiter>,
 }
 
 impl SessionInner {
@@ -116,25 +125,136 @@ impl SessionInner {
         }
     }
 
-    pub(super) fn config(&self) -> &SessionConfig {
-        &self.config
+    pub(super) fn config(&self) -> SessionConfig {
+        self.config
+            .lock()
+            .map(|config| config.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn peer_id(&self) -> [u8; 20] {
         self.peer_id
+    }
+
+    pub(super) fn download_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.download_slots)
+    }
+
+    // Task 8 接入下载限速路径前暂未使用。
+    #[allow(dead_code)]
+    pub(super) fn download_limiter(&self) -> Arc<RateLimiter> {
+        Arc::clone(&self.download_limiter)
+    }
+
+    // Task 9 接入上传限速路径前暂未使用。
+    #[allow(dead_code)]
+    pub(super) fn upload_limiter(&self) -> Arc<RateLimiter> {
+        Arc::clone(&self.upload_limiter)
+    }
+
+    /// 保存当前已校验分片位图与文件元数据到 resume 文件；无持久化目录时为空操作。
+    pub(super) fn save_progress(
+        &self,
+        meta: &TorrentMeta,
+        storage: &TorrentStorage,
+        owned: &[bool],
+    ) -> Result<(), StoreError> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        let files = storage.file_stats()?;
+        let resume = ResumeData {
+            version: RESUME_VERSION,
+            info_hash: meta.info_hash.to_hex(),
+            save_path: storage.save_path().to_path_buf(),
+            owned_bitfield: pack_bitfield(owned),
+            files: files
+                .into_iter()
+                .map(|(path, length, modified)| store::ResumeFile {
+                    path,
+                    length,
+                    modified,
+                })
+                .collect(),
+        };
+        persistence.save_resume(&resume)
+    }
+
+    fn persist_torrent(&self, meta: &TorrentMeta, storage: &TorrentStorage) -> Result<(), StoreError> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        persistence.save_torrent(meta)?;
+        if persistence.load_resume(&meta.info_hash)?.is_none() {
+            let empty = vec![false; storage.piece_count() as usize];
+            self.save_progress(meta, storage, &empty)?;
+        }
+        Ok(())
+    }
+
+    fn save_config(&self) {
+        if let Some(persistence) = &self.persistence {
+            let _ = persistence.save_config(&self.config());
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            for (_, task) in tasks.drain() {
+                task.abort();
+            }
+        }
     }
 }
 
 impl Session {
     /// 在 tokio 运行时上下文中创建；`add_torrent` 会调用 `tokio::spawn`。
     pub fn new(config: SessionConfig) -> Self {
+        Self::with_persistence(config, None)
+    }
+
+    /// 从数据目录加载 config.toml 与已保存的 torrent/resume，并自动恢复任务。
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let persistence = Arc::new(Persistence::new(data_dir)?);
+        let config = match persistence.load_config()? {
+            Some(config) => config,
+            None => {
+                let config = SessionConfig::default();
+                persistence.save_config(&config)?;
+                config
+            }
+        };
+        let session = Self::with_persistence(config, Some(Arc::clone(&persistence)));
+        for meta in persistence.load_torrents()? {
+            let save_path = match persistence.load_resume(&meta.info_hash) {
+                Ok(Some(resume)) => resume.save_path,
+                Ok(None) => std::env::temp_dir(),
+                Err(err) => return Err(err.into()),
+            };
+            session.add_torrent(meta, save_path)?;
+        }
+        Ok(session)
+    }
+
+    fn with_persistence(config: SessionConfig, persistence: Option<Arc<Persistence>>) -> Self {
+        let download_slots = Arc::new(Semaphore::new(config.max_active_downloads.max(1)));
+        let download_limiter = Arc::new(RateLimiter::new(config.download_limit));
+        let upload_limiter = Arc::new(RateLimiter::new(config.upload_limit));
+        let inner = SessionInner {
+            config: Mutex::new(config),
+            peer_id: generate_peer_id(),
+            statuses: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(BTreeMap::new()),
+            tasks: Mutex::new(HashMap::new()),
+            persistence,
+            download_slots,
+            download_limiter,
+            upload_limiter,
+        };
         Self {
-            inner: Arc::new(SessionInner {
-                config,
-                peer_id: generate_peer_id(),
-                statuses: Mutex::new(BTreeMap::new()),
-                tasks: Mutex::new(Vec::new()),
-            }),
+            inner: Arc::new(inner),
             next_id: AtomicU64::new(1),
         }
     }
@@ -151,25 +271,111 @@ impl Session {
         let save_path = save_path.into();
         let storage = Arc::new(TorrentStorage::open(&meta, &save_path)?);
         let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.inner.persist_torrent(&meta, &storage)?;
         self.inner.set_status(TorrentStatus {
             id,
-            state: TorrentState::Downloading,
+            state: TorrentState::Queued,
             name: meta.name.clone(),
             total_length: meta.total_length,
             downloaded: 0,
+            uploaded: 0,
             total_pieces: storage.piece_count(),
             completed_pieces: 0,
             connected_peers: 0,
             error: None,
         });
+        if let Ok(mut entries) = self.inner.entries.lock() {
+            entries.insert(
+                id,
+                TorrentEntry {
+                    meta: meta.clone(),
+                    storage: Arc::clone(&storage),
+                },
+            );
+        }
+        self.spawn_task(id);
+        Ok(id)
+    }
+
+    fn spawn_task(&self, id: TorrentId) {
+        let task_data = self.inner.entries.lock().ok().and_then(|entries| {
+            entries
+                .get(&id)
+                .map(|entry| (entry.meta.clone(), Arc::clone(&entry.storage)))
+        });
+        let Some((meta, storage)) = task_data else {
+            return;
+        };
         let inner = Arc::clone(&self.inner);
         let handle = tokio::spawn(async move {
             torrent::run_torrent(id, meta, storage, inner).await;
         });
         if let Ok(mut tasks) = self.inner.tasks.lock() {
-            tasks.push(handle);
+            if let Some(old) = tasks.insert(id, handle) {
+                old.abort();
+            }
         }
-        Ok(id)
+    }
+
+    /// 暂停 torrent：中止任务并保留当前进度计数，不删除已保存的续传文件。
+    pub fn pause_torrent(&self, id: TorrentId) -> Result<(), SessionError> {
+        let Some(mut status) = self.status(id) else {
+            return Err(SessionError::UnknownTorrent(id));
+        };
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            if let Some(handle) = tasks.remove(&id) {
+                handle.abort();
+            }
+        }
+        if status.state != TorrentState::Paused {
+            status.state = TorrentState::Paused;
+            self.inner.set_status(status);
+        }
+        Ok(())
+    }
+
+    /// 恢复已暂停的 torrent：置为 Queued 并重新启动任务（会重新读取磁盘续传数据）。
+    pub fn resume_torrent(&self, id: TorrentId) -> Result<(), SessionError> {
+        if let Ok(entries) = self.inner.entries.lock() {
+            if !entries.contains_key(&id) {
+                return Err(SessionError::UnknownTorrent(id));
+            }
+        }
+        let Some(mut status) = self.status(id) else {
+            return Err(SessionError::UnknownTorrent(id));
+        };
+        if status.state == TorrentState::Paused {
+            status.state = TorrentState::Queued;
+            status.error = None;
+            self.inner.set_status(status);
+            self.spawn_task(id);
+        }
+        Ok(())
+    }
+
+    pub fn set_download_limit(&self, limit: Option<u64>) {
+        self.inner.download_limiter.set_limit(limit);
+        self.update_config(|config| config.download_limit = limit);
+    }
+
+    pub fn set_upload_limit(&self, limit: Option<u64>) {
+        self.inner.upload_limiter.set_limit(limit);
+        self.update_config(|config| config.upload_limit = limit);
+    }
+
+    pub fn download_limit(&self) -> Option<u64> {
+        self.inner.download_limiter.limit()
+    }
+
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.inner.upload_limiter.limit()
+    }
+
+    fn update_config(&self, update: impl FnOnce(&mut SessionConfig)) {
+        if let Ok(mut config) = self.inner.config.lock() {
+            update(&mut config);
+        }
+        self.inner.save_config();
     }
 
     pub fn status(&self, id: TorrentId) -> Option<TorrentStatus> {
@@ -206,7 +412,7 @@ impl Session {
                             status.error.unwrap_or_else(|| "unknown error".to_owned()),
                         ));
                     }
-                    TorrentState::Downloading => {}
+                    TorrentState::Queued | TorrentState::Downloading | TorrentState::Paused => {}
                 },
             }
             if tokio::time::Instant::now() >= deadline {

@@ -22,6 +22,7 @@ struct PeerState {
 
 struct Progress {
     downloaded: u64,
+    uploaded: u64,
     completed_pieces: u32,
     connected_peers: usize,
 }
@@ -40,6 +41,7 @@ fn publish_status(
         name: meta.name.clone(),
         total_length: meta.total_length,
         downloaded: progress.downloaded,
+        uploaded: progress.uploaded,
         total_pieces: meta.pieces.len() as u32,
         completed_pieces: progress.completed_pieces,
         connected_peers: progress.connected_peers,
@@ -53,7 +55,12 @@ pub(super) async fn run_torrent(
     storage: Arc<TorrentStorage>,
     shared: Arc<SessionInner>,
 ) {
+    let slots = shared.download_slots();
+    let Ok(permit) = slots.acquire_owned().await else {
+        return;
+    };
     let _ = download(id, &meta, &storage, &shared).await;
+    drop(permit);
 }
 
 async fn discover_peers(
@@ -100,6 +107,7 @@ async fn download(
 ) -> Result<(), String> {
     let zero_progress = Progress {
         downloaded: 0,
+        uploaded: 0,
         completed_pieces: 0,
         connected_peers: 0,
     };
@@ -155,6 +163,7 @@ async fn download(
         shared: Arc::clone(shared),
         progress: Progress {
             downloaded: 0,
+            uploaded: 0,
             completed_pieces: 0,
             connected_peers: peers.len(),
         },

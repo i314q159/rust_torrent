@@ -148,7 +148,7 @@ async fn dropping_session_aborts_running_tasks() {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     });
     let abort_handle = task.abort_handle();
-    session.inner.tasks.lock().unwrap().push(task);
+    session.inner.tasks.lock().unwrap().insert(TorrentId(99), task);
 
     drop(session);
 
@@ -236,4 +236,102 @@ async fn peer_worker_surfaces_interested_and_request_events() {
     assert_eq!(saw_request, Some((1, 0, 16)));
     server.await.unwrap();
     handle.task.await.unwrap();
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "rust_torrent_session_test_{tag}_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn sample_meta() -> crate::metainfo::TorrentMeta {
+    use std::collections::BTreeMap;
+
+    use crate::bencode::{Value, encode};
+
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), Value::Int(4));
+    info.insert(b"name".to_vec(), Value::Bytes(b"a.bin".to_vec()));
+    info.insert(b"piece length".to_vec(), Value::Int(16));
+    info.insert(b"pieces".to_vec(), Value::Bytes(vec![0u8; 20]));
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), Value::Dict(info));
+    crate::metainfo::TorrentMeta::from_bytes(&encode(&Value::Dict(root))).unwrap()
+}
+
+#[tokio::test]
+async fn pause_resume_state_transitions() {
+    let save_dir = temp_dir("pause_resume");
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Queued);
+    session.pause_torrent(id).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+    session.pause_torrent(id).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+    session.resume_torrent(id).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Queued);
+    assert!(matches!(
+        session.pause_torrent(TorrentId(999)),
+        Err(SessionError::UnknownTorrent(TorrentId(999)))
+    ));
+    assert!(matches!(
+        session.resume_torrent(TorrentId(999)),
+        Err(SessionError::UnknownTorrent(TorrentId(999)))
+    ));
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn open_loads_persisted_config_and_torrent() {
+    let data_dir = temp_dir("open_data");
+    let save_dir = temp_dir("open_save");
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let config = SessionConfig {
+        listen_port: 7777,
+        download_limit: Some(2048),
+        upload_limit: Some(1024),
+        max_active_downloads: 1,
+        max_active_seeds: 2,
+    };
+    persistence.save_config(&config).unwrap();
+    let meta = sample_meta();
+    persistence.save_torrent(&meta).unwrap();
+    let resume = store::ResumeData {
+        version: store::RESUME_VERSION,
+        info_hash: meta.info_hash.to_hex(),
+        save_path: save_dir.clone(),
+        owned_bitfield: store::pack_bitfield(&[false]),
+        files: Vec::new(),
+    };
+    persistence.save_resume(&resume).unwrap();
+
+    let session = Session::open(&data_dir).unwrap();
+    assert_eq!(session.download_limit(), Some(2048));
+    assert_eq!(session.upload_limit(), Some(1024));
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.torrents.len(), 1);
+    assert_eq!(snapshot.torrents[0].name, "a.bin");
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn set_limits_updates_config_and_persists_to_disk() {
+    let data_dir = temp_dir("limits_data");
+    let session = Session::open(&data_dir).unwrap();
+    session.set_download_limit(Some(1234));
+    session.set_upload_limit(Some(5678));
+    assert_eq!(session.download_limit(), Some(1234));
+    assert_eq!(session.upload_limit(), Some(5678));
+    drop(session);
+    let reloaded = Session::open(&data_dir).unwrap();
+    assert_eq!(reloaded.download_limit(), Some(1234));
+    assert_eq!(reloaded.upload_limit(), Some(5678));
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
