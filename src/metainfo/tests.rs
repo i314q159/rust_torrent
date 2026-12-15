@@ -324,3 +324,64 @@ fn rejects_invalid_torrents() {
         Err(MetainfoError::Unsupported("BitTorrent v2-only torrents"))
     );
 }
+
+#[test]
+fn parses_magnet_with_trackers_and_display_name() {
+    let uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=My%20File&tr=udp%3A%2F%2Ftracker.example%3A80&tr=http%3A%2F%2Ft2.example%2Fannounce&tr=udp%3A%2F%2Ftracker.example%3A80&ws=https%3A%2F%2Fseed.example%2Ffile";
+    let magnet = MagnetLink::parse(uri).unwrap();
+    assert_eq!(
+        magnet.info_hash.to_hex(),
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    assert_eq!(magnet.display_name.as_deref(), Some("My File"));
+    assert_eq!(
+        magnet.trackers,
+        vec![
+            "udp://tracker.example:80".to_string(),
+            "http://t2.example/announce".to_string(),
+        ]
+    );
+    assert_eq!(
+        magnet.web_seeds,
+        vec!["https://seed.example/file".to_string()]
+    );
+}
+
+#[test]
+fn parses_base32_info_hash_and_case_insensitive_scheme() {
+    let uri = "MAGNET:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let magnet = MagnetLink::parse(uri).unwrap();
+    assert_eq!(magnet.info_hash, InfoHash([0u8; 20]));
+}
+
+#[test]
+fn ignores_unrelated_xt_values_and_unknown_params() {
+    let uri = "magnet:?xt=urn:btmh:1220abcd&xt=urn:btih:0123456789abcdef0123456789abcdef01234567&foo=bar";
+    let magnet = MagnetLink::parse(uri).unwrap();
+    assert_eq!(
+        magnet.info_hash.to_hex(),
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    assert!(magnet.display_name.is_none());
+}
+
+#[test]
+fn rejects_invalid_magnet_uris() {
+    for uri in [
+        "",
+        "http://example.com",
+        "magnet:",
+        "magnet:?dn=name",
+        "magnet:?xt=urn:btih:1234",
+        "magnet:?xt=urn:btih:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ] {
+        assert!(MagnetLink::parse(uri).is_err(), "should reject {uri:?}");
+    }
+
+    let bad_base32 = format!("magnet:?xt=urn:btih:{}", "a".repeat(31) + "1");
+    assert!(MagnetLink::parse(&bad_base32).is_err());
+
+    let bad_utf8 =
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=%ff";
+    assert!(MagnetLink::parse(bad_utf8).is_err());
+}
