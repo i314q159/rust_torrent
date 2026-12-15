@@ -213,7 +213,7 @@ async fn download(
     shared: &Arc<SessionInner>,
     generation: u64,
     picker: Picker,
-    progress: Progress,
+    mut progress: Progress,
     download_permit: Option<OwnedSemaphorePermit>,
     seed_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
@@ -275,6 +275,7 @@ async fn download(
         );
     }
     drop(events_tx);
+    progress.connected_peers = peers.len();
 
     let downloader = Downloader {
         id,
@@ -487,12 +488,10 @@ impl Downloader<'_> {
                     && (block.begin as usize)
                         .checked_add(data.len())
                         .is_some_and(|end| end <= expected_len);
-                if valid {
-                    self.shared.download_limiter().acquire(data.len()).await;
-                }
                 let mut piece_ready = false;
                 if valid && self.received_blocks[piece_index].insert(block.begin) {
                     self.picker.mark_block_received(&block);
+                    self.shared.download_limiter().acquire(data.len()).await;
                     let storage = Arc::clone(&self.storage);
                     let begin = block.begin;
                     let write_result = tokio::task::spawn_blocking(move || {

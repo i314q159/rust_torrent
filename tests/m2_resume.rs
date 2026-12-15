@@ -15,6 +15,10 @@ async fn wait_until_completed_pieces(
     loop {
         let status = session.status(id).unwrap();
         if status.completed_pieces >= minimum {
+            assert_eq!(
+                status.connected_peers, 1,
+                "expected the single seeder connection to be counted: {status:?}"
+            );
             return;
         }
         if status.state == TorrentState::Failed {
