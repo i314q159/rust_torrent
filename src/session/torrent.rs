@@ -464,6 +464,8 @@ impl Downloader<'_> {
                 PeerEvent::Block { peer, block, data } => {
                     self.handle_block(peer, block, data).await?;
                 }
+                // wired in M3 Tasks 5-6: extended handshake/ut_metadata/ut_pex
+                PeerEvent::Extended { .. } => {}
             }
         }
     }

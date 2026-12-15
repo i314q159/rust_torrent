@@ -25,6 +25,9 @@ pub(super) enum PeerCommand {
     Have(u32),
     Bitfield(Vec<u8>),
     Piece { index: u32, begin: u32, data: Vec<u8> },
+    // wired in M3 Tasks 5-6: extended handshake/ut_metadata/ut_pex
+    #[allow(dead_code)]
+    Extended { id: u8, payload: Vec<u8> },
 }
 
 /// peer 任务上报给 torrent 编排器的事件。
@@ -39,6 +42,9 @@ pub(super) enum PeerEvent {
     Request { peer: u64, index: u32, begin: u32, length: u32 },
     Block { peer: u64, block: BlockId, data: Vec<u8> },
     Disconnected { peer: u64, reason: String },
+    // wired in M3 Tasks 5-6: extended handshake/ut_metadata/ut_pex
+    #[allow(dead_code)]
+    Extended { peer: u64, id: u8, payload: Vec<u8> },
 }
 
 /// 编排器持有的 peer 句柄。
@@ -160,6 +166,7 @@ async fn run_peer(
                 PeerCommand::Have(piece) => Message::Have(piece),
                 PeerCommand::Bitfield(bytes) => Message::Bitfield(bytes),
                 PeerCommand::Piece { index, begin, data } => Message::Piece { index, begin, data },
+                PeerCommand::Extended { id, payload } => Message::Extended { id, payload },
             };
             if writer.write_all(&message.encode()).await.is_err() {
                 break;
@@ -255,10 +262,10 @@ async fn handle_message(
             )
             .await?;
         }
-        Message::Cancel { .. }
-        | Message::Extended { .. }
-        | Message::Port(_)
-        | Message::Unknown { .. } => {}
+        Message::Extended { id, payload } => {
+            send_event(events_tx, PeerEvent::Extended { peer, id, payload }).await?;
+        }
+        Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {}
         Message::Have(piece) => {
             send_event(events_tx, PeerEvent::Have { peer, piece }).await?;
         }

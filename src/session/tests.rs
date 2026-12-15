@@ -517,3 +517,75 @@ fn encode_bitfield_matches_wire_order() {
         vec![0b1010_0000, 0b0100_0000]
     );
 }
+
+#[tokio::test]
+async fn peer_worker_exchanges_extended_messages() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let info_hash = [0x77u8; 20];
+    let our_peer_id = [0x88u8; 20];
+    let remote_peer_id = [0x99u8; 20];
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut hs = [0u8; 68];
+        socket.read_exact(&mut hs).await.unwrap();
+        socket
+            .write_all(&Handshake::new(info_hash, remote_peer_id).encode())
+            .await
+            .unwrap();
+        let mut interested = [0u8; 5];
+        socket.read_exact(&mut interested).await.unwrap();
+        socket
+            .write_all(
+                &Message::Extended {
+                    id: 0,
+                    payload: b"d1:md11:ut_metadatai3eee".to_vec(),
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let mut len_buf = [0u8; 4];
+        socket.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        socket.read_exact(&mut body).await.unwrap();
+        let message = Message::decode(&body).unwrap();
+        assert_eq!(
+            message,
+            Message::Extended {
+                id: 0,
+                payload: vec![1, 2, 3],
+            }
+        );
+    });
+
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let handle = peer::spawn_peer(5, addr, info_hash, our_peer_id, 2, events_tx);
+    handle
+        .ctrl_tx
+        .send(peer::PeerCommand::Extended {
+            id: 0,
+            payload: vec![1, 2, 3],
+        })
+        .unwrap();
+
+    let mut got_extended = false;
+    for _ in 0..4 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let PeerEvent::Extended { peer, id, payload } = event {
+            assert_eq!(peer, 5);
+            assert_eq!(id, 0);
+            assert_eq!(payload, b"d1:md11:ut_metadatai3eee");
+            got_extended = true;
+            break;
+        }
+    }
+    assert!(got_extended);
+    server.await.unwrap();
+    handle.task.abort();
+}
+
