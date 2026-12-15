@@ -152,10 +152,10 @@ pub const ADD_NO_FILES: &str = "此种子不包含文件";
 pub const ADD_SAVE_PATH_LABEL: &str = "保存路径";
 pub const DIALOG_BROWSE: &str = "浏览…";
 pub const ADD_START_NOW: &str = "立即开始";
-pub const ADD_SUCCESS: &str = "已添加任务";
 pub const ADD_SUBMITTING: &str = "正在添加…";
 pub const ADD_SAVE_PATH_REQUIRED: &str = "请填写保存路径";
 pub const ADD_SOURCE_REQUIRED: &str = "请输入磁力链接或 HTTP(S) URL，或选择 .torrent 文件";
+pub const ADD_SOURCE_INVALID: &str = "请输入有效的磁力链接或 http(s) URL";
 pub const ADD_INSPECT_IN_PROGRESS: &str = "正在检视 .torrent 文件，请稍候";
 
 // ---- 设置对话框 ----

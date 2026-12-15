@@ -90,6 +90,8 @@ impl Default for AddDialogState {
 }
 
 impl AddDialogState {
+    /// 重置表单字段；保留在途的 `pending_add` / `pending_inspect` 回执，
+    /// 窗口关闭后仍由 `show_add_dialog` 继续轮询。
     fn reset_fields(&mut self) {
         self.text_source.clear();
         self.selected_file = None;
@@ -99,13 +101,11 @@ impl AddDialogState {
         self.save_path.clear();
         self.start_now = true;
         self.error = None;
-        self.pending_add = None;
-        self.pending_inspect = None;
-        self.pending_inspect_path = None;
         self.pending_inspect_request = None;
     }
 
-    /// 关闭并重置状态；重建内部文件对话框以关闭可能仍显示的文件/目录选择窗口。
+    /// 关闭并重置表单；重建内部文件对话框以关闭可能仍显示的文件/目录选择窗口。
+    /// 不丢弃在途回执，避免关闭窗口后丢失添加/检视结果（失败仍会以 toast 反馈）。
     fn reset_after_close(&mut self) {
         self.open = false;
         self.reset_fields();
@@ -113,8 +113,12 @@ impl AddDialogState {
         self.dir_dialog = FileDialog::new();
     }
 
-    /// 打开添加对话框：重置全部字段，保存路径取当前生效下载目录，默认立即开始。
+    /// 打开添加对话框：重置全部字段并丢弃上一次遗留的在途回执，
+    /// 保存路径取当前生效下载目录，默认立即开始。
     pub fn open_new(&mut self, settings: &SessionConfig) {
+        self.pending_add = None;
+        self.pending_inspect = None;
+        self.pending_inspect_path = None;
         self.reset_fields();
         self.open = true;
         let initial_dir = format::effective_download_dir(settings);
@@ -195,9 +199,13 @@ pub fn parse_kib_limit(text: &str) -> Result<Option<u64>, String> {
     if trimmed.is_empty() || trimmed == "0" {
         return Ok(None);
     }
-    let kib: u64 = trimmed
-        .parse()
-        .map_err(|_| strings::INVALID_NON_NEGATIVE_INT.to_owned())?;
+    let kib: u64 = trimmed.parse().map_err(|err: std::num::ParseIntError| {
+        if matches!(err.kind(), std::num::IntErrorKind::PosOverflow) {
+            strings::NUMBER_TOO_LARGE.to_owned()
+        } else {
+            strings::INVALID_NON_NEGATIVE_INT.to_owned()
+        }
+    })?;
     if kib == 0 {
         return Ok(None);
     }
@@ -233,7 +241,7 @@ fn begin_inspect(state: &mut AddDialogState, client: &SessionClient, path: PathB
     }
 }
 
-fn poll_inspect(state: &mut AddDialogState) {
+fn poll_inspect(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
     let Some(mut receiver) = state.pending_inspect.take() else {
         return;
     };
@@ -247,7 +255,8 @@ fn poll_inspect(state: &mut AddDialogState) {
             let Some(path) = path else {
                 return;
             };
-            if state.selected_file.as_ref() != Some(&path) {
+            // 窗口已关闭或用户已切换文件：丢弃过期的检视结果。
+            if !state.open || state.selected_file.as_ref() != Some(&path) {
                 return;
             }
             state.file_checks = vec![true; inspection.files.len()];
@@ -257,13 +266,26 @@ fn poll_inspect(state: &mut AddDialogState) {
         }
         Ok(Err(err)) => {
             clear_inspection(state);
-            state.error = Some(strings::inspect_failed(&err.to_string()));
+            let message = strings::inspect_failed(&err.to_string());
+            state.error = Some(message.clone());
+            // 窗口关闭时内联错误不可见，改为通知（toast）反馈。
+            if !state.open {
+                notices.push(UiNotice {
+                    text: message,
+                    is_error: true,
+                });
+            }
         }
         Err(TryRecvError::Closed) => {
             clear_inspection(state);
-            state.error = Some(strings::command_failed(
-                &SessionError::ChannelClosed.to_string(),
-            ));
+            let message = strings::command_failed(&SessionError::ChannelClosed.to_string());
+            state.error = Some(message.clone());
+            if !state.open {
+                notices.push(UiNotice {
+                    text: message,
+                    is_error: true,
+                });
+            }
         }
     }
 }
@@ -274,13 +296,9 @@ fn poll_add(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
     };
     match receiver.try_recv() {
         Err(TryRecvError::Empty) => state.pending_add = Some(receiver),
-        Ok(Ok(_id)) => {
-            state.reset_after_close();
-            notices.push(UiNotice {
-                text: strings::ADD_SUCCESS.to_owned(),
-                is_error: false,
-            });
-        }
+        // 添加成功：关闭并重置表单；成功反馈统一由会话的 TorrentAdded 事件 toast 提供，
+        // 这里不再重复推送对话框通知。窗口关闭后才到达的成功回执也按此处理。
+        Ok(Ok(_id)) => state.reset_after_close(),
         Ok(Err(err)) => {
             let message = strings::add_failed(&err.to_string());
             state.error = Some(message.clone());
@@ -300,68 +318,104 @@ fn poll_add(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
     }
 }
 
+/// 添加任务提交意图：来源（文件/磁力/URL）与已确定的选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddRequest {
+    pub source: AddTorrentSource,
+    pub options: AddTorrentOptions,
+}
+
+/// 由添加对话框状态构造提交意图并完成全部校验（不发送命令，便于单元测试）。
+///
+/// - 保存路径去空白后不能为空；
+/// - 已检视完成的文件优先走文件模式：`file_priorities = priorities_from_checks(file_checks)`；
+/// - 否则要求文本源非空并解析为磁力链接或 http(s) URL，文件优先级为空向量；
+/// - `start_paused = !start_now`；
+/// - 检视仍在进行时阻止提交。
+pub fn build_add_request(state: &AddDialogState) -> Result<AddRequest, String> {
+    let save_text = state.save_path.trim();
+    if save_text.is_empty() {
+        return Err(strings::ADD_SAVE_PATH_REQUIRED.to_owned());
+    }
+    let options = |file_priorities: Vec<FilePriority>| AddTorrentOptions {
+        save_path: PathBuf::from(save_text),
+        file_priorities,
+        start_paused: !state.start_now,
+    };
+    if let Some(path) = state.inspected_file().cloned() {
+        let priorities = priorities_from_checks(&state.file_checks);
+        return Ok(AddRequest {
+            source: AddTorrentSource::File(path),
+            options: options(priorities),
+        });
+    }
+    if state.pending_inspect.is_some() {
+        return Err(strings::ADD_INSPECT_IN_PROGRESS.to_owned());
+    }
+    let trimmed = state.text_source.trim();
+    if trimmed.is_empty() {
+        return Err(strings::ADD_SOURCE_REQUIRED.to_owned());
+    }
+    match parse_add_source(trimmed) {
+        Ok(source) => Ok(AddRequest {
+            source,
+            options: options(Vec::new()),
+        }),
+        Err(detail) => {
+            if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+                // 磁力链接保留解析器给出的具体原因（已带中文前缀）。
+                Err(strings::add_source_invalid(&detail))
+            } else {
+                // 非磁力/HTTP(S) 输入：session 的解析提示为英文，这里使用本地化固定文案。
+                Err(strings::ADD_SOURCE_INVALID.to_owned())
+            }
+        }
+    }
+}
+
 fn submit_add(state: &mut AddDialogState, client: &SessionClient) {
     state.error = None;
     if state.pending_add.is_some() {
         return;
     }
-    let save_text = state.save_path.trim();
-    if save_text.is_empty() {
-        state.error = Some(strings::ADD_SAVE_PATH_REQUIRED.to_owned());
-        return;
-    }
-    let mut options = AddTorrentOptions {
-        save_path: PathBuf::from(save_text),
-        file_priorities: Vec::new(),
-        start_paused: !state.start_now,
-    };
-    let result = if let Some(path) = state.inspected_file().cloned() {
-        options.file_priorities = priorities_from_checks(&state.file_checks);
-        client.add_torrent_file(path, options)
-    } else {
-        if state.pending_inspect.is_some() {
-            state.error = Some(strings::ADD_INSPECT_IN_PROGRESS.to_owned());
-            return;
-        }
-        if state.text_source.trim().is_empty() {
-            state.error = Some(strings::ADD_SOURCE_REQUIRED.to_owned());
-            return;
-        }
-        match parse_add_source(&state.text_source) {
-            Ok(AddTorrentSource::Magnet(magnet)) => client.add_magnet(magnet, options),
-            Ok(AddTorrentSource::Url(url)) => client.add_torrent_url(url, options),
-            Ok(AddTorrentSource::File(path)) => client.add_torrent_file(path, options),
-            Err(message) => {
-                state.error = Some(strings::add_source_invalid(&message));
-                return;
+    match build_add_request(state) {
+        Ok(request) => {
+            let result = match request.source {
+                AddTorrentSource::Magnet(magnet) => client.add_magnet(magnet, request.options),
+                AddTorrentSource::Url(url) => client.add_torrent_url(url, request.options),
+                AddTorrentSource::File(path) => client.add_torrent_file(path, request.options),
+            };
+            match result {
+                Ok(receiver) => {
+                    state.pending_add = Some(receiver);
+                    state.error = None;
+                }
+                Err(err) => {
+                    state.error = Some(strings::command_failed(&err.to_string()));
+                }
             }
         }
-    };
-    match result {
-        Ok(receiver) => {
-            state.pending_add = Some(receiver);
-            state.error = None;
-        }
-        Err(err) => {
-            state.error = Some(strings::command_failed(&err.to_string()));
+        Err(message) => {
+            state.error = Some(message);
         }
     }
 }
 
-/// 渲染添加任务对话框并推进其异步检视/添加命令；每帧调用（窗口关闭时为空操作）。
+/// 渲染添加任务对话框并推进其异步检视/添加命令；每帧调用。
+///
+/// 窗口关闭后仍继续轮询在途的 `pending_add` / `pending_inspect` 回执（关闭窗口不取消
+/// 会话侧命令）：失败通过 `notices` 以 toast 反馈，检视结果在关闭状态下丢弃，
+/// 添加成功由会话 `TorrentAdded` 事件 toast 反馈并静默关闭。
 pub fn show_add_dialog(
     ctx: &egui::Context,
     state: &mut AddDialogState,
     client: &SessionClient,
     notices: &mut Vec<UiNotice>,
 ) {
-    if !state.open {
-        return;
-    }
     if let Some(path) = state.pending_inspect_request.take() {
         begin_inspect(state, client, path);
     }
-    poll_inspect(state);
+    poll_inspect(state, notices);
     poll_add(state, notices);
     if !state.open {
         return;
@@ -542,6 +596,11 @@ pub struct SettingsDraft {
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub start_minimized: bool,
+    /// 原始限速值与对应显示文本：文本未修改时保留精确字节/秒，避免 KiB 取整截断。
+    original_download_limit: Option<u64>,
+    original_upload_limit: Option<u64>,
+    original_download_limit_text: String,
+    original_upload_limit_text: String,
 }
 
 fn limit_to_kib_text(limit: Option<u64>) -> String {
@@ -557,19 +616,25 @@ impl SettingsDraft {
         } else {
             config.download_dir.clone()
         };
+        let download_limit_kib = limit_to_kib_text(config.download_limit);
+        let upload_limit_kib = limit_to_kib_text(config.upload_limit);
         Self {
             listen_port: config.listen_port.to_string(),
             max_connections: config.max_connections.to_string(),
             max_active_downloads: config.max_active_downloads.to_string(),
             max_active_seeds: config.max_active_seeds.to_string(),
-            download_limit_kib: limit_to_kib_text(config.download_limit),
-            upload_limit_kib: limit_to_kib_text(config.upload_limit),
+            download_limit_kib: download_limit_kib.clone(),
+            upload_limit_kib: upload_limit_kib.clone(),
             download_dir: download_dir.display().to_string(),
             pex_enabled: config.pex_enabled,
             dht_enabled: config.dht_enabled,
             minimize_to_tray: config.minimize_to_tray,
             close_to_tray: config.close_to_tray,
             start_minimized: config.start_minimized,
+            original_download_limit: config.download_limit,
+            original_upload_limit: config.upload_limit,
+            original_download_limit_text: download_limit_kib,
+            original_upload_limit_text: upload_limit_kib,
         }
     }
 
@@ -589,10 +654,22 @@ impl SettingsDraft {
             parse_usize_in_range(&self.max_active_seeds, 1, 1024).map_err(|err| {
                 strings::settings_field_error(strings::SETTINGS_MAX_ACTIVE_SEEDS, &err)
             })?;
-        let download_limit = parse_kib_limit(&self.download_limit_kib)
-            .map_err(|err| strings::settings_field_error(strings::SETTINGS_DOWNLOAD_LIMIT, &err))?;
-        let upload_limit = parse_kib_limit(&self.upload_limit_kib)
-            .map_err(|err| strings::settings_field_error(strings::SETTINGS_UPLOAD_LIMIT, &err))?;
+        // 文本未修改（忽略首尾空白）时沿用原始精确值，避免非 1024 整数倍限速被 KiB 取整截断。
+        let download_limit = if self.download_limit_kib.trim() == self.original_download_limit_text
+        {
+            self.original_download_limit
+        } else {
+            parse_kib_limit(&self.download_limit_kib).map_err(|err| {
+                strings::settings_field_error(strings::SETTINGS_DOWNLOAD_LIMIT, &err)
+            })?
+        };
+        let upload_limit = if self.upload_limit_kib.trim() == self.original_upload_limit_text {
+            self.original_upload_limit
+        } else {
+            parse_kib_limit(&self.upload_limit_kib).map_err(|err| {
+                strings::settings_field_error(strings::SETTINGS_UPLOAD_LIMIT, &err)
+            })?
+        };
         let download_dir = self.download_dir.trim();
         if download_dir.is_empty() {
             return Err(strings::SETTINGS_ERR_DOWNLOAD_DIR.to_owned());
@@ -625,28 +702,43 @@ pub struct SettingsDialogState {
     pub(crate) dir_dialog: FileDialog,
 }
 
+/// 以草稿中的下载目录作为目录选择器的初始目录（空白时不覆盖 crate 默认值）。
+fn seed_dir_dialog(dir_dialog: &mut FileDialog, download_dir: &str) {
+    let dir = download_dir.trim();
+    if !dir.is_empty() {
+        dir_dialog.config_mut().initial_directory = PathBuf::from(dir);
+    }
+}
+
 impl Default for SettingsDialogState {
     fn default() -> Self {
-        Self {
-            open: false,
-            draft: SettingsDraft::from_config(&SessionConfig::default()),
-            error: None,
-            pending_save: None,
-            dir_dialog: FileDialog::new(),
-        }
+        let mut state = Self::from_config(&SessionConfig::default());
+        state.open = false;
+        state
     }
 }
 
 impl SettingsDialogState {
-    /// 以当前配置重建草稿并打开设置对话框。
+    /// 以当前配置重建草稿、从草稿下载目录初始化目录选择器并打开设置对话框。
     pub fn from_config(config: &SessionConfig) -> Self {
+        let draft = SettingsDraft::from_config(config);
+        let mut dir_dialog = FileDialog::new();
+        seed_dir_dialog(&mut dir_dialog, &draft.download_dir);
         Self {
             open: true,
-            draft: SettingsDraft::from_config(config),
+            draft,
             error: None,
             pending_save: None,
-            dir_dialog: FileDialog::new(),
+            dir_dialog,
         }
+    }
+
+    /// 重新打开设置窗口：以当前配置重建草稿与目录选择器，但保留在途保存回执，
+    /// 避免保存后立即重开窗口时丢弃回执、导致会话已生效而界面配置滞后。
+    pub fn reopen(&mut self, config: &SessionConfig) {
+        let pending_save = self.pending_save.take();
+        *self = Self::from_config(config);
+        self.pending_save = pending_save;
     }
 }
 
@@ -686,6 +778,7 @@ fn show_settings_sections(
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut draft.download_dir).desired_width(380.0));
         if ui.button(strings::DIALOG_BROWSE).clicked() {
+            seed_dir_dialog(dir_dialog, &draft.download_dir);
             dir_dialog.pick_directory();
         }
     });
@@ -722,6 +815,38 @@ fn show_settings_sections(
         strings::SETTINGS_MINIMIZE_TO_TRAY,
     );
     ui.checkbox(&mut draft.close_to_tray, strings::SETTINGS_CLOSE_TO_TRAY);
+}
+
+/// 校验草稿并提交保存；校验或发送失败同时写入内联错误与通知（toast）。
+fn submit_settings(
+    state: &mut SettingsDialogState,
+    client: &SessionClient,
+    settings: &SessionConfig,
+    notices: &mut Vec<UiNotice>,
+) {
+    match state.draft.to_config(settings) {
+        Ok(config) => match client.update_config(config) {
+            Ok(receiver) => {
+                state.pending_save = Some(receiver);
+                state.error = None;
+            }
+            Err(err) => {
+                let message = strings::command_failed(&err.to_string());
+                state.error = Some(message.clone());
+                notices.push(UiNotice {
+                    text: message,
+                    is_error: true,
+                });
+            }
+        },
+        Err(message) => {
+            state.error = Some(message.clone());
+            notices.push(UiNotice {
+                text: message,
+                is_error: true,
+            });
+        }
+    }
 }
 
 /// 渲染设置对话框并推进保存命令。
@@ -831,20 +956,7 @@ pub fn show_settings_dialog(
         return None;
     }
     if save_clicked {
-        match state.draft.to_config(settings) {
-            Ok(config) => match client.update_config(config) {
-                Ok(receiver) => {
-                    state.pending_save = Some(receiver);
-                    state.error = None;
-                }
-                Err(err) => {
-                    state.error = Some(strings::command_failed(&err.to_string()));
-                }
-            },
-            Err(message) => {
-                state.error = Some(message);
-            }
-        }
+        submit_settings(state, client, settings, notices);
     }
 
     state.dir_dialog.update(ctx);
@@ -900,13 +1012,19 @@ pub fn show_delete_confirm(
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button(strings::DELETE_CONFIRM_BUTTON).clicked() {
+            let confirm = ui.button(strings::DELETE_CONFIRM_BUTTON);
+            #[cfg(test)]
+            probe::record_confirm(confirm.rect);
+            if confirm.clicked() {
                 outcome = Some(DeleteConfirmOutcome::Confirm {
                     ids: state.ids.clone(),
                     delete_files: state.delete_files,
                 });
             }
-            if ui.button(strings::DIALOG_CANCEL).clicked() {
+            let cancel = ui.button(strings::DIALOG_CANCEL);
+            #[cfg(test)]
+            probe::record_cancel(cancel.rect);
+            if cancel.clicked() {
                 outcome = Some(DeleteConfirmOutcome::Cancel);
             }
         });
@@ -917,11 +1035,78 @@ pub fn show_delete_confirm(
     outcome
 }
 
+/// 测试专用几何探针：记录删除确认框“删除/取消”按钮矩形，供无头点击测试定位。
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::RefCell;
+
+    use eframe::egui::Rect;
+
+    thread_local! {
+        static RECTS: RefCell<(Option<Rect>, Option<Rect>)> = const { RefCell::new((None, None)) };
+    }
+
+    pub(crate) fn reset() {
+        RECTS.with(|rects| *rects.borrow_mut() = (None, None));
+    }
+
+    pub(crate) fn record_confirm(rect: Rect) {
+        RECTS.with(|rects| rects.borrow_mut().0 = Some(rect));
+    }
+
+    pub(crate) fn record_cancel(rect: Rect) {
+        RECTS.with(|rects| rects.borrow_mut().1 = Some(rect));
+    }
+
+    /// 取出最近一帧记录的（确认按钮, 取消按钮）矩形。
+    pub(crate) fn take() -> Option<(Rect, Rect)> {
+        RECTS.with(|rects| {
+            let mut guard = rects.borrow_mut();
+            match (guard.0.take(), guard.1.take()) {
+                (Some(confirm), Some(cancel)) => Some((confirm, cancel)),
+                _ => None,
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{FilePriority, SessionConfig};
+    use crate::session::{FilePreview, FilePriority, Session, SessionConfig};
     use std::path::PathBuf;
+
+    fn test_client() -> (tokio::runtime::Runtime, SessionClient) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let client = {
+            let _enter = runtime.enter();
+            SessionClient::spawn(Session::new(SessionConfig::default()))
+        };
+        (runtime, client)
+    }
+
+    fn inspection_fixture() -> TorrentInspection {
+        TorrentInspection {
+            name: "sample".to_owned(),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            total_length: 300,
+            piece_length: 16384,
+            files: vec![
+                FilePreview {
+                    path: "a.bin".to_owned(),
+                    length: 100,
+                },
+                FilePreview {
+                    path: "b.bin".to_owned(),
+                    length: 200,
+                },
+            ],
+            trackers: Vec::new(),
+        }
+    }
 
     fn sample_config() -> SessionConfig {
         SessionConfig {
@@ -1157,5 +1342,431 @@ mod tests {
         assert!(!strings::SETTINGS_DHT_NOTE.is_empty());
         assert!(strings::SETTINGS_DHT_NOTE.contains("DHT"));
         assert!(strings::SETTINGS_DHT_NOTE.contains("后续里程碑"));
+    }
+
+    #[test]
+    fn parse_kib_limit_reports_overflow_and_non_numeric_with_distinct_messages() {
+        // 超过 u64::MAX 的数字：PosOverflow → 数值过大。
+        assert_eq!(
+            parse_kib_limit("18446744073709551616"),
+            Err(strings::NUMBER_TOO_LARGE.to_owned())
+        );
+        assert_eq!(
+            parse_kib_limit("99999999999999999999999999999999999999"),
+            Err(strings::NUMBER_TOO_LARGE.to_owned())
+        );
+        // 乘法溢出（u64::MAX KiB）同样提示数值过大。
+        assert_eq!(
+            parse_kib_limit("18446744073709551615"),
+            Err(strings::NUMBER_TOO_LARGE.to_owned())
+        );
+        // 负数与非数字仍提示非负整数。
+        assert_eq!(
+            parse_kib_limit("-1"),
+            Err(strings::INVALID_NON_NEGATIVE_INT.to_owned())
+        );
+        assert_eq!(
+            parse_kib_limit("abc"),
+            Err(strings::INVALID_NON_NEGATIVE_INT.to_owned())
+        );
+    }
+
+    #[test]
+    fn settings_draft_preserves_exact_non_kib_multiple_limits_when_unchanged() {
+        let mut config = sample_config();
+        config.download_limit = Some(500);
+        config.upload_limit = Some(1536);
+        let draft = SettingsDraft::from_config(&config);
+        assert_eq!(draft.download_limit_kib, "0");
+        assert_eq!(draft.upload_limit_kib, "1");
+
+        // 未修改限速字段而保存其他设置：保留精确字节/秒，不截断。
+        let mut edited = draft.clone();
+        edited.listen_port = "7000".to_owned();
+        let saved = edited.to_config(&config).expect("valid draft");
+        assert_eq!(saved.listen_port, 7000);
+        assert_eq!(saved.download_limit, Some(500));
+        assert_eq!(saved.upload_limit, Some(1536));
+
+        // 仅首尾空白变化仍视为未修改。
+        let mut spaced = draft.clone();
+        spaced.download_limit_kib = " 0 ".to_owned();
+        let saved = spaced.to_config(&config).expect("valid draft");
+        assert_eq!(saved.download_limit, Some(500));
+
+        // 修改后的字段按 KiB/s 重新解析。
+        let mut changed = draft.clone();
+        changed.download_limit_kib = "2".to_owned();
+        changed.upload_limit_kib = "0".to_owned();
+        let saved = changed.to_config(&config).expect("valid draft");
+        assert_eq!(saved.download_limit, Some(2048));
+        assert_eq!(saved.upload_limit, None);
+
+        // 原始 None 在不修改时保持 None。
+        let mut unlimited = sample_config();
+        unlimited.download_limit = None;
+        unlimited.upload_limit = None;
+        let draft = SettingsDraft::from_config(&unlimited);
+        let mut edited = draft.clone();
+        edited.max_connections = "90".to_owned();
+        let saved = edited.to_config(&unlimited).expect("valid draft");
+        assert_eq!(saved.download_limit, None);
+        assert_eq!(saved.upload_limit, None);
+    }
+
+    #[test]
+    fn settings_dialog_seeds_dir_picker_and_reopen_preserves_pending_save() {
+        let config = sample_config();
+        let mut state = SettingsDialogState::from_config(&config);
+        assert_eq!(
+            state.dir_dialog.config_mut().initial_directory,
+            PathBuf::from(r"C:\downloads\rt")
+        );
+
+        let (tx, rx) = oneshot::channel();
+        state.pending_save = Some(rx);
+        state.draft.listen_port = "1234".to_owned();
+        state.error = Some("stale".to_owned());
+
+        let mut reopened_config = config.clone();
+        reopened_config.download_dir = PathBuf::from(r"C:\downloads\other");
+        state.reopen(&reopened_config);
+        assert!(state.open);
+        assert!(state.pending_save.is_some());
+        assert!(state.error.is_none());
+        assert_eq!(state.draft.listen_port, "6889");
+        assert_eq!(
+            state.dir_dialog.config_mut().initial_directory,
+            PathBuf::from(r"C:\downloads\other")
+        );
+        // 在途回执的发送端未被丢弃，仍可送达。
+        assert!(tx.send(Ok(reopened_config)).is_ok());
+    }
+
+    #[test]
+    fn submit_settings_validation_error_is_inline_and_noticed() {
+        let (_runtime, client) = test_client();
+        let config = sample_config();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.draft.listen_port = "0".to_owned();
+        let mut notices = Vec::new();
+        submit_settings(&mut state, &client, &config, &mut notices);
+        assert!(state.pending_save.is_none());
+        let error = state.error.as_ref().expect("inline error");
+        assert!(error.contains("监听端口"));
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].is_error);
+        assert_eq!(&notices[0].text, error);
+    }
+
+    #[test]
+    fn build_add_request_file_mode_uses_checks_and_start_paused() {
+        let mut settings = SessionConfig::default();
+        settings.download_dir = PathBuf::from(r"C:\dl");
+        let mut state = AddDialogState::default();
+        state.open_new(&settings);
+        let path = PathBuf::from(r"C:\torrents\a.torrent");
+        state.selected_file = Some(path.clone());
+        state.inspection = Some(inspection_fixture());
+        state.inspection_path = Some(path.clone());
+        state.file_checks = vec![false, true];
+        state.text_source = "https://ignored.example/x.torrent".to_owned();
+        state.save_path = "  C:\\downloads\\out  ".to_owned();
+        state.start_now = false;
+
+        let request = build_add_request(&state).expect("valid file request");
+        assert_eq!(request.source, AddTorrentSource::File(path));
+        assert_eq!(
+            request.options,
+            AddTorrentOptions {
+                save_path: PathBuf::from(r"C:\downloads\out"),
+                file_priorities: vec![FilePriority::Skip, FilePriority::Normal],
+                start_paused: true,
+            }
+        );
+
+        // 全部勾选时全部为 Normal；勾选“立即开始”时 start_paused = false。
+        state.file_checks = vec![true, true];
+        state.start_now = true;
+        let request = build_add_request(&state).expect("valid file request");
+        assert_eq!(
+            request.options.file_priorities,
+            vec![FilePriority::Normal, FilePriority::Normal]
+        );
+        assert!(!request.options.start_paused);
+    }
+
+    #[test]
+    fn build_add_request_text_mode_routes_magnet_and_url_with_empty_priorities() {
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+        state.start_now = true;
+        state.text_source = "  https://example.com/a.torrent  ".to_owned();
+        let request = build_add_request(&state).expect("url request");
+        assert_eq!(
+            request.source,
+            AddTorrentSource::Url("https://example.com/a.torrent".to_owned())
+        );
+        assert!(request.options.file_priorities.is_empty());
+        assert!(!request.options.start_paused);
+        assert_eq!(request.options.save_path, PathBuf::from(r"C:\downloads"));
+
+        state.text_source =
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned();
+        state.start_now = false;
+        let request = build_add_request(&state).expect("magnet request");
+        assert!(matches!(request.source, AddTorrentSource::Magnet(_)));
+        assert!(request.options.file_priorities.is_empty());
+        assert!(request.options.start_paused);
+    }
+
+    #[test]
+    fn build_add_request_validates_save_path_source_and_pending_inspect() {
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+
+        // 保存路径为空。
+        state.save_path = "   ".to_owned();
+        state.text_source = "https://example.com/a.torrent".to_owned();
+        assert_eq!(
+            build_add_request(&state),
+            Err(strings::ADD_SAVE_PATH_REQUIRED.to_owned())
+        );
+
+        // 文本源为空。
+        state.save_path = r"C:\downloads".to_owned();
+        state.text_source = "   ".to_owned();
+        assert_eq!(
+            build_add_request(&state),
+            Err(strings::ADD_SOURCE_REQUIRED.to_owned())
+        );
+
+        // 检视进行中阻止提交。
+        state.text_source = "https://example.com/a.torrent".to_owned();
+        let (_tx, rx) = oneshot::channel();
+        state.pending_inspect = Some(rx);
+        assert_eq!(
+            build_add_request(&state),
+            Err(strings::ADD_INSPECT_IN_PROGRESS.to_owned())
+        );
+        state.pending_inspect = None;
+
+        // 非磁力/HTTP(S) 输入：本地化固定文案，不泄露 session 英文提示。
+        state.text_source = "ftp://example.com/a.torrent".to_owned();
+        let err = build_add_request(&state).expect_err("invalid source");
+        assert_eq!(err, strings::ADD_SOURCE_INVALID);
+        assert!(!err.contains("source must be"));
+        assert!(err.contains("磁力链接"));
+
+        // 畸形磁力链接：保留解析细节（仍带中文前缀）。
+        state.text_source = "magnet:?xt=urn:btih:not-a-valid-hash".to_owned();
+        let err = build_add_request(&state).expect_err("invalid magnet");
+        assert!(err.starts_with("无效的添加来源: "));
+        assert_ne!(err, strings::ADD_SOURCE_INVALID);
+    }
+
+    #[test]
+    fn submit_add_queues_command_or_records_validation_error() {
+        let (_runtime, client) = test_client();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+        state.text_source = "https://127.0.0.1:1/a.torrent".to_owned();
+        submit_add(&mut state, &client);
+        assert!(state.pending_add.is_some());
+        assert!(state.error.is_none());
+
+        let mut invalid = AddDialogState::default();
+        invalid.open_new(&SessionConfig::default());
+        invalid.save_path = r"C:\downloads".to_owned();
+        invalid.text_source = "not a source".to_owned();
+        submit_add(&mut invalid, &client);
+        assert!(invalid.pending_add.is_none());
+        assert_eq!(invalid.error.as_deref(), Some(strings::ADD_SOURCE_INVALID));
+    }
+
+    #[test]
+    fn closed_add_dialog_keeps_polling_pending_receipts_and_surfaces_errors() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+
+        // 关闭窗口（X / 取消）只重置表单，不丢弃在途的 pending_add / pending_inspect。
+        let (add_tx, add_rx) = oneshot::channel();
+        let (inspect_tx, inspect_rx) = oneshot::channel();
+        state.pending_add = Some(add_rx);
+        state.pending_inspect = Some(inspect_rx);
+        state.pending_inspect_path = Some(PathBuf::from(r"C:\torrents\a.torrent"));
+        state.selected_file = Some(PathBuf::from(r"C:\torrents\a.torrent"));
+        state.reset_after_close();
+        assert!(!state.open);
+        assert!(state.pending_add.is_some());
+        assert!(state.pending_inspect.is_some());
+        assert!(state.selected_file.is_none());
+
+        // 回执未就绪：保持轮询。
+        let mut notices = Vec::new();
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.pending_add.is_some());
+        assert!(state.pending_inspect.is_some());
+        assert!(notices.is_empty());
+
+        // 窗口关闭后检视/添加失败：错误通过通知（toast）返回。
+        let _ = inspect_tx.send(Err(SessionError::InvalidTorrent("bad torrent".to_owned())));
+        let _ = add_tx.send(Err(SessionError::DuplicateTorrent("dup".to_owned())));
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.pending_add.is_none());
+        assert!(state.pending_inspect.is_none());
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().all(|notice| notice.is_error));
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.text.contains("读取种子失败"))
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.text.contains("添加任务失败"))
+        );
+        assert!(!state.open);
+
+        // 关闭状态下检视成功：结果丢弃，不产生错误通知。
+        let (ok_inspect_tx, ok_inspect_rx) = oneshot::channel();
+        state.pending_inspect = Some(ok_inspect_rx);
+        state.pending_inspect_path = Some(PathBuf::from(r"C:\torrents\a.torrent"));
+        let _ = ok_inspect_tx.send(Ok(inspection_fixture()));
+        let mut notices = Vec::new();
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.pending_inspect.is_none());
+        assert!(state.inspection.is_none());
+        assert!(notices.is_empty());
+
+        // 再次打开会丢弃遗留回执。
+        let (_left_tx, left_rx) = oneshot::channel();
+        state.pending_add = Some(left_rx);
+        state.open_new(&SessionConfig::default());
+        assert!(state.pending_add.is_none());
+
+        // 关闭状态下到达的成功添加回执：静默关闭，不重复推送成功通知
+        // （成功反馈统一由会话 TorrentAdded 事件 toast 提供）。
+        let (ok_tx, ok_rx) = oneshot::channel();
+        state.pending_add = Some(ok_rx);
+        state.reset_after_close();
+        let mut notices = Vec::new();
+        let _ = ok_tx.send(Ok(TorrentId(5)));
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.pending_add.is_none());
+        assert!(!state.open);
+        assert!(notices.is_empty());
+    }
+
+    fn run_modal_frame(
+        ctx: &egui::Context,
+        state: &mut DeleteConfirmState,
+        events: Vec<egui::Event>,
+    ) -> Option<DeleteConfirmOutcome> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut outcome = None;
+        let output = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            outcome = show_delete_confirm(&ctx, state);
+        });
+        output.drop_without_applying_deltas();
+        outcome
+    }
+
+    fn click_modal_at(
+        ctx: &egui::Context,
+        state: &mut DeleteConfirmState,
+        pos: egui::Pos2,
+    ) -> Option<DeleteConfirmOutcome> {
+        let _ = run_modal_frame(ctx, state, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_modal_frame(
+            ctx,
+            state,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_modal_frame(
+            ctx,
+            state,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    }
+
+    #[test]
+    fn delete_confirm_clicks_map_to_confirm_and_cancel_outcomes() {
+        let ctx = egui::Context::default();
+        let mut state = DeleteConfirmState {
+            ids: vec![TorrentId(1), TorrentId(2)],
+            delete_files: true,
+            error: None,
+        };
+
+        // 预热两帧完成布局后取按钮矩形；点击“删除”返回 Confirm（含当前勾选状态）。
+        probe::reset();
+        assert_eq!(run_modal_frame(&ctx, &mut state, Vec::new()), None);
+        assert_eq!(run_modal_frame(&ctx, &mut state, Vec::new()), None);
+        let (confirm, cancel) = probe::take().expect("delete confirm button rects");
+        assert_ne!(confirm, cancel);
+        let outcome = click_modal_at(&ctx, &mut state, confirm.center());
+        assert_eq!(
+            outcome,
+            Some(DeleteConfirmOutcome::Confirm {
+                ids: vec![TorrentId(1), TorrentId(2)],
+                delete_files: true,
+            })
+        );
+
+        // 未勾选“同时删除下载的文件”时 Confirm.delete_files = false。
+        state.delete_files = false;
+        probe::reset();
+        let _ = run_modal_frame(&ctx, &mut state, Vec::new());
+        let (confirm, _cancel) = probe::take().expect("rects after reset");
+        let outcome = click_modal_at(&ctx, &mut state, confirm.center());
+        assert_eq!(
+            outcome,
+            Some(DeleteConfirmOutcome::Confirm {
+                ids: vec![TorrentId(1), TorrentId(2)],
+                delete_files: false,
+            })
+        );
+
+        // 点击“取消”映射为 Cancel。
+        probe::reset();
+        let _ = run_modal_frame(&ctx, &mut state, Vec::new());
+        let (_confirm, cancel) = probe::take().expect("rects for cancel");
+        let outcome = click_modal_at(&ctx, &mut state, cancel.center());
+        assert_eq!(outcome, Some(DeleteConfirmOutcome::Cancel));
+
+        // 空 id 列表直接映射为 Cancel 并清理状态。
+        let mut empty = DeleteConfirmState {
+            ids: Vec::new(),
+            delete_files: false,
+            error: None,
+        };
+        assert_eq!(
+            run_modal_frame(&ctx, &mut empty, Vec::new()),
+            Some(DeleteConfirmOutcome::Cancel)
+        );
     }
 }

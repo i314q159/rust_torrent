@@ -560,7 +560,8 @@ impl TorrentApp {
                     .on_hover_text(strings::TOOLBAR_SETTINGS_HINT)
                     .clicked()
                 {
-                    self.settings_dialog = SettingsDialogState::from_config(&self.settings);
+                    // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
+                    self.settings_dialog.reopen(&self.settings);
                 }
             });
             ui.add_space(2.0);
@@ -1874,12 +1875,13 @@ mod tests {
     }
 
     #[test]
-    fn dialog_success_responses_update_state_and_toasts() {
+    fn dialog_success_responses_update_state_without_duplicate_add_toast() {
         let runtime = runtime();
         let _enter = runtime.enter();
         let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
 
-        // 添加成功：关闭对话框并产生成功 toast。
+        // 添加成功：关闭对话框且不重复推送对话框成功通知；
+        // 成功反馈统一由会话 TorrentAdded 事件 toast 提供（见 events_map_to_toasts）。
         app.add_dialog.open_new(&app.settings);
         let (add_tx, add_rx) = oneshot::channel();
         app.add_dialog.pending_add = Some(add_rx);
@@ -1903,8 +1905,66 @@ mod tests {
         assert!(!app.settings_dialog.open);
         assert_eq!(app.settings, effective);
         let texts: Vec<&str> = app.toasts.iter().map(|toast| toast.text.as_str()).collect();
-        assert!(texts.contains(&strings::ADD_SUCCESS));
-        assert!(texts.contains(&strings::SETTINGS_SAVED));
+        assert_eq!(texts, vec![strings::SETTINGS_SAVED]);
         assert!(app.toasts.iter().all(|toast| !toast.is_error));
+    }
+
+    #[test]
+    fn reopen_settings_while_save_in_flight_keeps_receipt_and_updates_settings() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+        app.settings_dialog = SettingsDialogState::from_config(&app.settings);
+        let (save_tx, save_rx) = oneshot::channel();
+        app.settings_dialog.pending_save = Some(save_rx);
+
+        // 模拟保存回执未返回时再次点击“设置”重开对话框：草稿重建但保留在途回执。
+        app.settings_dialog.draft.listen_port = "1234".to_owned();
+        app.settings_dialog.reopen(&app.settings);
+        assert!(app.settings_dialog.open);
+        assert!(app.settings_dialog.pending_save.is_some());
+        assert_eq!(
+            app.settings_dialog.draft.listen_port,
+            app.settings.listen_port.to_string()
+        );
+
+        let mut effective = app.settings.clone();
+        effective.listen_port = 7020;
+        let _ = save_tx.send(Ok(effective.clone()));
+
+        let ctx = egui::Context::default();
+        render_frames(&ctx, &mut app, 1);
+        assert_eq!(app.settings, effective);
+        assert!(!app.settings_dialog.open);
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.text == strings::SETTINGS_SAVED && !toast.is_error)
+        );
+    }
+
+    #[test]
+    fn confirm_delete_dispatches_one_remove_per_id_and_reports_errors() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        app.confirm_delete(vec![TorrentId(1), TorrentId(2)], true);
+        assert_eq!(app.pending_remove.len(), 2);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_pending_remove();
+            if app.pending_remove.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remove receipts"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 会话中不存在这两个 id：每个回执都是错误并逐条 toast，不产生成功汇总。
+        assert_eq!(app.toasts.len(), 2);
+        assert!(app.toasts.iter().all(|toast| toast.is_error));
     }
 }
