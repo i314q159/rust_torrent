@@ -26,7 +26,8 @@ const MAX_PEERS: usize = 50;
 const MAX_SEEN_PEERS: usize = 4096;
 const MAX_UNCHOKED: usize = 4;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
-const MAX_METADATA_RESPONSES_PER_PEER: u32 = 64;
+// 单个 peer 连接最多可请求完整 MAX_METADATA_SIZE 元数据（256 * 16 KiB = 4 MiB）。
+const MAX_METADATA_RESPONSES_PER_PEER: u32 = (MAX_METADATA_SIZE / METADATA_PIECE_SIZE) as u32;
 const MAX_METADATA_HASH_FAILURES: u32 = 3;
 
 struct PeerState {
