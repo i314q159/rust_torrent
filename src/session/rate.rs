@@ -62,7 +62,9 @@ impl RateLimiter {
                 let now = Instant::now();
                 let elapsed = now.duration_since(bucket.last).as_secs_f64();
                 bucket.last = now;
-                bucket.tokens = (bucket.tokens + elapsed * limit as f64).min(limit as f64);
+                // 允许单次超过 1 秒配额的请求累积到足以完成（否则 bytes > limit 时永远无法满足）。
+                let cap = (limit as f64).max(bytes as f64);
+                bucket.tokens = (bucket.tokens + elapsed * limit as f64).min(cap);
                 if bucket.tokens >= bytes as f64 {
                     bucket.tokens -= bytes as f64;
                     return;
@@ -96,6 +98,17 @@ mod tests {
         limiter.acquire(400).await;
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(150), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn acquire_larger_than_limit_does_not_hang() {
+        let limiter = RateLimiter::new(Some(5_000));
+        let start = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), limiter.acquire(5_500)).await;
+        let elapsed = start.elapsed();
+        assert!(result.is_ok(), "acquire timed out after {elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(1), "elapsed {elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
     }
 
