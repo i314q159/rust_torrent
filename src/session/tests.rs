@@ -148,3 +148,26 @@ async fn peer_worker_handshakes_and_emits_events() {
     server.await.unwrap();
     handle.task.await.unwrap();
 }
+
+#[tokio::test]
+async fn dropping_session_aborts_running_tasks() {
+    let session = Session::new(SessionConfig::default());
+    let task = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    });
+    let abort_handle = task.abort_handle();
+    session.inner.tasks.lock().unwrap().push(task);
+
+    drop(session);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if abort_handle.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted task should finish promptly");
+}

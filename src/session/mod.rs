@@ -86,9 +86,9 @@ struct SessionInner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-impl Drop for SessionInner {
+impl Drop for Session {
     fn drop(&mut self) {
-        if let Ok(tasks) = self.tasks.lock() {
+        if let Ok(tasks) = self.inner.tasks.lock() {
             for task in tasks.iter() {
                 task.abort();
             }
