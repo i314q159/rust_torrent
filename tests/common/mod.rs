@@ -15,7 +15,8 @@ use rust_torrent::bencode::raw_dict_value;
 use rust_torrent::metainfo::TorrentMeta;
 use rust_torrent::wire::{Handshake, MAX_MESSAGE_LEN, Message};
 use rust_torrent::wire::ext::{
-    EXT_HANDSHAKE_ID, ExtendedHandshake, METADATA_PIECE_SIZE, MetadataMessage, UT_METADATA_ID,
+    EXT_HANDSHAKE_ID, ExtendedHandshake, METADATA_PIECE_SIZE, MetadataMessage, PexMessage,
+    UT_METADATA_ID,
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -634,4 +635,95 @@ async fn serve_metadata_peer(mut socket: TcpStream, meta: TorrentMeta, content: 
             _ => {}
         }
     }
+}
+
+/// 仅用于 PEX 发现的假 peer：完成握手并通告 ut_pex，收到客户端扩展握手的 ut_pex id 后
+/// 发送一条 PEX added 消息，然后保持连接。
+pub async fn spawn_pex_announcer(
+    info_hash: [u8; 20],
+    added: Vec<SocketAddr>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let added = added.clone();
+            tokio::spawn(async move {
+                let mut hs = [0u8; 68];
+                if socket.read_exact(&mut hs).await.is_err() {
+                    return;
+                }
+                let Ok(handshake) = Handshake::decode(&hs) else {
+                    return;
+                };
+                if handshake.info_hash != info_hash {
+                    return;
+                }
+                let peer_id = *b"-RT9003-pexpeer00001";
+                if socket
+                    .write_all(&Handshake::new(info_hash, peer_id).encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let exth = ExtendedHandshake {
+                    ut_metadata: None,
+                    ut_pex: Some(1),
+                    listen_port: None,
+                }
+                .encode();
+                if socket
+                    .write_all(
+                        &Message::Extended {
+                            id: EXT_HANDSHAKE_ID,
+                            payload: exth,
+                        }
+                        .encode(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut sent_pex = false;
+                loop {
+                    let Some(message) = read_test_message(&mut socket).await else {
+                        return;
+                    };
+                    match message {
+                        Message::Interested => {
+                            let _ = socket.write_all(&Message::Unchoke.encode()).await;
+                        }
+                        Message::Extended { id: 0, payload } if !sent_pex => {
+                            if let Ok(remote) = ExtendedHandshake::decode(&payload) {
+                                if let Some(remote_id) = remote.ut_pex {
+                                    let pex = PexMessage {
+                                        added: added.clone(),
+                                        dropped: Vec::new(),
+                                    }
+                                    .encode();
+                                    let _ = socket
+                                        .write_all(
+                                            &Message::Extended {
+                                                id: remote_id,
+                                                payload: pex,
+                                            }
+                                            .encode(),
+                                        )
+                                        .await;
+                                    sent_pex = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
 }

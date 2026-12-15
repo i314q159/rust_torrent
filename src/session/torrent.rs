@@ -15,9 +15,10 @@ use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::{BlockId, Picker};
 use crate::storage::TorrentStorage;
 use crate::tracker::{self, AnnounceEvent, AnnounceRequest};
+use crate::bencode::raw_dict_value;
 use crate::wire::ext::{
     EXT_HANDSHAKE_ID, ExtendedHandshake, MAX_METADATA_SIZE, METADATA_PIECE_SIZE, MetadataMessage,
-    UT_METADATA_ID,
+    PexMessage, UT_METADATA_ID, UT_PEX_ID,
 };
 
 const PER_PEER_PIPELINE: usize = 16;
@@ -31,6 +32,8 @@ struct PeerState {
     task: JoinHandle<()>,
     choked: bool,
     am_choking: bool,
+    remote_ut_metadata: Option<u8>,
+    remote_ut_pex: Option<u8>,
 }
 
 struct Progress {
@@ -592,6 +595,17 @@ async fn download(
         }
     };
 
+    let ext_handshake = ExtendedHandshake {
+        ut_metadata: Some(UT_METADATA_ID),
+        ut_pex: Some(UT_PEX_ID),
+        listen_port: Some(shared.config().listen_port),
+    }
+    .encode();
+    let metadata_bytes = raw_dict_value(&meta.raw_bytes, b"info")
+        .ok()
+        .flatten()
+        .map(|bytes| bytes.to_vec());
+
     let (events_tx, events_rx) = mpsc::channel::<PeerEvent>(EVENT_CHANNEL_CAPACITY);
     let mut choke = ChokeAlgorithm::new(MAX_UNCHOKED);
     let initial_bitfield = encode_bitfield(&picker.owned_bits());
@@ -615,6 +629,10 @@ async fn download(
         );
         choke.add_peer(peer);
         let _ = handle.ctrl_tx.send(PeerCommand::Bitfield(initial_bitfield.clone()));
+        let _ = handle.ctrl_tx.send(PeerCommand::Extended {
+            id: EXT_HANDSHAKE_ID,
+            payload: ext_handshake.clone(),
+        });
         peers.insert(
             peer,
             PeerState {
@@ -623,10 +641,11 @@ async fn download(
                 task: handle.task,
                 choked: true,
                 am_choking: true,
+                remote_ut_metadata: None,
+                remote_ut_pex: None,
             },
         );
     }
-    drop(events_tx);
     progress.connected_peers = peers.len();
 
     let downloader = Downloader {
@@ -642,6 +661,11 @@ async fn download(
             .map(|_| HashSet::new())
             .collect(),
         events_rx,
+        events_tx,
+        next_peer,
+        seen_peers: seen,
+        ext_handshake,
+        metadata_bytes,
         download_permit,
         seed_permit,
         seed_slots: shared.seed_slots(),
@@ -662,6 +686,11 @@ struct Downloader<'a> {
     peers: HashMap<u64, PeerState>,
     received_blocks: Vec<HashSet<u32>>,
     events_rx: mpsc::Receiver<PeerEvent>,
+    events_tx: mpsc::Sender<PeerEvent>,
+    next_peer: u64,
+    seen_peers: HashSet<SocketAddr>,
+    ext_handshake: Vec<u8>,
+    metadata_bytes: Option<Vec<u8>>,
     download_permit: Option<OwnedSemaphorePermit>,
     seed_permit: Option<OwnedSemaphorePermit>,
     seed_slots: Arc<Semaphore>,
@@ -789,8 +818,126 @@ impl Downloader<'_> {
                 PeerEvent::Block { peer, block, data } => {
                     self.handle_block(peer, block, data).await?;
                 }
-                // wired in M3 Tasks 5-6: extended handshake/ut_metadata/ut_pex
-                PeerEvent::Extended { .. } => {}
+                PeerEvent::Extended { peer, id, payload } => {
+                    self.handle_extended(peer, id, payload).await?;
+                }
+            }
+        }
+    }
+
+    async fn handle_extended(&mut self, peer: u64, id: u8, payload: Vec<u8>) -> Result<(), String> {
+        if id == EXT_HANDSHAKE_ID {
+            let Ok(handshake) = ExtendedHandshake::decode(&payload) else {
+                return Ok(());
+            };
+            if let Some(state) = self.peers.get_mut(&peer) {
+                state.remote_ut_metadata = handshake.ut_metadata;
+                state.remote_ut_pex = handshake.ut_pex;
+            }
+            return Ok(());
+        }
+        if id == UT_METADATA_ID {
+            let Ok(message) = MetadataMessage::decode(&payload) else {
+                return Ok(());
+            };
+            if let MetadataMessage::Request { piece } = message {
+                let Some((remote_id, ctrl_tx)) = self.peers.get(&peer).and_then(|state| {
+                    state
+                        .remote_ut_metadata
+                        .map(|remote_id| (remote_id, state.ctrl_tx.clone()))
+                }) else {
+                    return Ok(());
+                };
+                let Some(info_bytes) = &self.metadata_bytes else {
+                    return Ok(());
+                };
+                let total = info_bytes.len();
+                let start = piece as usize * METADATA_PIECE_SIZE;
+                let response = if start >= total {
+                    MetadataMessage::Reject { piece }
+                } else {
+                    let end = (start + METADATA_PIECE_SIZE).min(total);
+                    MetadataMessage::Data {
+                        piece,
+                        total_size: total as u32,
+                        metadata: info_bytes[start..end].to_vec(),
+                    }
+                };
+                let _ = ctrl_tx.send(PeerCommand::Extended {
+                    id: remote_id,
+                    payload: response.encode(),
+                });
+            }
+            return Ok(());
+        }
+        if id == UT_PEX_ID {
+            let Ok(pex) = PexMessage::decode(&payload) else {
+                return Ok(());
+            };
+            for addr in pex.added {
+                self.add_discovered_peer(addr).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn add_discovered_peer(&mut self, addr: SocketAddr) {
+        if self.peers.len() >= MAX_PEERS || !self.seen_peers.insert(addr) {
+            return;
+        }
+        let peer = self.next_peer;
+        self.next_peer += 1;
+        let handle = spawn_peer(
+            peer,
+            addr,
+            self.meta.info_hash.0,
+            self.shared.peer_id(),
+            self.storage.piece_count(),
+            self.events_tx.clone(),
+        );
+        self.choke.add_peer(peer);
+        let _ = handle
+            .ctrl_tx
+            .send(PeerCommand::Bitfield(encode_bitfield(&self.picker.owned_bits())));
+        let _ = handle.ctrl_tx.send(PeerCommand::Extended {
+            id: EXT_HANDSHAKE_ID,
+            payload: self.ext_handshake.clone(),
+        });
+        self.peers.insert(
+            peer,
+            PeerState {
+                cmd_tx: handle.cmd_tx,
+                ctrl_tx: handle.ctrl_tx,
+                task: handle.task,
+                choked: true,
+                am_choking: true,
+                remote_ut_metadata: None,
+                remote_ut_pex: None,
+            },
+        );
+        self.progress.connected_peers = self.peers.len();
+        self.publish_state(
+            if self.picker.is_complete() {
+                TorrentState::Completed
+            } else {
+                TorrentState::Downloading
+            },
+            None,
+        );
+        let pex_payload = PexMessage {
+            added: vec![addr],
+            dropped: Vec::new(),
+        }
+        .encode();
+        for (other, state) in self.peers.iter() {
+            if *other == peer {
+                continue;
+            }
+            if let Some(remote_id) = state.remote_ut_pex {
+                let _ = state.ctrl_tx.send(PeerCommand::Extended {
+                    id: remote_id,
+                    payload: pex_payload.clone(),
+                });
             }
         }
     }
