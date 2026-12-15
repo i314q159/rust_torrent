@@ -59,7 +59,11 @@ impl StoredConfig {
 
     fn to_config(&self) -> SessionConfig {
         SessionConfig {
-            listen_port: self.listen_port,
+            listen_port: if self.listen_port == 0 {
+                super::DEFAULT_LISTEN_PORT
+            } else {
+                self.listen_port
+            },
             download_limit: (self.download_limit > 0).then_some(self.download_limit),
             upload_limit: (self.upload_limit > 0).then_some(self.upload_limit),
             max_active_downloads: self.max_active_downloads.max(1),
@@ -100,16 +104,34 @@ pub fn pack_bitfield(bits: &[bool]) -> String {
 pub fn unpack_bitfield(encoded: &str, piece_count: usize) -> Result<Vec<bool>, StoreError> {
     let bytes = hex::decode(encoded)
         .map_err(|_| StoreError::InvalidResume("owned bitfield is not valid hex".into()))?;
-    if bytes.len() < piece_count.div_ceil(8) {
-        return Err(StoreError::InvalidResume(
-            "owned bitfield is shorter than piece count".into(),
-        ));
+    let expected = piece_count.div_ceil(8);
+    if bytes.len() != expected {
+        return Err(StoreError::InvalidResume(format!(
+            "owned bitfield length {} does not match piece count {piece_count}",
+            bytes.len()
+        )));
     }
     let mut bits = vec![false; piece_count];
     for (index, slot) in bits.iter_mut().enumerate() {
         *slot = (bytes[index / 8] >> (7 - (index % 8))) & 1 == 1;
     }
     Ok(bits)
+}
+
+/// 原子写入：先写同目录临时文件，再重命名覆盖目标（重命名失败时删除目标后重试一次）。
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(".tmp");
+    let temp_path = PathBuf::from(temp_name);
+    fs::write(&temp_path, bytes)?;
+    if fs::rename(&temp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(error) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(StoreError::Io(error));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -157,12 +179,12 @@ impl Persistence {
     pub fn save_config(&self, config: &SessionConfig) -> Result<(), StoreError> {
         let stored = StoredConfig::from_config(config);
         let text = toml::to_string(&stored)?;
-        fs::write(self.config_path(), text)?;
+        write_atomic(&self.config_path(), text.as_bytes())?;
         Ok(())
     }
 
     pub fn save_torrent(&self, meta: &TorrentMeta) -> Result<(), StoreError> {
-        fs::write(self.torrent_path(&meta.info_hash), &meta.raw_bytes)?;
+        write_atomic(&self.torrent_path(&meta.info_hash), &meta.raw_bytes)?;
         Ok(())
     }
 
@@ -184,8 +206,12 @@ impl Persistence {
     pub fn save_resume(&self, resume: &ResumeData) -> Result<(), StoreError> {
         let info_hash = InfoHash::from_hex(&resume.info_hash)
             .ok_or_else(|| StoreError::InvalidResume("invalid info hash".into()))?;
-        let text = serde_json::to_string_pretty(resume)?;
-        fs::write(self.resume_path(&info_hash), text)?;
+        let normalized = ResumeData {
+            info_hash: info_hash.to_hex(),
+            ..resume.clone()
+        };
+        let text = serde_json::to_string_pretty(&normalized)?;
+        write_atomic(&self.resume_path(&info_hash), text.as_bytes())?;
         Ok(())
     }
 
@@ -202,7 +228,7 @@ impl Persistence {
                 resume.version
             )));
         }
-        if resume.info_hash != info_hash.to_hex() {
+        if InfoHash::from_hex(&resume.info_hash) != Some(*info_hash) {
             return Err(StoreError::InvalidResume("info hash mismatch".into()));
         }
         Ok(Some(resume))
@@ -348,5 +374,132 @@ mod tests {
             store.load_resume(&meta.info_hash),
             Err(StoreError::InvalidResume(_))
         ));
+    }
+
+    #[test]
+    fn resume_uppercase_info_hash_is_normalized_and_loadable() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        let lowercase = meta.info_hash.to_hex();
+        let uppercase = lowercase.to_uppercase();
+        let resume = ResumeData {
+            version: RESUME_VERSION,
+            info_hash: uppercase.clone(),
+            save_path: PathBuf::from("C:/downloads"),
+            owned_bitfield: pack_bitfield(&[true]),
+            files: vec![],
+        };
+        store.save_resume(&resume).unwrap();
+        let path = store.resume_path(&meta.info_hash);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&lowercase));
+        assert!(!text.contains(&uppercase));
+        let mut temp_name = path.as_os_str().to_os_string();
+        temp_name.push(".tmp");
+        assert!(!PathBuf::from(temp_name).exists());
+
+        let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
+        assert_eq!(loaded.info_hash, lowercase);
+        assert_eq!(loaded.version, RESUME_VERSION);
+    }
+
+    #[test]
+    fn bitfield_rejects_overlong_and_accepts_exact_length() {
+        assert!(matches!(
+            unpack_bitfield("000000", 9),
+            Err(StoreError::InvalidResume(_))
+        ));
+        assert!(matches!(
+            unpack_bitfield("00", 0),
+            Err(StoreError::InvalidResume(_))
+        ));
+        assert_eq!(unpack_bitfield("0000", 9).unwrap(), vec![false; 9]);
+        assert_eq!(unpack_bitfield("", 0).unwrap(), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn resume_rejects_mismatched_or_invalid_info_hash_on_disk() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        let foreign = ResumeData {
+            version: RESUME_VERSION,
+            info_hash: InfoHash([0x11; 20]).to_hex(),
+            save_path: PathBuf::from("C:/downloads"),
+            owned_bitfield: pack_bitfield(&[true]),
+            files: vec![],
+        };
+        let text = serde_json::to_string_pretty(&foreign).unwrap();
+        std::fs::write(store.resume_path(&meta.info_hash), text).unwrap();
+        assert!(matches!(
+            store.load_resume(&meta.info_hash),
+            Err(StoreError::InvalidResume(_))
+        ));
+
+        let mut invalid = foreign;
+        invalid.info_hash = "zz".into();
+        let text = serde_json::to_string_pretty(&invalid).unwrap();
+        std::fs::write(store.resume_path(&meta.info_hash), text).unwrap();
+        assert!(matches!(
+            store.load_resume(&meta.info_hash),
+            Err(StoreError::InvalidResume(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_config_and_resume_return_errors() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        std::fs::write(store.config_path(), "not = [toml").unwrap();
+        assert!(matches!(
+            store.load_config(),
+            Err(StoreError::TomlDecode(_))
+        ));
+
+        let hash = InfoHash([0x22; 20]);
+        std::fs::write(store.resume_path(&hash), "{bad").unwrap();
+        assert!(matches!(store.load_resume(&hash), Err(StoreError::Json(_))));
+    }
+
+    #[test]
+    fn config_zero_listen_port_clamps_and_atomic_writes_leave_no_temp_files() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        std::fs::write(store.config_path(), "listen_port = 0\n").unwrap();
+        let loaded = store.load_config().unwrap().unwrap();
+        assert_eq!(loaded.listen_port, crate::session::DEFAULT_LISTEN_PORT);
+
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        store.save_config(&loaded).unwrap();
+        store.save_torrent(&meta).unwrap();
+        store
+            .save_resume(&ResumeData {
+                version: RESUME_VERSION,
+                info_hash: meta.info_hash.to_hex(),
+                save_path: PathBuf::from("C:/downloads"),
+                owned_bitfield: pack_bitfield(&[true]),
+                files: vec![],
+            })
+            .unwrap();
+        let mut root_entries = std::fs::read_dir(store.dir()).unwrap();
+        assert!(root_entries.all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        let mut torrent_entries = std::fs::read_dir(store.dir().join("torrents")).unwrap();
+        assert!(torrent_entries.all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
     }
 }
