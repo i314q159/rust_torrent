@@ -429,7 +429,18 @@ impl Session {
     ) -> Result<TorrentId, SessionError> {
         let save_path = save_path.into();
         let info_hash = magnet.info_hash;
-        if let Ok(entries) = self.inner.entries.lock() {
+        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let name = magnet
+            .display_name
+            .clone()
+            .unwrap_or_else(|| info_hash.to_hex());
+        // 查重与插入必须在同一临界区内完成，避免并发 add_magnet 通过查重后重复插入。
+        {
+            let Ok(mut entries) = self.inner.entries.lock() else {
+                return Err(SessionError::DownloadFailed(
+                    "entries lock poisoned".to_owned(),
+                ));
+            };
             let duplicate = entries.values().any(|entry| {
                 entry
                     .meta
@@ -443,12 +454,16 @@ impl Session {
             if duplicate {
                 return Err(SessionError::DuplicateTorrent(info_hash.to_hex()));
             }
+            entries.insert(
+                id,
+                TorrentEntry {
+                    meta: None,
+                    storage: None,
+                    magnet: Some(magnet),
+                    save_path,
+                },
+            );
         }
-        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let name = magnet
-            .display_name
-            .clone()
-            .unwrap_or_else(|| info_hash.to_hex());
         self.inner.set_status(TorrentStatus {
             id,
             state: TorrentState::Queued,
@@ -461,33 +476,29 @@ impl Session {
             connected_peers: 0,
             error: None,
         });
-        if let Ok(mut entries) = self.inner.entries.lock() {
-            entries.insert(
-                id,
-                TorrentEntry {
-                    meta: None,
-                    storage: None,
-                    magnet: Some(magnet),
-                    save_path,
-                },
-            );
-        }
         self.spawn_task(id);
         Ok(id)
     }
 
     fn spawn_task(&self, id: TorrentId) {
+        enum TaskKind {
+            Torrent(TorrentMeta, Arc<TorrentStorage>),
+            Magnet(MagnetLink, PathBuf),
+        }
         let task_data = self.inner.entries.lock().ok().and_then(|entries| {
-            entries.get(&id).map(|entry| {
-                (
-                    entry.meta.clone(),
-                    entry.storage.clone(),
-                    entry.magnet.clone(),
-                    entry.save_path.clone(),
-                )
+            entries.get(&id).and_then(|entry| {
+                match (&entry.meta, &entry.storage, &entry.magnet) {
+                    (Some(meta), Some(storage), _) => {
+                        Some(TaskKind::Torrent(meta.clone(), Arc::clone(storage)))
+                    }
+                    (None, _, Some(magnet)) => {
+                        Some(TaskKind::Magnet(magnet.clone(), entry.save_path.clone()))
+                    }
+                    _ => None,
+                }
             })
         });
-        let Some((meta, storage, magnet, save_path)) = task_data else {
+        let Some(task_data) = task_data else {
             return;
         };
         let generation = self
@@ -501,14 +512,13 @@ impl Session {
             generations.insert(id, generation);
         }
         let inner = Arc::clone(&self.inner);
-        let handle = match (meta, storage, magnet) {
-            (Some(meta), Some(storage), _) => tokio::spawn(async move {
+        let handle = match task_data {
+            TaskKind::Torrent(meta, storage) => tokio::spawn(async move {
                 torrent::run_torrent(id, meta, storage, inner, generation).await;
             }),
-            (None, _, Some(magnet)) => tokio::spawn(async move {
+            TaskKind::Magnet(magnet, save_path) => tokio::spawn(async move {
                 torrent::run_magnet(id, magnet, save_path, inner, generation).await;
             }),
-            _ => return,
         };
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(old) = tasks.insert(id, handle) {

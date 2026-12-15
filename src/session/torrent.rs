@@ -80,18 +80,29 @@ pub(super) async fn run_magnet(
     shared: Arc<SessionInner>,
     generation: u64,
 ) {
-    if let Err(message) = run_magnet_inner(id, &magnet, &save_path, &shared, generation).await {
-        shared.fail_torrent(generation, id, message);
-    }
+    let setup = match prepare_magnet(id, &magnet, &save_path, &shared).await {
+        Ok(setup) => setup,
+        Err(message) => {
+            shared.fail_torrent(generation, id, message);
+            return;
+        }
+    };
+    // 元数据已注册后，下载器的 publish_status 会按代际门控发布 Failed/Completed；
+    // 忽略其终止错误，避免完成后的错误（如做种阶段上传失败）把 Completed 覆盖为 Failed。
+    let _ = run_torrent_inner(id, &setup.meta, &setup.storage, &shared, generation).await;
 }
 
-async fn run_magnet_inner(
+struct MagnetSetup {
+    meta: TorrentMeta,
+    storage: Arc<TorrentStorage>,
+}
+
+async fn prepare_magnet(
     id: TorrentId,
     magnet: &MagnetLink,
     save_path: &PathBuf,
     shared: &Arc<SessionInner>,
-    generation: u64,
-) -> Result<(), String> {
+) -> Result<MagnetSetup, String> {
     let peer_addresses = discover_magnet_peers(magnet, shared).await?;
     let info_bytes = fetch_metadata(
         magnet.info_hash.0,
@@ -111,7 +122,7 @@ async fn run_magnet_inner(
             .map_err(|err| format!("storage open failed: {err}"))?,
     );
     shared.set_metadata(id, meta.clone(), Arc::clone(&storage))?;
-    run_torrent_inner(id, &meta, &storage, shared, generation).await
+    Ok(MagnetSetup { meta, storage })
 }
 
 async fn discover_magnet_peers(
@@ -127,7 +138,8 @@ async fn discover_magnet_peers(
         port: shared.config().listen_port,
         uploaded: 0,
         downloaded: 0,
-        left: 0,
+        // 元数据阶段未知总大小，使用非零占位值避免 tracker 将任务视为已完成。
+        left: 1,
         event: AnnounceEvent::Started,
     };
     let mut last_error = None;
@@ -148,24 +160,30 @@ async fn discover_magnet_peers(
     })
 }
 
-/// 用首个 tracker 作为 announce、原始 info 字典字节作为 info 构造 .torrent 字节。
+fn append_bencode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(bytes.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(bytes);
+}
+
+/// 用首个 tracker 作为 announce、全部 tracker 作为 announce-list、原始 info 字典字节
+/// 作为 info 构造 .torrent 字节（键按 bencode 字典序排列）。
 fn build_torrent_bytes(magnet: &MagnetLink, info_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(b'd');
     if let Some(tracker) = magnet.trackers.first() {
-        let key = b"announce";
-        out.extend_from_slice(key.len().to_string().as_bytes());
-        out.push(b':');
-        out.extend_from_slice(key);
-        let value = tracker.as_bytes();
-        out.extend_from_slice(value.len().to_string().as_bytes());
-        out.push(b':');
-        out.extend_from_slice(value);
+        append_bencode_bytes(&mut out, b"announce");
+        append_bencode_bytes(&mut out, tracker.as_bytes());
+        append_bencode_bytes(&mut out, b"announce-list");
+        out.push(b'l');
+        for tracker in &magnet.trackers {
+            out.push(b'l');
+            append_bencode_bytes(&mut out, tracker.as_bytes());
+            out.push(b'e');
+        }
+        out.push(b'e');
     }
-    let key = b"info";
-    out.extend_from_slice(key.len().to_string().as_bytes());
-    out.push(b':');
-    out.extend_from_slice(key);
+    append_bencode_bytes(&mut out, b"info");
     out.extend_from_slice(info_bytes);
     out.push(b'e');
     out
@@ -334,6 +352,29 @@ async fn fetch_metadata(
                     peer_links.remove(&peer);
                     if peer_links.is_empty() {
                         return Err("all peers disconnected before metadata".to_owned());
+                    }
+                    // 断开的 peer 可能带走了未完成的请求：向剩余已宣告 ut_metadata 的
+                    // peer 重发最低缺失分片（未知总大小时重发 piece 0）。
+                    let next_piece = match total_size {
+                        Some(total) => {
+                            let chunk_count = total.div_ceil(METADATA_PIECE_SIZE);
+                            (0..chunk_count as u32)
+                                .find(|index| !chunks.contains_key(index))
+                        }
+                        None => Some(0),
+                    };
+                    if let Some(next) = next_piece {
+                        if let Some(link) = peer_links
+                            .values()
+                            .find(|link| link.remote_metadata_id.is_some())
+                        {
+                            if let Some(remote_id) = link.remote_metadata_id {
+                                let _ = link.ctrl_tx.send(PeerCommand::Extended {
+                                    id: remote_id,
+                                    payload: MetadataMessage::Request { piece: next }.encode(),
+                                });
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -962,5 +1003,40 @@ impl Downloader<'_> {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use sha1::{Digest, Sha1};
+
+    use super::*;
+    use crate::bencode::{Value, encode};
+
+    #[test]
+    fn build_torrent_bytes_preserves_all_trackers() {
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), Value::Int(4));
+        info.insert(b"name".to_vec(), Value::Bytes(b"data.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(4));
+        info.insert(b"pieces".to_vec(), Value::Bytes(vec![0u8; 20]));
+        let info_bytes = encode(&Value::Dict(info));
+        let info_hash = hex::encode(Sha1::digest(&info_bytes).as_slice());
+        let magnet = MagnetLink::parse(&format!(
+            "magnet:?xt=urn:btih:{info_hash}&tr=http%3A%2F%2Ftracker1.example%2Fannounce&tr=udp%3A%2F%2Ftracker2.example%3A80"
+        ))
+        .unwrap();
+        let raw = build_torrent_bytes(&magnet, &info_bytes);
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        assert_eq!(meta.info_hash, magnet.info_hash);
+        assert_eq!(
+            meta.trackers,
+            vec![
+                "http://tracker1.example/announce".to_owned(),
+                "udp://tracker2.example:80".to_owned(),
+            ]
+        );
     }
 }
