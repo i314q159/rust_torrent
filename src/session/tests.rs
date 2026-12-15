@@ -92,15 +92,7 @@ async fn peer_worker_handshakes_and_emits_events() {
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let handle = peer::spawn_peer(7, addr, info_hash, our_peer_id, 3, events_tx);
-    handle
-        .cmd_tx
-        .send(BlockId {
-            piece: 2,
-            begin: 0,
-            length: 16,
-        })
-        .await
-        .unwrap();
+    handle.cmd_tx.send(peer::PeerCommand::Request(BlockId { piece: 2, begin: 0, length: 16 })).await.unwrap();
 
     let mut bitfield = None;
     let mut unchoked = false;
@@ -180,4 +172,68 @@ fn default_config_has_expected_limits_and_queue_sizes() {
     assert_eq!(config.upload_limit, None);
     assert_eq!(config.max_active_downloads, DEFAULT_MAX_ACTIVE_DOWNLOADS);
     assert_eq!(config.max_active_seeds, DEFAULT_MAX_ACTIVE_SEEDS);
+}
+
+#[tokio::test]
+async fn peer_worker_surfaces_interested_and_request_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let info_hash = [0x44u8; 20];
+    let our_peer_id = [0x55u8; 20];
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut hs = [0u8; 68];
+        socket.read_exact(&mut hs).await.unwrap();
+        let handshake = Handshake::decode(&hs).unwrap();
+        assert_eq!(handshake.info_hash, info_hash);
+        socket
+            .write_all(&Handshake::new(info_hash, [0x66u8; 20]).encode())
+            .await
+            .unwrap();
+        let mut interested = [0u8; 5];
+        socket.read_exact(&mut interested).await.unwrap();
+        socket.write_all(&Message::Interested.encode()).await.unwrap();
+        socket
+            .write_all(
+                &Message::Request {
+                    index: 1,
+                    begin: 0,
+                    length: 16,
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let handle = peer::spawn_peer(9, addr, info_hash, our_peer_id, 4, events_tx);
+    let mut saw_interested = false;
+    let mut saw_request = None;
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            PeerEvent::Interested { peer } => {
+                assert_eq!(peer, 9);
+                saw_interested = true;
+            }
+            PeerEvent::Request {
+                peer,
+                index,
+                begin,
+                length,
+            } => {
+                assert_eq!(peer, 9);
+                saw_request = Some((index, begin, length));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(saw_interested);
+    assert_eq!(saw_request, Some((1, 0, 16)));
+    server.await.unwrap();
+    handle.task.await.unwrap();
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::peer::{PeerEvent, spawn_peer};
+use super::peer::{PeerCommand, PeerEvent, spawn_peer};
 use super::{SessionInner, TorrentId, TorrentState, TorrentStatus};
 use crate::metainfo::TorrentMeta;
 use crate::picker::{BlockId, Picker};
@@ -15,7 +15,7 @@ const PER_PEER_PIPELINE: usize = 16;
 const MAX_PEERS: usize = 50;
 
 struct PeerState {
-    cmd_tx: mpsc::Sender<BlockId>,
+    cmd_tx: mpsc::Sender<PeerCommand>,
     task: JoinHandle<()>,
     choked: bool,
 }
@@ -238,6 +238,9 @@ impl Downloader<'_> {
                     }
                     self.picker.cancel_peer(peer);
                 }
+                PeerEvent::Interested { .. }
+                | PeerEvent::NotInterested { .. }
+                | PeerEvent::Request { .. } => {}
                 PeerEvent::Disconnected { peer, reason } => {
                     if let Some(state) = self.peers.remove(&peer) {
                         state.task.abort();
@@ -271,7 +274,7 @@ impl Downloader<'_> {
             let Some(block) = self.picker.pick_for_peer(peer) else {
                 break;
             };
-            if state.cmd_tx.try_send(block).is_err() {
+            if state.cmd_tx.try_send(PeerCommand::Request(block)).is_err() {
                 self.picker.take_block(peer, &block);
                 break;
             }

@@ -1,3 +1,6 @@
+// Task 7-9 接入上传命令与 Interested/Request 事件前，先允许未使用告警（接入后移除此属性）。
+#![allow(dead_code)]
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -15,6 +18,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_QUEUE: usize = 64;
 
+/// 编排器发给 peer writer 的命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PeerCommand {
+    Request(BlockId),
+    Unchoke,
+    Choke,
+    Have(u32),
+    Bitfield(Vec<u8>),
+    Piece { index: u32, begin: u32, data: Vec<u8> },
+}
+
 /// peer 任务上报给 torrent 编排器的事件。
 #[derive(Debug)]
 pub(super) enum PeerEvent {
@@ -22,13 +36,16 @@ pub(super) enum PeerEvent {
     Have { peer: u64, piece: u32 },
     Unchoked { peer: u64 },
     Choked { peer: u64 },
+    Interested { peer: u64 },
+    NotInterested { peer: u64 },
+    Request { peer: u64, index: u32, begin: u32, length: u32 },
     Block { peer: u64, block: BlockId, data: Vec<u8> },
     Disconnected { peer: u64, reason: String },
 }
 
 /// 编排器持有的 peer 句柄。
 pub(super) struct PeerHandle {
-    pub(super) cmd_tx: mpsc::Sender<BlockId>,
+    pub(super) cmd_tx: mpsc::Sender<PeerCommand>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -40,7 +57,7 @@ pub(super) fn spawn_peer(
     piece_count: u32,
     events_tx: mpsc::UnboundedSender<PeerEvent>,
 ) -> PeerHandle {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<BlockId>(WRITE_QUEUE);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PeerCommand>(WRITE_QUEUE);
     let task = tokio::spawn(async move {
         let reason = run_peer(
             peer,
@@ -64,7 +81,7 @@ async fn run_peer(
     our_peer_id: [u8; 20],
     piece_count: u32,
     events_tx: mpsc::UnboundedSender<PeerEvent>,
-    mut cmd_rx: mpsc::Receiver<BlockId>,
+    mut cmd_rx: mpsc::Receiver<PeerCommand>,
 ) -> String {
     let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
@@ -103,11 +120,18 @@ async fn run_peer(
 
     let (mut reader, mut writer) = stream.into_split();
     let writer_task = tokio::spawn(async move {
-        while let Some(block) = cmd_rx.recv().await {
-            let message = Message::Request {
-                index: block.piece,
-                begin: block.begin,
-                length: block.length,
+        while let Some(command) = cmd_rx.recv().await {
+            let message = match command {
+                PeerCommand::Request(block) => Message::Request {
+                    index: block.piece,
+                    begin: block.begin,
+                    length: block.length,
+                },
+                PeerCommand::Unchoke => Message::Unchoke,
+                PeerCommand::Choke => Message::Choke,
+                PeerCommand::Have(piece) => Message::Have(piece),
+                PeerCommand::Bitfield(bytes) => Message::Bitfield(bytes),
+                PeerCommand::Piece { index, begin, data } => Message::Piece { index, begin, data },
             };
             if writer.write_all(&message.encode()).await.is_err() {
                 break;
@@ -168,12 +192,25 @@ fn handle_message(
         Message::Unchoke => {
             let _ = events_tx.send(PeerEvent::Unchoked { peer });
         }
-        Message::Interested
-        | Message::NotInterested
-        | Message::Request { .. }
-        | Message::Cancel { .. }
-        | Message::Port(_)
-        | Message::Unknown { .. } => {}
+        Message::Interested => {
+            let _ = events_tx.send(PeerEvent::Interested { peer });
+        }
+        Message::NotInterested => {
+            let _ = events_tx.send(PeerEvent::NotInterested { peer });
+        }
+        Message::Request {
+            index,
+            begin,
+            length,
+        } => {
+            let _ = events_tx.send(PeerEvent::Request {
+                peer,
+                index,
+                begin,
+                length,
+            });
+        }
+        Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {}
         Message::Have(piece) => {
             let _ = events_tx.send(PeerEvent::Have { peer, piece });
         }
