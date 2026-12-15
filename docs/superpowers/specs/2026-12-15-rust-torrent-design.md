@@ -185,7 +185,7 @@ ui → session → { metainfo, tracker, wire, dht, picker, storage } → bencode
 
 ### M0 基础骨架
 
-- 内容：`src/` 下各模块骨架（最小可编译接口）、`lib.rs` / `main.rs`；`bencode` 完整实现；`metainfo`（.torrent + magnet 解析）；proptest 与畸形输入测试；项目负责人确定 LICENSE 并添加 LICENSE 文件。
+- 内容：`src/` 下各模块骨架（最小可编译接口）、`lib.rs` / `main.rs`；`bencode` 完整实现；`metainfo`（.torrent + magnet 解析）；proptest 与畸形输入测试；添加 MIT LICENSE 文件（项目负责人已于 2026-12-15 选定 MIT）。
 - 验收：`cargo test` 通过；bencode 往返与畸形输入用例通过；能解析示例 `.torrent` 与 magnet 并得到正确的 v1 info hash。
 
 ### M1 可下载
@@ -229,4 +229,4 @@ ui → session → { metainfo, tracker, wire, dht, picker, storage } → bencode
 - egui 大量任务时的性能：任务表格使用虚拟化行；快照按 250 ms 节流并以 `Arc` 共享。
 - 单 package 模块化依赖可见性自律：跨模块只走公开类型接口，代码评审时检查；重构时保持依赖单向。
 - v2/hybrid、协议加密、web seed、uTP 推迟到 M5；M1–M4 只针对 v1 over TCP，避免过早扩大协议面。
-- 不复制 qBittorrent 代码；LICENSE 在 M0 由项目负责人确定，本设计不依赖具体许可类型。
+- 不复制 qBittorrent 代码；许可证已选定为 MIT（2026-12-15），M0 添加 LICENSE 文件。
