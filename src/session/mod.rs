@@ -1,6 +1,7 @@
 //! Session：torrent 任务生命周期、队列/限速与持久化（M2）。
 
 mod choke;
+mod client;
 mod details;
 mod peer;
 mod rate;
@@ -10,6 +11,10 @@ mod torrent;
 #[cfg(test)]
 mod tests;
 
+pub use client::{
+    AddTorrentSource, FilePreview, MAX_TORRENT_BYTES, SessionClient, TORRENT_URL_TIMEOUT,
+    TorrentInspection, fetch_torrent_url, inspect_torrent_bytes, parse_add_source,
+};
 pub use details::{
     FileDetails, PeerDetails, SessionEvent, TorrentDetails, TrackerDetails, compute_rate,
 };
@@ -148,6 +153,12 @@ pub enum SessionError {
     MetadataUnavailable,
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("session command channel closed")]
+    ChannelClosed,
+    #[error("invalid torrent: {0}")]
+    InvalidTorrent(String),
+    #[error("torrent fetch failed: {0}")]
+    TorrentFetch(String),
 }
 
 pub struct Session {

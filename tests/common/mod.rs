@@ -1091,3 +1091,48 @@ pub async fn spawn_stall_metadata_peer(info_hash: [u8; 20]) -> (SocketAddr, Join
     });
     (addr, task)
 }
+
+/// 极简本地 HTTP 文件服务器：对每个连接读取请求头至 `\r\n\r\n` 后返回固定状态码与 body，
+/// 附带 Content-Length 与 Connection: close；连接错误忽略并继续 accept。
+pub async fn spawn_http_file(body: Vec<u8>, status: u16) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Status",
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (addr, task)
+}

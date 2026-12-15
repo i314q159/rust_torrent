@@ -1,0 +1,508 @@
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rust_torrent::metainfo::MagnetLink;
+use rust_torrent::session::{
+    AddTorrentOptions, AddTorrentSource, FilePreview, MAX_TORRENT_BYTES, Session, SessionClient,
+    SessionConfig, SessionError, SessionEvent, SessionSnapshot, TorrentId, TorrentInspection,
+    TorrentState, parse_add_source,
+};
+use tokio::sync::{broadcast, oneshot, watch};
+
+fn make_bytes(len: usize, modulo: u32, salt: u8) -> Vec<u8> {
+    (0..len)
+        .map(|index| ((index as u32 % modulo) as u8).wrapping_add(salt))
+        .collect()
+}
+
+async fn reply<T>(rx: oneshot::Receiver<Result<T, SessionError>>) -> Result<T, SessionError> {
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("command reply timed out")
+        .expect("command reply channel dropped")
+}
+
+async fn wait_for_state(
+    snapshots: &mut watch::Receiver<Arc<SessionSnapshot>>,
+    id: TorrentId,
+    state: TorrentState,
+    timeout: Duration,
+) {
+    let wait = async {
+        loop {
+            if let Some(status) = snapshots
+                .borrow_and_update()
+                .torrents
+                .iter()
+                .find(|status| status.id == id)
+            {
+                if status.state == state {
+                    return;
+                }
+            }
+            if snapshots.changed().await.is_err() {
+                panic!("snapshot channel closed while waiting for {id:?} {state:?}");
+            }
+        }
+    };
+    tokio::time::timeout(timeout, wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {id:?} to reach {state:?}"));
+}
+
+fn drain_events(events: &mut broadcast::Receiver<SessionEvent>) -> Vec<SessionEvent> {
+    let mut collected = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(event) => collected.push(event),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    collected
+}
+
+#[tokio::test]
+async fn client_drives_add_pause_resume_remove_and_details() {
+    let piece_length = 16_384u32;
+    let data1 = make_bytes(70 * 1024, 251, 7);
+    let data2 = make_bytes(40_000, 233, 3);
+    let placeholder1 = common::single_file_torrent(
+        "first.bin",
+        &data1,
+        piece_length,
+        "http://127.0.0.1:1/announce",
+    );
+    let placeholder2 = common::single_file_torrent(
+        "second.bin",
+        &data2,
+        piece_length,
+        "http://127.0.0.1:1/announce",
+    );
+    let (seeder1_addr, seeder1_task) = common::spawn_seeder(placeholder1, data1.clone()).await;
+    let (seeder2_addr, seeder2_task) = common::spawn_seeder(placeholder2, data2.clone()).await;
+    let (tracker_addr, _tracker_requests, tracker_task) =
+        common::spawn_http_tracker(vec![seeder1_addr, seeder2_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta1 = common::single_file_torrent("first.bin", &data1, piece_length, &tracker_url);
+    let meta2 = common::single_file_torrent("second.bin", &data2, piece_length, &tracker_url);
+
+    let data_dir = common::TempDir::new();
+    let save_dir = common::TempDir::new();
+    let torrent_dir = common::TempDir::new();
+    let first_path = torrent_dir.path.join("first.torrent");
+    let second_path = torrent_dir.path.join("second.torrent");
+    std::fs::write(&first_path, &meta1.raw_bytes).unwrap();
+    std::fs::write(&second_path, &meta2.raw_bytes).unwrap();
+
+    let session = Session::open(&data_dir.path).unwrap();
+    let client = SessionClient::spawn(session);
+    assert!(client.load_errors().is_empty());
+    assert_eq!(client.initial_config().max_connections, 50);
+    let mut snapshots = client.snapshot_receiver();
+    let mut events = client.subscribe_events();
+
+    let inspection: TorrentInspection = reply(client.inspect_torrent(first_path.clone()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(inspection.name, "first.bin");
+    assert_eq!(inspection.info_hash, meta1.info_hash.to_hex());
+    assert_eq!(inspection.total_length, data1.len() as u64);
+    assert_eq!(inspection.piece_length, piece_length);
+    assert_eq!(
+        inspection.files,
+        vec![FilePreview {
+            path: "first.bin".to_owned(),
+            length: data1.len() as u64,
+        }]
+    );
+    assert_eq!(inspection.trackers, vec![tracker_url.clone()]);
+
+    let options = AddTorrentOptions {
+        save_path: save_dir.path.clone(),
+        file_priorities: vec![],
+        start_paused: false,
+    };
+    let id1 = reply(client.add_torrent_file(first_path, options.clone()).unwrap())
+        .await
+        .unwrap();
+    wait_for_state(
+        &mut snapshots,
+        id1,
+        TorrentState::Completed,
+        Duration::from_secs(15),
+    )
+    .await;
+
+    let completed_events = drain_events(&mut events);
+    assert!(
+        completed_events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Completed { id, name } if *id == id1 && name == "first.bin"
+        )),
+        "missing Completed event for id1: {completed_events:?}"
+    );
+
+    let details = tokio::time::timeout(Duration::from_secs(10), client.details(id1).unwrap())
+        .await
+        .expect("details reply timed out")
+        .expect("details reply channel dropped")
+        .expect("details for id1 should exist");
+    assert_eq!(details.id, id1);
+    assert_eq!(details.name, "first.bin");
+    assert_eq!(details.save_path, save_dir.path);
+    assert_eq!(details.files.len(), 1);
+    assert_eq!(details.files[0].path, "first.bin");
+    assert_eq!(details.files[0].length, data1.len() as u64);
+    assert_eq!(details.files[0].downloaded, data1.len() as u64);
+    let expected_pieces = (data1.len() as u64).div_ceil(u64::from(piece_length)) as usize;
+    assert_eq!(details.pieces_owned.len(), expected_pieces);
+    assert!(details.pieces_owned.iter().all(|owned| *owned));
+    let mut peers = details.peers;
+    let peer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while peers.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < peer_deadline,
+            "expected client.details peers to be populated"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        peers = tokio::time::timeout(Duration::from_secs(10), client.details(id1).unwrap())
+            .await
+            .expect("details reply timed out")
+            .expect("details reply channel dropped")
+            .expect("details for id1 should exist")
+            .peers;
+    }
+    assert!(
+        peers.iter().any(|peer| peer.addr == seeder1_addr),
+        "expected seeder {seeder1_addr} in details peers: {peers:?}"
+    );
+
+    // 错误长度不改变优先级，只验证命令转发与会话错误回传。
+    let err = reply(client.set_file_priorities(id1, vec![]).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::InvalidOptions(_)),
+        "unexpected error: {err:?}"
+    );
+
+    let id2 = reply(client.add_torrent_file(second_path, options).unwrap())
+        .await
+        .unwrap();
+    wait_for_state(
+        &mut snapshots,
+        id2,
+        TorrentState::Completed,
+        Duration::from_secs(15),
+    )
+    .await;
+    let second_events = drain_events(&mut events);
+    assert!(
+        second_events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Completed { id, name } if *id == id2 && name == "second.bin"
+        )),
+        "missing Completed event for id2: {second_events:?}"
+    );
+
+    reply(client.pause(id2).unwrap()).await.unwrap();
+    wait_for_state(
+        &mut snapshots,
+        id2,
+        TorrentState::Paused,
+        Duration::from_secs(5),
+    )
+    .await;
+    reply(client.resume(id2).unwrap()).await.unwrap();
+    wait_for_state(
+        &mut snapshots,
+        id2,
+        TorrentState::Completed,
+        Duration::from_secs(15),
+    )
+    .await;
+
+    reply(client.remove(id2, true).unwrap()).await.unwrap();
+    let removed_from_snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !snapshots
+                .borrow_and_update()
+                .torrents
+                .iter()
+                .any(|status| status.id == id2)
+            {
+                return true;
+            }
+            if snapshots.changed().await.is_err() {
+                return false;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(removed_from_snapshot, "timed out waiting for removal from snapshot");
+    assert!(save_dir.path.join("first.bin").exists());
+    assert!(!save_dir.path.join("second.bin").exists());
+    let saw_removed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut seen = drain_events(&mut events);
+        loop {
+            if seen.iter().any(|event| matches!(
+                event,
+                SessionEvent::Removed { id, name } if *id == id2 && name == "second.bin"
+            )) {
+                return true;
+            }
+            match events.recv().await {
+                Ok(event) => seen.push(event),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(saw_removed, "missing Removed event for id2");
+
+    let updated = reply(
+        client
+            .update_config(SessionConfig {
+                download_limit: Some(65536),
+                max_connections: 999,
+                ..client.initial_config()
+            })
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.max_connections, 200);
+    assert_eq!(updated.download_limit, Some(65536));
+
+    drop(client);
+    let session_released = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if snapshots.changed().await.is_err() {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(session_released, "client did not release session after drop");
+
+    let reopened = Session::open(&data_dir.path).unwrap();
+    let config = reopened.config();
+    assert_eq!(config.max_connections, 200);
+    assert_eq!(config.download_limit, Some(65536));
+    drop(reopened);
+
+    seeder1_task.abort();
+    seeder2_task.abort();
+    tracker_task.abort();
+}
+
+#[tokio::test]
+async fn client_adds_torrent_from_http_url_and_rejects_invalid_responses() {
+    let content = make_bytes(40_000, 233, 7);
+    let placeholder = common::single_file_torrent(
+        "data.bin",
+        &content,
+        16_384,
+        "http://127.0.0.1:1/announce",
+    );
+    let (seeder_addr, seeder_task) = common::spawn_seeder(placeholder, content.clone()).await;
+    let (tracker_addr, _tracker_requests, tracker_task) =
+        common::spawn_http_tracker(vec![seeder_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::single_file_torrent("data.bin", &content, 16_384, &tracker_url);
+
+    let (http_addr, http_task) = common::spawn_http_file(meta.raw_bytes.clone(), 200).await;
+    let save_dir = common::TempDir::new();
+    let client = SessionClient::spawn(Session::new(SessionConfig::default()));
+    let mut snapshots = client.snapshot_receiver();
+    let options = AddTorrentOptions {
+        save_path: save_dir.path.clone(),
+        file_priorities: vec![],
+        start_paused: false,
+    };
+
+    let id = reply(
+        client
+            .add_torrent_url(format!("http://{http_addr}/file.torrent"), options.clone())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    wait_for_state(
+        &mut snapshots,
+        id,
+        TorrentState::Completed,
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(save_dir.path.join("data.bin")).unwrap(),
+        content
+    );
+    http_task.abort();
+
+    let (big_addr, big_task) =
+        common::spawn_http_file(vec![0u8; MAX_TORRENT_BYTES + 1], 200).await;
+    let err = reply(
+        client
+            .add_torrent_url(format!("http://{big_addr}/big.torrent"), options.clone())
+            .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        SessionError::InvalidTorrent(message) => {
+            assert!(message.contains("exceeds"), "unexpected message: {message}")
+        }
+        other => panic!("expected InvalidTorrent for oversize body, got {other:?}"),
+    }
+    big_task.abort();
+
+    let (not_found_addr, not_found_task) =
+        common::spawn_http_file(b"missing".to_vec(), 404).await;
+    let err = reply(
+        client
+            .add_torrent_url(
+                format!("http://{not_found_addr}/missing.torrent"),
+                options.clone(),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        SessionError::TorrentFetch(message) => {
+            assert!(message.contains("404"), "unexpected message: {message}")
+        }
+        other => panic!("expected TorrentFetch for 404, got {other:?}"),
+    }
+    not_found_task.abort();
+
+    let err = reply(
+        client
+            .add_torrent_url("ftp://example.com/x".to_owned(), options)
+            .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::TorrentFetch(message) if message.contains("unsupported URL scheme")),
+        "unexpected error: {err:?}"
+    );
+
+    let missing = save_dir.path.join("does-not-exist.torrent");
+    let err = client
+        .inspect_torrent(missing)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::InvalidTorrent(message) if !message.is_empty()),
+        "unexpected error: {err:?}"
+    );
+
+    drop(client);
+    seeder_task.abort();
+    tracker_task.abort();
+}
+
+#[tokio::test]
+async fn pex_disabled_prevents_pex_peer_discovery() {
+    let content: Vec<u8> = (0..40_000u32).map(|index| (index % 219) as u8).collect();
+    let placeholder = common::single_file_torrent(
+        "data.bin",
+        &content,
+        16_384,
+        "http://127.0.0.1:1/announce",
+    );
+    let info_hash = placeholder.info_hash.0;
+    let (seeder_addr, seeder_task) = common::spawn_seeder(placeholder, content.clone()).await;
+    let (announcer_addr, announcer_task) =
+        common::spawn_pex_announcer(info_hash, vec![seeder_addr]).await;
+    let (tracker_addr, _tracker_requests, tracker_task) =
+        common::spawn_http_tracker(vec![announcer_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::single_file_torrent("data.bin", &content, 16_384, &tracker_url);
+
+    let dir = common::TempDir::new();
+    let session = Session::new(SessionConfig {
+        pex_enabled: false,
+        ..SessionConfig::default()
+    });
+    let id = session.add_torrent(meta, dir.path.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let status = session.status(id).expect("status for added torrent");
+    assert_ne!(
+        status.state,
+        TorrentState::Completed,
+        "PEX-disabled session must not complete via a PEX-discovered peer"
+    );
+    assert_eq!(
+        status.completed_pieces, 0,
+        "PEX-disabled session must not receive pieces via PEX"
+    );
+    assert_eq!(status.downloaded, 0);
+
+    drop(session);
+    seeder_task.abort();
+    announcer_task.abort();
+    tracker_task.abort();
+}
+
+#[tokio::test]
+async fn client_captures_load_errors_at_startup() {
+    let data_dir = common::TempDir::new();
+    let torrents_dir = data_dir.path.join("torrents");
+    std::fs::create_dir_all(&torrents_dir).unwrap();
+    std::fs::write(torrents_dir.join("broken.torrent"), b"definitely not bencode").unwrap();
+
+    let session = Session::open(&data_dir.path).unwrap();
+    let client = SessionClient::spawn(session);
+    let errors = client.load_errors();
+    assert!(!errors.is_empty(), "expected load errors");
+    assert!(
+        errors.iter().any(|error| error.contains("broken.torrent")),
+        "load errors should mention the corrupt file: {errors:?}"
+    );
+    drop(client);
+}
+
+#[test]
+fn parse_add_source_classifies_magnet_and_urls() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let uri = format!("magnet:?xt=urn:btih:{hash}&dn=demo");
+    let expected = MagnetLink::parse(&uri).unwrap();
+    assert_eq!(
+        parse_add_source(&format!("  {uri}\n")).unwrap(),
+        AddTorrentSource::Magnet(expected)
+    );
+    let upper = format!("MAGNET:?xt=urn:btih:{hash}");
+    match parse_add_source(&format!("\t{upper}  ")).unwrap() {
+        AddTorrentSource::Magnet(magnet) => assert_eq!(magnet.info_hash.to_hex(), hash),
+        other => panic!("expected magnet source, got {other:?}"),
+    }
+    assert_eq!(
+        parse_add_source("  https://example.com/a.torrent ").unwrap(),
+        AddTorrentSource::Url("https://example.com/a.torrent".to_owned())
+    );
+    assert_eq!(
+        parse_add_source("HTTP://example.com/a.torrent").unwrap(),
+        AddTorrentSource::Url("HTTP://example.com/a.torrent".to_owned())
+    );
+    let generic = "source must be a magnet link or an http(s) URL";
+    assert_eq!(parse_add_source("").unwrap_err(), generic);
+    assert_eq!(parse_add_source("   ").unwrap_err(), generic);
+    assert_eq!(parse_add_source("ftp://example.com/x").unwrap_err(), generic);
+    assert_eq!(parse_add_source("just some text").unwrap_err(), generic);
+    let magnet_error = parse_add_source("magnet:broken").unwrap_err();
+    assert!(!magnet_error.is_empty());
+    assert_ne!(magnet_error, generic);
+}

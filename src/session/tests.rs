@@ -1117,3 +1117,169 @@ fn is_current_generation_matches_only_current_generation() {
     session.inner.generations.lock().unwrap().remove(&id);
     assert!(!session.inner.is_current_generation(id, 7));
 }
+
+#[test]
+fn parse_add_source_handles_magnet_url_and_invalid_input() {
+    let uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=demo";
+    let expected = MagnetLink::parse(uri).unwrap();
+    assert_eq!(
+        parse_add_source(uri).unwrap(),
+        AddTorrentSource::Magnet(expected)
+    );
+    let upper = "MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    assert!(matches!(
+        parse_add_source(&format!(" \t{upper}\n")).unwrap(),
+        AddTorrentSource::Magnet(magnet)
+            if magnet.info_hash.to_hex() == "0123456789abcdef0123456789abcdef01234567"
+    ));
+    assert_eq!(
+        parse_add_source("  http://example.com/a.torrent  ").unwrap(),
+        AddTorrentSource::Url("http://example.com/a.torrent".to_owned())
+    );
+    assert_eq!(
+        parse_add_source("HtTpS://example.com/a.torrent").unwrap(),
+        AddTorrentSource::Url("HtTpS://example.com/a.torrent".to_owned())
+    );
+    let generic = "source must be a magnet link or an http(s) URL";
+    assert_eq!(parse_add_source("").unwrap_err(), generic);
+    assert_eq!(parse_add_source("   ").unwrap_err(), generic);
+    assert_eq!(parse_add_source("ftp://example.com/a.torrent").unwrap_err(), generic);
+    assert_eq!(parse_add_source("C:\\files\\a.torrent").unwrap_err(), generic);
+    let magnet_error = parse_add_source("magnet:broken").unwrap_err();
+    assert!(!magnet_error.is_empty());
+    assert_ne!(magnet_error, generic);
+}
+
+#[test]
+fn inspect_torrent_bytes_parses_metadata_and_rejects_garbage() {
+    use std::collections::BTreeMap;
+
+    use sha1::{Digest, Sha1};
+
+    use crate::bencode::{Value, encode};
+
+    let data = b"hello world payload";
+    let digest = Sha1::digest(data);
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), Value::Int(data.len() as i64));
+    info.insert(b"name".to_vec(), Value::Bytes(b"sample.bin".to_vec()));
+    info.insert(b"piece length".to_vec(), Value::Int(16_384));
+    info.insert(b"pieces".to_vec(), Value::Bytes(digest.to_vec()));
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        Value::Bytes(b"http://tracker.example/announce".to_vec()),
+    );
+    root.insert(b"info".to_vec(), Value::Dict(info));
+    let bytes = encode(&Value::Dict(root));
+
+    let inspection = inspect_torrent_bytes(&bytes).unwrap();
+    assert_eq!(inspection.name, "sample.bin");
+    assert_eq!(inspection.total_length, data.len() as u64);
+    assert_eq!(inspection.piece_length, 16_384);
+    assert_eq!(inspection.info_hash.len(), 40);
+    assert_eq!(
+        inspection.files,
+        vec![FilePreview {
+            path: "sample.bin".to_owned(),
+            length: data.len() as u64,
+        }]
+    );
+    assert_eq!(inspection.trackers, vec!["http://tracker.example/announce".to_owned()]);
+
+    let err = inspect_torrent_bytes(b"garbage").unwrap_err();
+    assert!(matches!(err, SessionError::InvalidTorrent(_)), "{err:?}");
+}
+
+#[test]
+fn client_returns_channel_closed_after_runtime_shutdown() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = {
+        let _guard = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        SessionClient::spawn(session)
+    };
+    drop(runtime);
+    assert!(matches!(
+        client.pause(TorrentId(1)),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.resume(TorrentId(1)),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.remove(TorrentId(1), false),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.details(TorrentId(1)),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.update_config(SessionConfig::default()),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.inspect_torrent(PathBuf::from("missing.torrent")),
+        Err(SessionError::ChannelClosed)
+    ));
+    assert!(matches!(
+        client.add_magnet(
+            MagnetLink::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            AddTorrentOptions::new(".")
+        ),
+        Err(SessionError::ChannelClosed)
+    ));
+}
+
+#[tokio::test]
+async fn client_add_magnet_with_start_paused_leaves_task_paused() {
+    let client = SessionClient::spawn(Session::new(SessionConfig::default()));
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let magnet = MagnetLink::parse(&format!("magnet:?xt=urn:btih:{hash}")).unwrap();
+    let options = AddTorrentOptions {
+        save_path: PathBuf::from("unused-save-dir"),
+        file_priorities: Vec::new(),
+        start_paused: true,
+    };
+    let id = client
+        .add_magnet(magnet, options)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut snapshots = client.snapshot_receiver();
+    let wait = async {
+        loop {
+            if let Some(status) = snapshots
+                .borrow_and_update()
+                .torrents
+                .iter()
+                .find(|status| status.id == id)
+            {
+                if status.state == TorrentState::Paused {
+                    return;
+                }
+            }
+            if snapshots.changed().await.is_err() {
+                panic!("snapshot channel closed while waiting for paused magnet task");
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("timed out waiting for paused magnet task");
+    let details = client
+        .details(id)
+        .unwrap()
+        .await
+        .unwrap()
+        .expect("magnet details should exist");
+    assert_eq!(details.name, hash);
+    assert_eq!(details.info_hash.as_deref(), Some(hash));
+}

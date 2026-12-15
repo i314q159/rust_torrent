@@ -1,0 +1,458 @@
+//! UI 侧会话客户端：有界命令通道、阻塞操作卸载与 HTTP(S) 种子获取。
+//!
+//! UI 线程只负责把命令非阻塞地投递到有界队列（容量 64），并拿到一个 oneshot 接收端
+//! 在后续帧中轮询结果；实际的解析、文件读取、网络请求与会话变更都在 actor 任务中完成。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::spawn_blocking;
+
+use super::{
+    AddTorrentOptions, Session, SessionConfig, SessionError, SessionEvent, SessionSnapshot,
+    TorrentDetails, TorrentId,
+};
+use crate::metainfo::{MagnetLink, TorrentMeta};
+use crate::picker::FilePriority;
+
+/// .torrent 字节上限（本地文件与远端下载共用）。
+pub const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
+/// 远端 .torrent 下载的总超时（连接、响应头与响应体合计）。
+pub const TORRENT_URL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 命令通道容量：队列满时非阻塞投递返回 ChannelClosed，避免阻塞 UI 线程。
+const COMMAND_CHANNEL_CAPACITY: usize = 64;
+
+/// 添加来源：磁力链接、HTTP(S) URL 或本地 .torrent 文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddTorrentSource {
+    Magnet(MagnetLink),
+    Url(String),
+    File(PathBuf),
+}
+
+/// 解析添加输入：trim 后以大小写不敏感的 magnet: / http:// / https:// 分类；
+/// 磁力链接解析失败时返回 MagnetLink::parse 的错误描述，其余输入返回固定提示。
+pub fn parse_add_source(text: &str) -> Result<AddTorrentSource, String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        return MagnetLink::parse(trimmed)
+            .map(AddTorrentSource::Magnet)
+            .map_err(|err| err.to_string());
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(AddTorrentSource::Url(trimmed.to_owned()));
+    }
+    Err("source must be a magnet link or an http(s) URL".to_owned())
+}
+
+/// 单个文件的预览信息（用于添加任务前的 .torrent 检查）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePreview {
+    pub path: String,
+    pub length: u64,
+}
+
+/// .torrent 的解析摘要（不创建任务、不触碰磁盘）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentInspection {
+    pub name: String,
+    pub info_hash: String,
+    pub total_length: u64,
+    pub piece_length: u32,
+    pub files: Vec<FilePreview>,
+    pub trackers: Vec<String>,
+}
+
+/// 从 .torrent 字节解析摘要；解析失败映射为 SessionError::InvalidTorrent。
+pub fn inspect_torrent_bytes(data: &[u8]) -> Result<TorrentInspection, SessionError> {
+    let meta = parse_torrent_meta(data)?;
+    Ok(TorrentInspection {
+        name: meta.name.clone(),
+        info_hash: meta.info_hash.to_hex(),
+        total_length: meta.total_length,
+        piece_length: meta.piece_length,
+        files: meta
+            .files
+            .iter()
+            .map(|file| FilePreview {
+                path: file.display_path(),
+                length: file.length,
+            })
+            .collect(),
+        trackers: meta.trackers.clone(),
+    })
+}
+
+fn parse_torrent_meta(data: &[u8]) -> Result<TorrentMeta, SessionError> {
+    TorrentMeta::from_bytes(data).map_err(|err| SessionError::InvalidTorrent(err.to_string()))
+}
+
+fn read_torrent_file(path: &Path) -> Result<Vec<u8>, SessionError> {
+    let display = path.display();
+    let metadata = std::fs::metadata(path)
+        .map_err(|err| SessionError::InvalidTorrent(format!("failed to read {display}: {err}")))?;
+    if metadata.len() > MAX_TORRENT_BYTES as u64 {
+        return Err(SessionError::InvalidTorrent(format!(
+            "torrent file exceeds maximum size of {MAX_TORRENT_BYTES} bytes"
+        )));
+    }
+    let data = std::fs::read(path)
+        .map_err(|err| SessionError::InvalidTorrent(format!("failed to read {display}: {err}")))?;
+    if data.len() > MAX_TORRENT_BYTES {
+        return Err(SessionError::InvalidTorrent(format!(
+            "torrent file exceeds maximum size of {MAX_TORRENT_BYTES} bytes"
+        )));
+    }
+    Ok(data)
+}
+
+fn read_and_parse_torrent_file(path: PathBuf) -> Result<TorrentMeta, SessionError> {
+    let data = read_torrent_file(&path)?;
+    parse_torrent_meta(&data)
+}
+
+/// 流式抓取远端 .torrent：仅接受 http/https，30 s 总超时，响应超过
+/// MAX_TORRENT_BYTES 立即中止；非 2xx 状态映射为 TorrentFetch。
+pub async fn fetch_torrent_url(url: &str) -> Result<Vec<u8>, SessionError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(SessionError::TorrentFetch(
+            "unsupported URL scheme".to_owned(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(TORRENT_URL_TIMEOUT)
+        .build()
+        .map_err(|err| SessionError::TorrentFetch(err.to_string()))?;
+    let mut response = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|err| SessionError::TorrentFetch(err.to_string()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(SessionError::TorrentFetch(format!("http status {status}")));
+    }
+    let mut data = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|err| SessionError::TorrentFetch(err.to_string()))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if data.len().saturating_add(chunk.len()) > MAX_TORRENT_BYTES {
+            return Err(SessionError::InvalidTorrent(format!(
+                "torrent response exceeds maximum size of {MAX_TORRENT_BYTES} bytes"
+            )));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// 需要在命令 actor 中串行执行的命令；每个命令都携带一个回复通道。
+enum Command {
+    AddMagnet {
+        magnet: MagnetLink,
+        options: AddTorrentOptions,
+        reply: oneshot::Sender<Result<TorrentId, SessionError>>,
+    },
+    AddTorrentFile {
+        path: PathBuf,
+        options: AddTorrentOptions,
+        reply: oneshot::Sender<Result<TorrentId, SessionError>>,
+    },
+    AddTorrentUrl {
+        url: String,
+        options: AddTorrentOptions,
+        reply: oneshot::Sender<Result<TorrentId, SessionError>>,
+    },
+    InspectTorrent {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<TorrentInspection, SessionError>>,
+    },
+    Pause {
+        id: TorrentId,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Resume {
+        id: TorrentId,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Remove {
+        id: TorrentId,
+        delete_files: bool,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetFilePriorities {
+        id: TorrentId,
+        priorities: Vec<FilePriority>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    UpdateConfig {
+        config: SessionConfig,
+        reply: oneshot::Sender<Result<SessionConfig, SessionError>>,
+    },
+    Details {
+        id: TorrentId,
+        reply: oneshot::Sender<Option<TorrentDetails>>,
+    },
+}
+
+/// 面向 UI 的会话客户端。创建需在 tokio runtime 上下文中调用；命令方法本身同步返回，
+/// 不阻塞 UI 线程，结果通过返回的 oneshot 接收端异步取得。
+pub struct SessionClient {
+    commands: mpsc::Sender<Command>,
+    snapshot_rx: watch::Receiver<Arc<SessionSnapshot>>,
+    events: broadcast::Sender<SessionEvent>,
+    initial_config: SessionConfig,
+    load_errors: Vec<String>,
+}
+
+impl SessionClient {
+    /// 启动串行命令 actor 并缓存初始快照订阅读取端、事件发送端、配置与加载错误。
+    ///
+    /// 无 tokio runtime 时丢弃命令接收端，后续命令立即返回 SessionError::ChannelClosed
+    /// 而不是永久挂起。
+    pub fn spawn(session: Session) -> Self {
+        session.ensure_publisher();
+        let snapshot_rx = session.subscribe_snapshot();
+        let events = session.events_sender();
+        let initial_config = session.config();
+        let load_errors = session.load_errors();
+        let session = Arc::new(session);
+        let (commands, mut rx) = mpsc::channel::<Command>(COMMAND_CHANNEL_CAPACITY);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    while let Some(command) = rx.recv().await {
+                        handle_command(&session, command).await;
+                    }
+                });
+            }
+            Err(_) => drop(rx),
+        }
+        Self {
+            commands,
+            snapshot_rx,
+            events,
+            initial_config,
+            load_errors,
+        }
+    }
+
+    pub fn snapshot_receiver(&self) -> watch::Receiver<Arc<SessionSnapshot>> {
+        self.snapshot_rx.clone()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn initial_config(&self) -> SessionConfig {
+        self.initial_config.clone()
+    }
+
+    pub fn load_errors(&self) -> Vec<String> {
+        self.load_errors.clone()
+    }
+
+    fn send<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<oneshot::Receiver<T>, SessionError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.commands
+            .try_send(make(reply_tx))
+            .map_err(|_| SessionError::ChannelClosed)?;
+        Ok(reply_rx)
+    }
+
+    pub fn add_magnet(
+        &self,
+        magnet: MagnetLink,
+        options: AddTorrentOptions,
+    ) -> Result<oneshot::Receiver<Result<TorrentId, SessionError>>, SessionError> {
+        self.send(move |reply| Command::AddMagnet {
+            magnet,
+            options,
+            reply,
+        })
+    }
+
+    pub fn add_torrent_file(
+        &self,
+        path: PathBuf,
+        options: AddTorrentOptions,
+    ) -> Result<oneshot::Receiver<Result<TorrentId, SessionError>>, SessionError> {
+        self.send(move |reply| Command::AddTorrentFile {
+            path,
+            options,
+            reply,
+        })
+    }
+
+    pub fn add_torrent_url(
+        &self,
+        url: String,
+        options: AddTorrentOptions,
+    ) -> Result<oneshot::Receiver<Result<TorrentId, SessionError>>, SessionError> {
+        self.send(move |reply| Command::AddTorrentUrl {
+            url,
+            options,
+            reply,
+        })
+    }
+
+    pub fn inspect_torrent(
+        &self,
+        path: PathBuf,
+    ) -> Result<oneshot::Receiver<Result<TorrentInspection, SessionError>>, SessionError> {
+        self.send(move |reply| Command::InspectTorrent { path, reply })
+    }
+
+    pub fn pause(
+        &self,
+        id: TorrentId,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::Pause { id, reply })
+    }
+
+    pub fn resume(
+        &self,
+        id: TorrentId,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::Resume { id, reply })
+    }
+
+    pub fn remove(
+        &self,
+        id: TorrentId,
+        delete_files: bool,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::Remove {
+            id,
+            delete_files,
+            reply,
+        })
+    }
+
+    pub fn set_file_priorities(
+        &self,
+        id: TorrentId,
+        priorities: Vec<FilePriority>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetFilePriorities {
+            id,
+            priorities,
+            reply,
+        })
+    }
+
+    pub fn update_config(
+        &self,
+        config: SessionConfig,
+    ) -> Result<oneshot::Receiver<Result<SessionConfig, SessionError>>, SessionError> {
+        self.send(move |reply| Command::UpdateConfig { config, reply })
+    }
+
+    pub fn details(
+        &self,
+        id: TorrentId,
+    ) -> Result<oneshot::Receiver<Option<TorrentDetails>>, SessionError> {
+        self.send(move |reply| Command::Details { id, reply })
+    }
+}
+
+async fn handle_command(session: &Arc<Session>, command: Command) {
+    match command {
+        Command::AddMagnet {
+            magnet,
+            options,
+            reply,
+        } => {
+            // Session::add_magnet 仅接收保存目录；start_paused 通过添加后立即暂停实现，
+            // 元数据尚未到达时 file_priorities 暂不适用。
+            let result = session
+                .add_magnet(magnet, options.save_path)
+                .and_then(|id| {
+                    if options.start_paused {
+                        session.pause_torrent(id).map(|()| id)
+                    } else {
+                        Ok(id)
+                    }
+                });
+            let _ = reply.send(result);
+        }
+        Command::AddTorrentFile {
+            path,
+            options,
+            reply,
+        } => {
+            let result = spawn_blocking(move || read_and_parse_torrent_file(path))
+                .await
+                .map_err(|err| {
+                    SessionError::InvalidTorrent(format!("torrent file task failed: {err}"))
+                })
+                .and_then(|parsed| parsed)
+                .and_then(|meta| session.add_torrent_with_options(meta, options));
+            let _ = reply.send(result);
+        }
+        Command::AddTorrentUrl {
+            url,
+            options,
+            reply,
+        } => {
+            let result = match fetch_torrent_url(&url).await {
+                Ok(data) => parse_torrent_meta(&data)
+                    .and_then(|meta| session.add_torrent_with_options(meta, options)),
+                Err(err) => Err(err),
+            };
+            let _ = reply.send(result);
+        }
+        Command::InspectTorrent { path, reply } => {
+            let result = spawn_blocking(move || {
+                let data = read_torrent_file(&path)?;
+                inspect_torrent_bytes(&data)
+            })
+            .await
+            .map_err(|err| {
+                SessionError::InvalidTorrent(format!("torrent inspect task failed: {err}"))
+            })
+            .and_then(|inspected| inspected);
+            let _ = reply.send(result);
+        }
+        Command::Pause { id, reply } => {
+            let _ = reply.send(session.pause_torrent(id));
+        }
+        Command::Resume { id, reply } => {
+            let _ = reply.send(session.resume_torrent(id));
+        }
+        Command::Remove {
+            id,
+            delete_files,
+            reply,
+        } => {
+            let _ = reply.send(session.remove_torrent(id, delete_files));
+        }
+        Command::SetFilePriorities {
+            id,
+            priorities,
+            reply,
+        } => {
+            let _ = reply.send(session.set_file_priorities(id, &priorities));
+        }
+        Command::UpdateConfig { config, reply } => {
+            let _ = reply.send(session.apply_config(config));
+        }
+        Command::Details { id, reply } => {
+            let _ = reply.send(session.torrent_details(id));
+        }
+    }
+}
