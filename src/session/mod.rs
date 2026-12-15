@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::metainfo::{MagnetLink, TorrentMeta};
-use crate::picker::FilePriority;
+pub use crate::picker::FilePriority;
 use crate::storage::{StorageError, TorrentStorage};
 
 use self::rate::RateLimiter;

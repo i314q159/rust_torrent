@@ -1,3 +1,5 @@
-//! 桌面端入口；M4 起在此接入 eframe。
+//! 桌面端入口：启动 egui 界面。
 
-fn main() {}
+fn main() -> anyhow::Result<()> {
+    rust_torrent::ui::run()
+}
