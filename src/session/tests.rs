@@ -395,6 +395,40 @@ async fn open_skips_corrupt_resume_and_loads_valid_torrent() {
 }
 
 #[tokio::test]
+async fn open_skips_corrupt_torrent_and_loads_valid_torrent() {
+    let data_dir = temp_dir("corrupt_torrent");
+    let valid_save = temp_dir("corrupt_torrent_valid_save");
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let valid = sample_meta_named(b"valid.bin", 0);
+    persistence.save_torrent(&valid).unwrap();
+    persistence
+        .save_resume(&store::ResumeData {
+            version: store::RESUME_VERSION,
+            info_hash: valid.info_hash.to_hex(),
+            save_path: valid_save.clone(),
+            owned_bitfield: store::pack_bitfield(&[false]),
+            files: Vec::new(),
+        })
+        .unwrap();
+    std::fs::write(
+        data_dir.join("torrents").join("broken.torrent"),
+        b"this is not valid bencode",
+    )
+    .unwrap();
+
+    let session = Session::open(&data_dir).unwrap();
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.torrents.len(), 1);
+    assert_eq!(snapshot.torrents[0].name, "valid.bin");
+    let errors = session.load_errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("broken.torrent"), "{errors:?}");
+    drop(session);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&valid_save);
+}
+
+#[tokio::test]
 async fn pause_preserves_latest_progress_and_ignores_late_writes() {
     let save_dir = temp_dir("pause_latest");
     let session = Session::new(SessionConfig::default());

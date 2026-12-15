@@ -220,6 +220,43 @@ impl Persistence {
         Ok(torrents)
     }
 
+    /// 容错加载：按路径排序读取 `torrents/` 下的 `.torrent`，跳过无法读取或解析的文件，
+    /// 并将描述性错误随同成功解析的元数据一起返回。
+    pub fn load_torrents_with_errors(&self) -> (Vec<TorrentMeta>, Vec<String>) {
+        let torrents_dir = self.dir.join("torrents");
+        let read_dir = match fs::read_dir(&torrents_dir) {
+            Ok(read_dir) => read_dir,
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    vec![format!(
+                        "failed to read torrents directory {}: {err}",
+                        torrents_dir.display()
+                    )],
+                );
+            }
+        };
+        let mut paths: Vec<PathBuf> = read_dir
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "torrent"))
+            .collect();
+        paths.sort();
+        let mut torrents = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for path in paths {
+            let parsed = match fs::read(&path) {
+                Ok(bytes) => TorrentMeta::from_bytes(&bytes)
+                    .map_err(|err| format!("failed to parse torrent {}: {err}", path.display())),
+                Err(err) => Err(format!("failed to read torrent {}: {err}", path.display())),
+            };
+            match parsed {
+                Ok(meta) => torrents.push(meta),
+                Err(message) => errors.push(message),
+            }
+        }
+        (torrents, errors)
+    }
+
     pub fn save_resume(&self, resume: &ResumeData) -> Result<(), StoreError> {
         let info_hash = InfoHash::from_hex(&resume.info_hash)
             .ok_or_else(|| StoreError::InvalidResume("invalid info hash".into()))?;

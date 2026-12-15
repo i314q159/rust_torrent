@@ -261,7 +261,11 @@ impl Session {
             }
         };
         let session = Self::with_persistence(config, Some(Arc::clone(&persistence)));
-        for meta in persistence.load_torrents()? {
+        let (torrents, torrent_errors) = persistence.load_torrents_with_errors();
+        for message in torrent_errors {
+            session.record_load_error(message);
+        }
+        for meta in torrents {
             let info_hash = meta.info_hash;
             let save_path = match persistence.load_resume(&info_hash) {
                 Ok(Some(resume)) => resume.save_path,
