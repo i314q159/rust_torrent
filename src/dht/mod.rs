@@ -1,9 +1,11 @@
 //! Mainline DHT（BEP 5）。
 
 mod krpc;
+mod node;
 mod routing;
 
 pub use krpc::{KrpcError, KrpcMessage, Query, QueryMessage, ResponseData, decode, encode_error, encode_query, encode_response};
+pub use node::{DhtError, DhtNode};
 pub use routing::{K, Node, NodeId, RoutingTable, TokenManager};
 
 #[cfg(test)]
