@@ -1,6 +1,7 @@
 //! Session：torrent 任务生命周期与下载编排（M1 单 torrent 下载）。
 
 mod peer;
+pub mod store;
 mod torrent;
 
 #[cfg(test)]
