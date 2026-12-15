@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use super::peer::{PeerCommand, PeerEvent, spawn_peer};
@@ -57,18 +58,121 @@ pub(super) async fn run_torrent(
     shared: Arc<SessionInner>,
     generation: u64,
 ) {
-    let slots = shared.download_slots();
-    let Ok(permit) = slots.acquire_owned().await else {
-        return;
-    };
-    let _ = download(id, &meta, &storage, &shared, generation).await;
-    drop(permit);
+    let _ = run_torrent_inner(id, &meta, &storage, &shared, generation).await;
 }
 
-async fn discover_peers(
+async fn run_torrent_inner(
+    id: TorrentId,
     meta: &TorrentMeta,
-    shared: &SessionInner,
-) -> Result<Vec<std::net::SocketAddr>, String> {
+    storage: &Arc<TorrentStorage>,
+    shared: &Arc<SessionInner>,
+    generation: u64,
+) -> Result<(), String> {
+    let piece_count = storage.piece_count() as usize;
+    let claimed = shared.load_resume_owned(meta, piece_count);
+    let storage_clone = Arc::clone(storage);
+    let verified_owned = match tokio::task::spawn_blocking(move || {
+        let mut valid = claimed.clone();
+        for (index, claimed_bit) in claimed.iter().enumerate() {
+            if *claimed_bit && !storage_clone.verify_piece(index as u32).unwrap_or(false) {
+                valid[index] = false;
+            }
+        }
+        valid
+    })
+    .await
+    {
+        Ok(valid) => valid,
+        Err(err) => {
+            let message = format!("storage verify task failed: {err}");
+            let empty = Progress {
+                downloaded: 0,
+                uploaded: 0,
+                completed_pieces: 0,
+                connected_peers: 0,
+            };
+            publish_status(
+                shared,
+                id,
+                meta,
+                TorrentState::Failed,
+                &empty,
+                Some(message.clone()),
+                generation,
+            );
+            return Err(message);
+        }
+    };
+
+    let mut picker = Picker::new(meta.total_length, meta.piece_length);
+    let mut progress = Progress {
+        downloaded: 0,
+        uploaded: 0,
+        completed_pieces: 0,
+        connected_peers: 0,
+    };
+    for (index, &owned) in verified_owned.iter().enumerate() {
+        if owned && picker.mark_piece_owned(index as u32) {
+            progress.completed_pieces += 1;
+            progress.downloaded += storage.piece_length(index as u32) as u64;
+        }
+    }
+
+    let (download_permit, seed_permit) = if picker.is_complete() {
+        let slots = shared.seed_slots();
+        let permit = match slots.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(err) => {
+                let message = format!("seed queue closed: {err}");
+                publish_status(
+                    shared,
+                    id,
+                    meta,
+                    TorrentState::Failed,
+                    &progress,
+                    Some(message.clone()),
+                    generation,
+                );
+                return Err(message);
+            }
+        };
+        (None, Some(permit))
+    } else {
+        let slots = shared.download_slots();
+        let permit = match slots.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(err) => {
+                let message = format!("download queue closed: {err}");
+                publish_status(
+                    shared,
+                    id,
+                    meta,
+                    TorrentState::Failed,
+                    &progress,
+                    Some(message.clone()),
+                    generation,
+                );
+                return Err(message);
+            }
+        };
+        (Some(permit), None)
+    };
+
+    download(
+        id,
+        meta,
+        storage,
+        shared,
+        generation,
+        picker,
+        progress,
+        download_permit,
+        seed_permit,
+    )
+    .await
+}
+
+async fn discover_peers(meta: &TorrentMeta, shared: &SessionInner) -> Result<Vec<SocketAddr>, String> {
     if meta.trackers.is_empty() {
         return Err("torrent has no trackers".to_owned());
     }
@@ -101,28 +205,40 @@ async fn discover_peers(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download(
     id: TorrentId,
     meta: &TorrentMeta,
     storage: &Arc<TorrentStorage>,
     shared: &Arc<SessionInner>,
     generation: u64,
+    picker: Picker,
+    progress: Progress,
+    download_permit: Option<OwnedSemaphorePermit>,
+    seed_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
-    let zero_progress = Progress {
-        downloaded: 0,
-        uploaded: 0,
-        completed_pieces: 0,
-        connected_peers: 0,
-    };
+    let seeding_only = picker.is_complete();
     let peer_addresses = match discover_peers(meta, shared).await {
         Ok(addresses) => addresses,
         Err(message) => {
+            if seeding_only {
+                publish_status(
+                    shared,
+                    id,
+                    meta,
+                    TorrentState::Completed,
+                    &progress,
+                    None,
+                    generation,
+                );
+                return Ok(());
+            }
             publish_status(
                 shared,
                 id,
                 meta,
                 TorrentState::Failed,
-                &zero_progress,
+                &progress,
                 Some(message.clone()),
                 generation,
             );
@@ -131,7 +247,7 @@ async fn download(
     };
 
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let mut peers: HashMap<u64, PeerState> = HashMap::new();
+    let mut peers = HashMap::new();
     let mut seen = HashSet::new();
     let mut next_peer = 1u64;
     for address in peer_addresses
@@ -166,16 +282,17 @@ async fn download(
         storage: Arc::clone(storage),
         shared: Arc::clone(shared),
         generation,
-        progress: Progress {
-            downloaded: 0,
-            uploaded: 0,
-            completed_pieces: 0,
-            connected_peers: peers.len(),
-        },
-        picker: Picker::new(meta.total_length, meta.piece_length),
+        progress,
+        picker,
         peers,
-        received_blocks: (0..storage.piece_count()).map(|_| HashSet::new()).collect(),
+        received_blocks: (0..storage.piece_count())
+            .map(|_| HashSet::new())
+            .collect(),
         events_rx,
+        download_permit,
+        seed_permit,
+        seed_slots: shared.seed_slots(),
+        seeding: seeding_only,
     };
     downloader.run().await
 }
@@ -191,6 +308,10 @@ struct Downloader<'a> {
     peers: HashMap<u64, PeerState>,
     received_blocks: Vec<HashSet<u32>>,
     events_rx: mpsc::UnboundedReceiver<PeerEvent>,
+    download_permit: Option<OwnedSemaphorePermit>,
+    seed_permit: Option<OwnedSemaphorePermit>,
+    seed_slots: Arc<Semaphore>,
+    seeding: bool,
 }
 
 impl Drop for Downloader<'_> {
@@ -215,11 +336,21 @@ impl Downloader<'_> {
     }
 
     async fn run(mut self) -> Result<(), String> {
-        self.publish_state(TorrentState::Downloading, None);
+        if self.seeding {
+            self.publish_state(TorrentState::Completed, None);
+        } else {
+            self.publish_state(TorrentState::Downloading, None);
+        }
         let result = self.run_loop().await;
         match &result {
             Ok(()) => self.publish_state(TorrentState::Completed, None),
-            Err(message) => self.publish_state(TorrentState::Failed, Some(message.clone())),
+            Err(message) => {
+                if self.picker.is_complete() {
+                    self.publish_state(TorrentState::Completed, None);
+                } else {
+                    self.publish_state(TorrentState::Failed, Some(message.clone()));
+                }
+            }
         }
         result
     }
@@ -227,6 +358,9 @@ impl Downloader<'_> {
     async fn run_loop(&mut self) -> Result<(), String> {
         loop {
             let Some(event) = self.events_rx.recv().await else {
+                if self.picker.is_complete() {
+                    return Ok(());
+                }
                 return Err("all peers disconnected before completion".to_owned());
             };
             match event {
@@ -263,17 +397,23 @@ impl Downloader<'_> {
                     }
                     self.picker.remove_peer(peer);
                     self.progress.connected_peers = self.peers.len();
-                    self.publish_state(TorrentState::Downloading, None);
+                    self.publish_state(
+                        if self.picker.is_complete() {
+                            TorrentState::Completed
+                        } else {
+                            TorrentState::Downloading
+                        },
+                        None,
+                    );
                     if self.peers.is_empty() {
-                        return Err(format!(
-                            "all peers disconnected before completion: {reason}"
-                        ));
+                        if self.picker.is_complete() {
+                            return Ok(());
+                        }
+                        return Err(format!("all peers disconnected before completion: {reason}"));
                     }
                 }
                 PeerEvent::Block { peer, block, data } => {
-                    if self.handle_block(peer, block, data).await? {
-                        return Ok(());
-                    }
+                    self.handle_block(peer, block, data).await?;
                 }
             }
         }
@@ -290,9 +430,12 @@ impl Downloader<'_> {
             let Some(block) = self.picker.pick_for_peer(peer) else {
                 break;
             };
-            if state.cmd_tx.try_send(PeerCommand::Request(block)).is_err() {
-                self.picker.take_block(peer, &block);
-                break;
+            match state.cmd_tx.try_send(PeerCommand::Request(block)) {
+                Ok(()) => {}
+                Err(_) => {
+                    self.picker.take_block(peer, &block);
+                    break;
+                }
             }
         }
     }
@@ -309,12 +452,31 @@ impl Downloader<'_> {
         }
     }
 
-    async fn handle_block(
-        &mut self,
-        peer: u64,
-        block: BlockId,
-        data: Vec<u8>,
-    ) -> Result<bool, String> {
+    async fn save_resume(&self) {
+        let shared = Arc::clone(&self.shared);
+        let meta = self.meta.clone();
+        let storage = Arc::clone(&self.storage);
+        let owned = self.picker.owned_bits();
+        let _ = tokio::task::spawn_blocking(move || {
+            shared.save_progress(&meta, &storage, &owned)
+        })
+        .await;
+    }
+
+    async fn enter_seeding(&mut self) -> Result<(), String> {
+        self.seeding = true;
+        self.download_permit = None;
+        self.publish_state(TorrentState::Completed, None);
+        let slots = Arc::clone(&self.seed_slots);
+        let permit = slots
+            .acquire_owned()
+            .await
+            .map_err(|err| format!("seed queue closed: {err}"))?;
+        self.seed_permit = Some(permit);
+        Ok(())
+    }
+
+    async fn handle_block(&mut self, peer: u64, block: BlockId, data: Vec<u8>) -> Result<(), String> {
         let piece = block.piece;
         let was_requested = self.picker.take_block(peer, &block);
         if was_requested {
@@ -325,8 +487,12 @@ impl Downloader<'_> {
                     && (block.begin as usize)
                         .checked_add(data.len())
                         .is_some_and(|end| end <= expected_len);
+                if valid {
+                    self.shared.download_limiter().acquire(data.len()).await;
+                }
                 let mut piece_ready = false;
                 if valid && self.received_blocks[piece_index].insert(block.begin) {
+                    self.picker.mark_block_received(&block);
                     let storage = Arc::clone(&self.storage);
                     let begin = block.begin;
                     let write_result = tokio::task::spawn_blocking(move || {
@@ -359,9 +525,11 @@ impl Downloader<'_> {
                         if self.picker.mark_piece_owned(piece) {
                             self.progress.completed_pieces += 1;
                             self.progress.downloaded += self.storage.piece_length(piece) as u64;
-                            self.publish_state(TorrentState::Downloading, None);
+                            self.save_resume().await;
                             if self.picker.is_complete() {
-                                return Ok(true);
+                                self.enter_seeding().await?;
+                            } else {
+                                self.publish_state(TorrentState::Downloading, None);
                             }
                         }
                     } else {
@@ -372,6 +540,6 @@ impl Downloader<'_> {
             }
         }
         self.fill_unchoked().await;
-        Ok(false)
+        Ok(())
     }
 }

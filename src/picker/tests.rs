@@ -165,3 +165,28 @@ fn peer_has_piece_registers_unknown_peer() {
     assert_eq!(picker.pick_for_peer(9), None);
     assert_eq!(picker.pick_for_peer(10), Some(block));
 }
+
+#[test]
+fn received_block_is_not_picked_again_until_discarded() {
+    let piece_length = BLOCK_SIZE * 2;
+    let mut picker = Picker::new(u64::from(piece_length), piece_length);
+    picker.add_peer(1, &[true]);
+    let first = picker.pick_for_peer(1).unwrap();
+    assert!(picker.take_block(1, &first));
+    picker.mark_block_received(&first);
+    let second = picker.pick_for_peer(1).unwrap();
+    assert_ne!(first, second);
+    assert!(picker.take_block(1, &second));
+    picker.mark_block_received(&second);
+    assert_eq!(picker.pick_for_peer(1), None);
+    picker.discard_piece(0);
+    assert!(picker.pick_for_peer(1).is_some());
+}
+
+#[test]
+fn owned_bits_reflects_piece_state() {
+    let mut picker = Picker::new(2 * 16, 16);
+    assert_eq!(picker.owned_bits(), vec![false, false]);
+    picker.mark_piece_owned(1);
+    assert_eq!(picker.owned_bits(), vec![false, true]);
+}

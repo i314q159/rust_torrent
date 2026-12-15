@@ -16,6 +16,8 @@ use rust_torrent::wire::{Handshake, MAX_MESSAGE_LEN, Message};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+pub type SeederRequestLog = Arc<Mutex<Vec<(u32, u32, u32)>>>;
+
 pub struct TempDir {
     pub path: PathBuf,
 }
@@ -184,10 +186,21 @@ pub async fn spawn_http_tracker(
     (addr, requests, task)
 }
 
-/// 极简本地 seeder：只服务一个 torrent；收到 Interested 回 Unchoke，收到 Request 回 Piece。
+/// 极简本地 seeder：不记录请求日志（保留既有签名）。
 pub async fn spawn_seeder(meta: TorrentMeta, content: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
+    let (addr, _log, task) = spawn_seeder_with_log(meta, content).await;
+    (addr, task)
+}
+
+/// 极简本地 seeder：记录每个收到的 Request 的 (index, begin, length)。
+pub async fn spawn_seeder_with_log(
+    meta: TorrentMeta,
+    content: Vec<u8>,
+) -> (SocketAddr, SeederRequestLog, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let log: SeederRequestLog = Arc::new(Mutex::new(Vec::new()));
+    let log_handle = Arc::clone(&log);
     let task = tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = listener.accept().await else {
@@ -195,15 +208,21 @@ pub async fn spawn_seeder(meta: TorrentMeta, content: Vec<u8>) -> (SocketAddr, J
             };
             let meta = meta.clone();
             let content = content.clone();
+            let log = Arc::clone(&log_handle);
             tokio::spawn(async move {
-                serve_peer(socket, meta, content).await;
+                serve_peer(socket, meta, content, log).await;
             });
         }
     });
-    (addr, task)
+    (addr, log, task)
 }
 
-async fn serve_peer(mut socket: TcpStream, meta: TorrentMeta, content: Vec<u8>) {
+async fn serve_peer(
+    mut socket: TcpStream,
+    meta: TorrentMeta,
+    content: Vec<u8>,
+    log: SeederRequestLog,
+) {
     let mut handshake_buf = [0u8; 68];
     if socket.read_exact(&mut handshake_buf).await.is_err() {
         return;
@@ -246,6 +265,9 @@ async fn serve_peer(mut socket: TcpStream, meta: TorrentMeta, content: Vec<u8>) 
                 begin,
                 length,
             } => {
+                if let Ok(mut log) = log.lock() {
+                    log.push((index, begin, length));
+                }
                 let piece_index = index as usize;
                 if piece_index >= piece_count {
                     return;

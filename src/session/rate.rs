@@ -1,6 +1,4 @@
 //! 全局令牌桶限速器（limit 为 0/None 表示不限制）。
-// 后续任务接入 Session 下载/上传路径前，先允许未使用告警。
-#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;

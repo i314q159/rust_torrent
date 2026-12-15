@@ -27,6 +27,7 @@ pub struct Picker {
     peers: HashMap<u64, Vec<bool>>,
     blocks: Vec<BlockId>,
     block_requests: Vec<Vec<u64>>,
+    received_blocks: Vec<bool>,
     block_count_per_piece: Vec<u32>,
     owned_count: u32,
     rng_state: u64,
@@ -59,6 +60,7 @@ impl Picker {
             block_count_per_piece.push(count);
         }
         let block_requests = vec![Vec::new(); blocks.len()];
+        let received_blocks = vec![false; blocks.len()];
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos() as u64)
@@ -76,6 +78,7 @@ impl Picker {
             peers: HashMap::new(),
             blocks,
             block_requests,
+            received_blocks,
             block_count_per_piece,
             owned_count: 0,
             rng_state,
@@ -169,6 +172,7 @@ impl Picker {
         for (index, block) in self.blocks.iter().enumerate() {
             let piece_index = block.piece as usize;
             if self.owned[piece_index]
+                || self.received_blocks[index]
                 || !bitmap[piece_index]
                 || !self.block_requests[index].is_empty()
             {
@@ -191,7 +195,7 @@ impl Picker {
             let mut candidates: Vec<(u32, usize)> = Vec::new();
             for (index, block) in self.blocks.iter().enumerate() {
                 let piece_index = block.piece as usize;
-                if self.owned[piece_index] || !bitmap[piece_index] {
+                if self.owned[piece_index] || self.received_blocks[index] || !bitmap[piece_index] {
                     continue;
                 }
                 if !self.block_requests[index].is_empty()
@@ -233,6 +237,13 @@ impl Picker {
         true
     }
 
+    /// 标记块已接收但分片尚未校验完成，避免在分片完成前重复请求该块。
+    pub fn mark_block_received(&mut self, block: &BlockId) {
+        if let Some(index) = self.blocks.iter().position(|candidate| candidate == block) {
+            self.received_blocks[index] = true;
+        }
+    }
+
     /// 标记分片已校验完成；返回是否为首次拥有。
     pub fn mark_piece_owned(&mut self, piece: u32) -> bool {
         if piece >= self.piece_count {
@@ -247,9 +258,15 @@ impl Picker {
         for (block_index, block) in self.blocks.iter().enumerate() {
             if block.piece == piece {
                 self.block_requests[block_index].clear();
+                self.received_blocks[block_index] = false;
             }
         }
         true
+    }
+
+    /// 返回按分片索引的已拥有位图副本。
+    pub fn owned_bits(&self) -> Vec<bool> {
+        self.owned.clone()
     }
 
     /// 校验失败后丢弃分片的在途记录，使这些块可被重新挑选。
@@ -257,6 +274,7 @@ impl Picker {
         for (block_index, block) in self.blocks.iter().enumerate() {
             if block.piece == piece {
                 self.block_requests[block_index].clear();
+                self.received_blocks[block_index] = false;
             }
         }
     }

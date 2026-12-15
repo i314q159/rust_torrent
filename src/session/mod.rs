@@ -116,6 +116,7 @@ struct SessionInner {
     next_generation: AtomicU64,
     persistence: Option<Arc<Persistence>>,
     download_slots: Arc<Semaphore>,
+    seed_slots: Arc<Semaphore>,
     download_limiter: Arc<RateLimiter>,
     upload_limiter: Arc<RateLimiter>,
 }
@@ -154,8 +155,22 @@ impl SessionInner {
         Arc::clone(&self.download_slots)
     }
 
-    // Task 8 接入下载限速路径前暂未使用。
-    #[allow(dead_code)]
+    pub(super) fn seed_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.seed_slots)
+    }
+
+    /// 读取磁盘上的 resume 位图；无持久化目录或读取失败时返回全 false。
+    pub(super) fn load_resume_owned(&self, meta: &TorrentMeta, piece_count: usize) -> Vec<bool> {
+        let Some(persistence) = &self.persistence else {
+            return vec![false; piece_count];
+        };
+        match persistence.load_resume(&meta.info_hash) {
+            Ok(Some(resume)) => store::unpack_bitfield(&resume.owned_bitfield, piece_count)
+                .unwrap_or_else(|_| vec![false; piece_count]),
+            _ => vec![false; piece_count],
+        }
+    }
+
     pub(super) fn download_limiter(&self) -> Arc<RateLimiter> {
         Arc::clone(&self.download_limiter)
     }
@@ -260,6 +275,7 @@ impl Session {
 
     fn with_persistence(config: SessionConfig, persistence: Option<Arc<Persistence>>) -> Self {
         let download_slots = Arc::new(Semaphore::new(config.max_active_downloads.max(1)));
+        let seed_slots = Arc::new(Semaphore::new(config.max_active_seeds.max(1)));
         let download_limiter = Arc::new(RateLimiter::new(config.download_limit));
         let upload_limiter = Arc::new(RateLimiter::new(config.upload_limit));
         let inner = SessionInner {
@@ -272,6 +288,7 @@ impl Session {
             next_generation: AtomicU64::new(1),
             persistence,
             download_slots,
+            seed_slots,
             download_limiter,
             upload_limiter,
         };
