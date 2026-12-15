@@ -16,6 +16,22 @@ const ROW_HEIGHT: f32 = 24.0;
 /// 表头内部高度。
 const HEADER_HEIGHT: f32 = 22.0;
 
+// 列宽（内部宽度，不含 cell margin）。配合 `cell_margin(2, 2)`：
+// 固定列合计 502 + 名称列最小 92 + 9 列水平内边距 36 = 630 px，
+// 可完整放入 800 px 最小窗口（侧栏 150 + 中央面板边距 16 后剩 634 px）；
+// 默认 1120 px 窗口下名称列约 416 px。
+const COL_NAME_MIN_WIDTH: f32 = 92.0;
+const COL_SIZE_WIDTH: f32 = 68.0;
+const COL_PROGRESS_WIDTH: f32 = 62.0;
+const COL_STATE_WIDTH: f32 = 48.0;
+const COL_PEERS_WIDTH: f32 = 66.0;
+const COL_DOWN_SPEED_WIDTH: f32 = 70.0;
+const COL_UP_SPEED_WIDTH: f32 = 70.0;
+const COL_ETA_WIDTH: f32 = 70.0;
+const COL_RATIO_WIDTH: f32 = 48.0;
+/// 单元格内边距：水平 4 / 垂直 4（比默认 symmetric(4, 2) 更紧凑，为 9 列腾出空间）。
+const CELL_MARGIN: egui::Margin = egui::Margin::symmetric(2, 2);
+
 /// 表格交互产生的动作；由 `TorrentApp` 转换为会话命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableAction {
@@ -66,6 +82,8 @@ pub fn show_task_table(
         shift: modifiers.shift,
     };
     let mut header_clicks: Vec<SortColumn> = Vec::new();
+    #[cfg(test)]
+    let capture_rects = probe::is_active();
 
     {
         let current_sort = *sort;
@@ -74,15 +92,16 @@ pub fn show_task_table(
             .striped(true)
             .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(110.0).clip(true))
-            .column(Column::exact(72.0))
-            .column(Column::exact(100.0))
-            .column(Column::exact(58.0))
-            .column(Column::exact(72.0))
-            .column(Column::exact(80.0))
-            .column(Column::exact(80.0))
-            .column(Column::exact(66.0))
-            .column(Column::exact(52.0));
+            .cell_margin(CELL_MARGIN)
+            .column(Column::remainder().at_least(COL_NAME_MIN_WIDTH).clip(true))
+            .column(Column::exact(COL_SIZE_WIDTH))
+            .column(Column::exact(COL_PROGRESS_WIDTH))
+            .column(Column::exact(COL_STATE_WIDTH))
+            .column(Column::exact(COL_PEERS_WIDTH))
+            .column(Column::exact(COL_DOWN_SPEED_WIDTH))
+            .column(Column::exact(COL_UP_SPEED_WIDTH))
+            .column(Column::exact(COL_ETA_WIDTH))
+            .column(Column::exact(COL_RATIO_WIDTH));
 
         let table = builder.header(HEADER_HEIGHT, |mut header| {
             for (title, column) in COLUMNS {
@@ -90,6 +109,10 @@ pub fn show_task_table(
                 let (_, response) = header.col(|ui| {
                     ui.strong(label);
                 });
+                #[cfg(test)]
+                if capture_rects {
+                    probe::push_header(column, response.rect);
+                }
                 if response.clicked() {
                     header_clicks.push(column);
                 }
@@ -142,6 +165,10 @@ pub fn show_task_table(
                 });
 
                 let response = row.response();
+                #[cfg(test)]
+                if capture_rects {
+                    probe::push_row(status.id, response.rect);
+                }
                 if response.double_clicked() {
                     selection.click(status.id, &visible_order, SelectModifiers::default());
                 } else if response.clicked() {
@@ -188,6 +215,57 @@ fn header_label(title: &str, sort: Option<SortSpec>, column: SortColumn) -> Stri
             format!("{title}{suffix}")
         }
         _ => title.to_owned(),
+    }
+}
+
+/// 测试专用几何探针：记录表头各列与可见行的响应矩形，供无头布局/指针交互测试定位。
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::RefCell;
+
+    use eframe::egui::Rect;
+
+    use crate::session::TorrentId;
+    use crate::ui::state::SortColumn;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct CapturedRects {
+        pub(crate) headers: Vec<(SortColumn, Rect)>,
+        pub(crate) rows: Vec<(TorrentId, Rect)>,
+    }
+
+    thread_local! {
+        static CAPTURE: RefCell<Option<CapturedRects>> = const { RefCell::new(None) };
+    }
+
+    /// 开始捕获（每帧追加记录；读取时取每个键最后一次记录）。
+    pub(crate) fn start() {
+        CAPTURE.with(|capture| *capture.borrow_mut() = Some(CapturedRects::default()));
+    }
+
+    /// 取出并停止捕获。
+    pub(crate) fn take() -> Option<CapturedRects> {
+        CAPTURE.with(|capture| capture.borrow_mut().take())
+    }
+
+    pub(crate) fn is_active() -> bool {
+        CAPTURE.with(|capture| capture.borrow().is_some())
+    }
+
+    pub(crate) fn push_header(column: SortColumn, rect: Rect) {
+        CAPTURE.with(|capture| {
+            if let Some(rects) = capture.borrow_mut().as_mut() {
+                rects.headers.push((column, rect));
+            }
+        });
+    }
+
+    pub(crate) fn push_row(id: TorrentId, rect: Rect) {
+        CAPTURE.with(|capture| {
+            if let Some(rects) = capture.borrow_mut().as_mut() {
+                rects.rows.push((id, rect));
+            }
+        });
     }
 }
 
@@ -290,5 +368,222 @@ mod tests {
             header_label(strings::COL_SIZE, desc, SortColumn::Size),
             strings::COL_SIZE
         );
+    }
+
+    fn screen_rect() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 320.0))
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        rows: &[TorrentStatus],
+        selection: &mut SelectionState,
+        sort: &mut Option<SortSpec>,
+        events: Vec<egui::Event>,
+    ) -> Vec<TableAction> {
+        let input = egui::RawInput {
+            screen_rect: Some(screen_rect()),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(input, |ui| {
+            actions = show_task_table(ui, rows, selection, sort);
+        });
+        output.drop_without_applying_deltas();
+        actions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn click(
+        ctx: &egui::Context,
+        rows: &[TorrentStatus],
+        selection: &mut SelectionState,
+        sort: &mut Option<SortSpec>,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
+        // 修饰键需通过 ModifiersChanged 事件广播（与真实 winit 集成一致）。
+        let _ = frame(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+            ],
+        );
+        let _ = frame(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = frame(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            }],
+        );
+        // 释放修饰键，避免影响后续点击。
+        if modifiers != egui::Modifiers::NONE {
+            let _ = frame(
+                ctx,
+                rows,
+                selection,
+                sort,
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_clicks_select_rows_with_modifiers_and_headers_toggle_sort() {
+        let rows = vec![row(1, "alpha"), row(2, "beta"), row(3, "gamma")];
+        let ctx = egui::Context::default();
+        let mut selection = SelectionState::new();
+        let mut sort = None;
+
+        // 用探针帧取得各表头与可见行的真实矩形（首帧 Ui::response 矩形为 NOTHING，
+        // 第二帧才能读到上一帧的真实矩形），再以指针事件点击其中心。
+        probe::start();
+        let _ = frame(&ctx, &rows, &mut selection, &mut sort, Vec::new());
+        let _ = frame(&ctx, &rows, &mut selection, &mut sort, Vec::new());
+        let rects = probe::take().expect("table rects should be captured");
+        let row_rect = |id: u64| {
+            rects
+                .rows
+                .iter()
+                .rev()
+                .find(|(row_id, _)| *row_id == TorrentId(id))
+                .map(|(_, rect)| *rect)
+                .expect("row rect")
+        };
+        let header_rect = |column: SortColumn| {
+            rects
+                .headers
+                .iter()
+                .rev()
+                .find(|(col, _)| *col == column)
+                .map(|(_, rect)| *rect)
+                .expect("header rect")
+        };
+        // 两帧探针帧均记录了 3 行（每行 2 条），读取时取最后一次记录。
+        assert_eq!(rects.rows.len(), 6);
+        assert!(row_rect(1).width() > 0.0 && row_rect(1).height() > 0.0);
+
+        // 普通点击第 2 行：仅选中该行。
+        click(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            row_rect(2).center(),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(2)]
+        );
+        assert_eq!(selection.focus(), Some(TorrentId(2)));
+
+        // ctrl+点击第 3 行：追加选择。
+        click(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            row_rect(3).center(),
+            egui::PointerButton::Primary,
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(2), TorrentId(3)]
+        );
+
+        // shift+点击第 1 行：从锚点 3 到 1 的区间全选。
+        click(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            row_rect(1).center(),
+            egui::PointerButton::Primary,
+            egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(1), TorrentId(2), TorrentId(3)]
+        );
+        assert_eq!(selection.anchor(), Some(TorrentId(3)));
+
+        // 点击“大小”表头：升序；再点一次切换为降序。
+        click(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            header_rect(SortColumn::Size).center(),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            sort,
+            Some(SortSpec {
+                column: SortColumn::Size,
+                direction: SortDirection::Ascending
+            })
+        );
+        click(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            header_rect(SortColumn::Size).center(),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            sort,
+            Some(SortSpec {
+                column: SortColumn::Size,
+                direction: SortDirection::Descending
+            })
+        );
+
+        // 右键已选中的多选行：保留多选并更新焦点（随后弹出右键菜单）。
+        click(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            row_rect(2).center(),
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(selection.len(), 3);
+        assert_eq!(selection.focus(), Some(TorrentId(2)));
     }
 }

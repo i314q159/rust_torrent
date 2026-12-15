@@ -64,6 +64,10 @@ pub struct TorrentApp {
     /// 右键/工具栏删除选中的待确认任务 id（确认弹窗由后续任务接入）。
     pending_remove: Option<Vec<TorrentId>>,
     dismissed_errors: bool,
+    /// 测试专用：为 true 时跳过 `refresh_snapshot`，避免后台发布器的 250 ms 空快照
+    /// 覆盖 `replace_snapshot_for_test` 注入的内容导致测试抖动。
+    #[cfg(test)]
+    freeze_snapshot: bool,
 }
 
 impl TorrentApp {
@@ -102,15 +106,17 @@ impl TorrentApp {
             pending_ops: Vec::new(),
             pending_remove: None,
             dismissed_errors: false,
+            #[cfg(test)]
+            freeze_snapshot: false,
         }
     }
 
-    /// 测试辅助：直接替换当前快照（不影响 watch 订阅）；同时消费已到达的
-    /// watch 更新，避免下一帧刷新立刻用发布器快照覆盖注入内容。
+    /// 测试辅助：直接替换当前快照并冻结 watch 刷新（不影响 watch 订阅本身），
+    /// 使注入的快照在测试期间不受后台 250 ms 发布 tick 影响。
     #[cfg(test)]
     pub(crate) fn replace_snapshot_for_test(&mut self, snapshot: SessionSnapshot) {
-        let _ = self.snapshot_rx.borrow_and_update();
         self.snapshot = Arc::new(snapshot);
+        self.freeze_snapshot = true;
     }
 
     /// 每帧渲染入口；由 `eframe::App::ui` 调用，也供无头测试直接驱动。
@@ -189,6 +195,10 @@ impl TorrentApp {
     }
 
     fn refresh_snapshot(&mut self) {
+        #[cfg(test)]
+        if self.freeze_snapshot {
+            return;
+        }
         if self.snapshot_rx.has_changed().unwrap_or(false) {
             let updated = {
                 let guard = self.snapshot_rx.borrow_and_update();
@@ -268,13 +278,47 @@ impl TorrentApp {
         self.pending_remove = Some(pending);
     }
 
+    /// 切换过滤条件，并把选择集裁剪到新过滤条件下仍可见的任务，
+    /// 防止被过滤隐藏的任务继续通过工具栏/右键动作被操作。
+    fn set_filter(&mut self, filter: FilterState) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        let visible: Vec<TorrentId> = self
+            .snapshot
+            .torrents
+            .iter()
+            .filter(|status| filter.matches(status))
+            .map(|status| status.id)
+            .collect();
+        self.selection.prune(&visible);
+    }
+
+    /// 将表格动作转换为会话命令或待确认删除记录。
+    fn handle_table_action(&mut self, action: TableAction) {
+        match action {
+            TableAction::Pause(id) => {
+                let result = self.client.pause(id);
+                self.track_command(result);
+            }
+            TableAction::Resume(id) => {
+                let result = self.client.resume(id);
+                self.track_command(result);
+            }
+            TableAction::Remove(ids) => self.record_pending_remove(ids),
+        }
+    }
+
     fn show_toolbar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let download_dir = format::effective_download_dir(&self.settings);
-                ui.strong(strings::app_title())
-                    .on_hover_text(strings::download_dir_hint(&download_dir.display().to_string()));
+                // 悬停时才解析生效下载目录（可能查询系统目录），避免每帧重复查找。
+                ui.strong(strings::app_title()).on_hover_ui(|ui| {
+                    let download_dir = format::effective_download_dir(&self.settings);
+                    ui.label(strings::download_dir_hint(&download_dir.display().to_string()));
+                });
                 ui.separator();
                 let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
                 let has_selection = !selected.is_empty();
@@ -360,9 +404,11 @@ impl TorrentApp {
     }
 
     fn show_filter_sidebar(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        let capture_rects = filter_probe::is_active();
         egui::Panel::left("filters")
             .resizable(false)
-            .default_size(170.0)
+            .default_size(150.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.strong(strings::FILTERS_TITLE);
@@ -375,8 +421,13 @@ impl TorrentApp {
                         .filter(|status| filter.matches(status))
                         .count();
                     let label = strings::filter_count_label(filter.label(), count);
-                    if ui.selectable_label(self.filter == filter, label).clicked() {
-                        self.filter = filter;
+                    let response = ui.selectable_label(self.filter == filter, label);
+                    #[cfg(test)]
+                    if capture_rects {
+                        filter_probe::push(filter, response.rect);
+                    }
+                    if response.clicked() {
+                        self.set_filter(filter);
                     }
                 }
             });
@@ -392,17 +443,7 @@ impl TorrentApp {
             actions = show_task_table(ui, &rows_owned, &mut self.selection, &mut self.sort);
         });
         for action in actions {
-            match action {
-                TableAction::Pause(id) => {
-                    let result = self.client.pause(id);
-                    self.track_command(result);
-                }
-                TableAction::Resume(id) => {
-                    let result = self.client.resume(id);
-                    self.track_command(result);
-                }
-                TableAction::Remove(ids) => self.record_pending_remove(ids),
-            }
+            self.handle_table_action(action);
         }
     }
 
@@ -481,27 +522,158 @@ fn spawn_wake_tasks(
     });
 }
 
+/// 测试专用几何探针：记录左侧过滤项响应矩形，供无头指针点击测试定位。
+#[cfg(test)]
+pub(crate) mod filter_probe {
+    use std::cell::RefCell;
+
+    use eframe::egui::Rect;
+
+    use crate::ui::state::FilterState;
+
+    thread_local! {
+        static CAPTURE: RefCell<Option<Vec<(FilterState, Rect)>>> = const { RefCell::new(None) };
+    }
+
+    /// 开始捕获（每帧追加记录；读取时取每个过滤项最后一次记录）。
+    pub(crate) fn start() {
+        CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// 取出并停止捕获。
+    pub(crate) fn take() -> Option<Vec<(FilterState, Rect)>> {
+        CAPTURE.with(|capture| capture.borrow_mut().take())
+    }
+
+    pub(crate) fn is_active() -> bool {
+        CAPTURE.with(|capture| capture.borrow().is_some())
+    }
+
+    pub(crate) fn push(filter: FilterState, rect: Rect) {
+        CAPTURE.with(|capture| {
+            if let Some(entries) = capture.borrow_mut().as_mut() {
+                entries.push((filter, rect));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::Session;
     use crate::ui::state::{SelectModifiers, SortColumn, SortDirection};
-
-    fn frame_input() -> egui::RawInput {
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1120.0, 720.0),
-            )),
-            ..Default::default()
-        }
-    }
+    use crate::ui::table::TableAction;
 
     fn render_frames(ctx: &egui::Context, app: &mut TorrentApp, frames: usize) {
         for _ in 0..frames {
-            let output = ctx.run_ui(frame_input(), |ui| app.render(ui));
-            output.drop_without_applying_deltas();
+            run_app_frame(ctx, app, Vec::new(), 1120.0, 720.0);
         }
+    }
+
+    /// 以指定窗口尺寸与输入事件渲染一帧应用。
+    fn run_app_frame(
+        ctx: &egui::Context,
+        app: &mut TorrentApp,
+        events: Vec<egui::Event>,
+        width: f32,
+        height: f32,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.render(ui));
+        output.drop_without_applying_deltas();
+    }
+
+    /// 以指针事件点击指定坐标（移动 → 按下 → 释放）。
+    fn click_app_at(
+        ctx: &egui::Context,
+        app: &mut TorrentApp,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+        width: f32,
+        height: f32,
+    ) {
+        // 修饰键需通过 ModifiersChanged 事件广播（与真实 winit 集成一致）。
+        run_app_frame(
+            ctx,
+            app,
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+            ],
+            width,
+            height,
+        );
+        run_app_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers,
+            }],
+            width,
+            height,
+        );
+        run_app_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            }],
+            width,
+            height,
+        );
+        if modifiers != egui::Modifiers::NONE {
+            run_app_frame(
+                ctx,
+                app,
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+                width,
+                height,
+            );
+        }
+    }
+
+    fn status(id: u64, state: TorrentState, name: &str) -> TorrentStatus {
+        TorrentStatus {
+            id: TorrentId(id),
+            state,
+            name: name.to_owned(),
+            total_length: 1024,
+            downloaded: 0,
+            uploaded: 0,
+            total_pieces: 4,
+            completed_pieces: 0,
+            connected_peers: 0,
+            error: None,
+            download_rate: 0,
+            upload_rate: 0,
+            connected_seeds: 0,
+            selected_length: 1024,
+            selected_downloaded: 0,
+            save_path: std::path::PathBuf::new(),
+        }
+    }
+
+    fn app_with_snapshot(torrents: Vec<TorrentStatus>) -> TorrentApp {
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
+        app.replace_snapshot_for_test(SessionSnapshot { torrents });
+        app
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -580,12 +752,7 @@ mod tests {
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
         let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None);
-        // 等待并消费发布器启动后的首个空快照 tick，使后续 250 ms 周期内的渲染
-        // 稳定使用注入的 2000 条快照。
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !app.snapshot_rx.has_changed().unwrap_or(false) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // replace_snapshot_for_test 会置测试专用 freeze 标志，后台发布器后续 tick 不会覆盖注入的快照。
         let torrents: Vec<TorrentStatus> = (0..2000).map(make_torrent).collect();
         let ids: Vec<TorrentId> = torrents.iter().map(|status| status.id).collect();
         app.replace_snapshot_for_test(SessionSnapshot { torrents });
@@ -630,11 +797,13 @@ mod tests {
             assert!(app.selection.contains(TorrentId(1999)));
         }
         // 多选 + shift 区间 + 全选场景。
-        app.filter = FilterState::All;
+        app.set_filter(FilterState::All);
         app.sort = None;
         app.selection.select_all(&ids);
         assert_eq!(app.selection.len(), 2000);
         render_frames(&ctx, &mut app, 3);
+        // 注入快照在冻结期间持续生效（不因后台 250 ms 发布 tick 被清空）。
+        assert_eq!(app.snapshot.torrents.len(), 2000);
     }
 
     #[test]
@@ -747,6 +916,184 @@ mod tests {
         assert_eq!(
             app.pending_remove,
             Some(vec![TorrentId(1), TorrentId(2), TorrentId(3)])
+        );
+    }
+
+    #[test]
+    fn layout_fits_all_columns_at_minimum_window_size() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let torrents: Vec<TorrentStatus> = (0..12).map(make_torrent).collect();
+        let mut app = app_with_snapshot(torrents);
+        let ctx = egui::Context::default();
+
+        // 在 800×500 最小窗口下渲染两帧（首帧 Ui::response 的矩形为 NOTHING，第二帧才是真实
+        // 上一帧矩形），读取真实表头/行矩形，确认 9 列全部落在中央面板内。
+        super::super::table::probe::start();
+        run_app_frame(&ctx, &mut app, Vec::new(), 800.0, 500.0);
+        run_app_frame(&ctx, &mut app, Vec::new(), 800.0, 500.0);
+        let rects = super::super::table::probe::take().expect("table rects should be captured");
+        let expected_columns = [
+            SortColumn::Name,
+            SortColumn::Size,
+            SortColumn::Progress,
+            SortColumn::State,
+            SortColumn::Peers,
+            SortColumn::DownSpeed,
+            SortColumn::UpSpeed,
+            SortColumn::Eta,
+            SortColumn::Ratio,
+        ];
+        let sidebar_outer = 150.0;
+        let central_right_margin = 8.0;
+        let mut previous_right = sidebar_outer;
+        for column in expected_columns {
+            let rect = rects
+                .headers
+                .iter()
+                .rev()
+                .find(|(captured, _)| *captured == column)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing header rect for {column:?}"));
+            assert!(
+                rect.left() >= previous_right - 1.0,
+                "column {column:?} overlaps previous column or sidebar: {rect:?}"
+            );
+            assert!(
+                rect.right() <= 800.0 - central_right_margin + 0.5,
+                "column {column:?} clipped at 800px window: {rect:?}"
+            );
+            assert!(
+                rect.width() >= 40.0,
+                "column {column:?} collapsed: {rect:?}"
+            );
+            previous_right = rect.right();
+        }
+        assert!(!rects.rows.is_empty(), "visible rows should be captured");
+        for (id, rect) in &rects.rows {
+            assert!(
+                rect.left() >= sidebar_outer && rect.right() <= 800.0 - central_right_margin + 0.5,
+                "row {id:?} clipped at 800px window: {rect:?}"
+            );
+        }
+        // 默认 1120×720 也能完整渲染。
+        render_frames(&ctx, &mut app, 1);
+    }
+
+    #[test]
+    fn pointer_click_on_filter_label_switches_filter_and_prunes_hidden_selection() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Completed, "done"),
+            status(2, TorrentState::Downloading, "busy"),
+            status(3, TorrentState::Paused, "sleeping"),
+        ]);
+        let ids = [TorrentId(1), TorrentId(2), TorrentId(3)];
+        app.selection.select_all(&ids);
+        assert_eq!(app.selection.len(), 3);
+
+        let ctx = egui::Context::default();
+        filter_probe::start();
+        run_app_frame(&ctx, &mut app, Vec::new(), 1120.0, 720.0);
+        let labels = filter_probe::take().expect("filter rects should be captured");
+        let completed_pos = labels
+            .iter()
+            .rev()
+            .find(|(filter, _)| *filter == FilterState::Completed)
+            .map(|(_, rect)| rect.center())
+            .expect("completed filter label rect");
+
+        click_app_at(
+            &ctx,
+            &mut app,
+            completed_pos,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            1120.0,
+            720.0,
+        );
+
+        assert_eq!(app.filter, FilterState::Completed);
+        let selected: Vec<TorrentId> = app.selection.iter().copied().collect();
+        assert_eq!(selected, vec![TorrentId(1)]);
+        // 被新过滤条件隐藏的任务已从选择集移除，工具栏/动作无法再作用于它们。
+        assert!(!app.selection.contains(TorrentId(2)));
+        assert!(!app.selection.contains(TorrentId(3)));
+        app.pause_selected(&selected);
+        assert_eq!(app.pending_ops.len(), 1);
+    }
+
+    #[test]
+    fn set_filter_prunes_selection_to_visible_ids() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Completed, "done"),
+            status(2, TorrentState::Downloading, "busy"),
+            status(3, TorrentState::Paused, "sleeping"),
+            status(4, TorrentState::Failed, "broken"),
+        ]);
+        let ids = [
+            TorrentId(1),
+            TorrentId(2),
+            TorrentId(3),
+            TorrentId(4),
+        ];
+        app.selection.select_all(&ids);
+        assert_eq!(app.selection.len(), 4);
+
+        // 切到“已暂停”：仅保留 id 3 的选择，锚点（原首行 1）与焦点（原末行 4）均被清理。
+        app.set_filter(FilterState::Paused);
+        assert_eq!(
+            app.selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(3)]
+        );
+        assert_eq!(app.selection.anchor(), None);
+        assert_eq!(app.selection.focus(), None);
+
+        // 切到“错误”：id 3 也不可见，选择集清空。
+        app.set_filter(FilterState::Failed);
+        assert!(app.selection.is_empty());
+
+        // 再次切回“全部”不会自动恢复之前被裁剪掉的选择。
+        app.set_filter(FilterState::All);
+        assert!(app.selection.is_empty());
+
+        // 相同过滤条件重复设置不改变选择集。
+        app.selection.select_all(&ids);
+        app.set_filter(FilterState::All);
+        assert_eq!(app.selection.len(), 4);
+    }
+
+    #[test]
+    fn resume_selected_only_targets_paused_and_actions_dispatch() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Paused, "p1"),
+            status(2, TorrentState::Downloading, "d2"),
+            status(3, TorrentState::Completed, "c3"),
+            status(4, TorrentState::Paused, "p4"),
+        ]);
+        let all = [TorrentId(1), TorrentId(2), TorrentId(3), TorrentId(4)];
+
+        // 工具栏“开始”仅对 Paused 任务发 resume（id 1 与 4）。
+        app.resume_selected(&all);
+        assert_eq!(app.pending_ops.len(), 2);
+
+        // 工具栏“暂停”对全部选中任务发 pause（+4）。
+        app.pause_selected(&all);
+        assert_eq!(app.pending_ops.len(), 6);
+
+        // 右键/表格动作：Pause/Resume 各入队一条命令，Remove 记录待删除 id。
+        app.handle_table_action(TableAction::Pause(TorrentId(2)));
+        app.handle_table_action(TableAction::Resume(TorrentId(1)));
+        assert_eq!(app.pending_ops.len(), 8);
+        app.handle_table_action(TableAction::Remove(vec![TorrentId(2), TorrentId(4)]));
+        assert_eq!(
+            app.pending_remove,
+            Some(vec![TorrentId(2), TorrentId(4)])
         );
     }
 }
