@@ -30,6 +30,14 @@ const PRIORITY_OPTIONS: [FilePriority; 4] = [
     FilePriority::High,
 ];
 
+/// 虚拟化列表固定行高与表头高度（像素）。
+const LIST_ROW_HEIGHT: f32 = 24.0;
+const LIST_HEADER_HEIGHT: f32 = 20.0;
+/// 虚拟化列表列间距（像素）。
+const LIST_COLUMN_GAP: f32 = 12.0;
+/// 虚拟化列表右侧滚动条预留宽度（像素）。
+const LIST_SCROLLBAR_RESERVE: f32 = 16.0;
+
 /// 详情面板产生的用户动作，由调用方在渲染后处理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailsAction {
@@ -109,24 +117,14 @@ pub fn show_details_panel(
             None
         }
         DetailTab::Peers => {
-            show_scrolled(ui, "details_scroll_peers", |ui| {
-                show_peers_tab(ui, details);
-            });
+            show_peers_tab(ui, details);
             None
         }
         DetailTab::Trackers => {
-            show_scrolled(ui, "details_scroll_trackers", |ui| {
-                show_trackers_tab(ui, details);
-            });
+            show_trackers_tab(ui, details);
             None
         }
-        DetailTab::Files => {
-            let mut action = None;
-            show_scrolled(ui, "details_scroll_files", |ui| {
-                action = show_files_tab(ui, details);
-            });
-            action
-        }
+        DetailTab::Files => show_files_tab(ui, details),
         DetailTab::Pieces => {
             show_pieces_tab(ui, details, status);
             None
@@ -273,6 +271,42 @@ fn show_general_tab(
         });
 }
 
+fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, LIST_HEADER_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(egui::RichText::new(text).strong()).truncate());
+        },
+    );
+}
+
+fn header_row(ui: &mut egui::Ui, widths: &[f32], headers: &[&str]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+        for (width, header) in widths.iter().zip(headers.iter()) {
+            header_cell(ui, *width, header);
+        }
+    });
+}
+
+fn text_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, LIST_ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
+}
+
+/// 列表可用内容宽度（预留右侧滚动条，保证列总宽不越界）。
+fn list_content_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - LIST_SCROLLBAR_RESERVE).max(200.0)
+}
+
 fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
     let Some(peers) = details
         .map(|details| details.peers.as_slice())
@@ -281,24 +315,36 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
         ui.label(strings::NO_PEERS);
         return;
     };
-    egui::Grid::new("details_peers_grid")
-        .num_columns(5)
-        .striped(true)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            ui.strong(strings::PEERS_COL_ADDR);
-            ui.strong(strings::PEERS_COL_PROGRESS);
-            ui.strong(strings::PEERS_COL_SEED);
-            ui.strong(strings::PEERS_COL_CHOKED_BY_PEER);
-            ui.strong(strings::PEERS_COL_CHOKING_PEER);
-            ui.end_row();
-            for peer in peers {
-                ui.label(peer.addr.to_string());
-                ui.label(strings::peer_progress(peer.pieces_have, peer.total_pieces));
-                ui.label(yes_no(peer.is_seed));
-                ui.label(yes_no(peer.is_choked));
-                ui.label(yes_no(peer.am_choking));
-                ui.end_row();
+    let widths = [200.0_f32, 160.0, 64.0, 100.0, 108.0];
+    header_row(
+        ui,
+        &widths,
+        &[
+            strings::PEERS_COL_ADDR,
+            strings::PEERS_COL_PROGRESS,
+            strings::PEERS_COL_SEED,
+            strings::PEERS_COL_CHOKED_BY_PEER,
+            strings::PEERS_COL_CHOKING_PEER,
+        ],
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("details_peers_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_HEIGHT, peers.len(), |ui, row_range| {
+            for position in row_range {
+                let Some(peer) = peers.get(position) else {
+                    continue;
+                };
+                let addr = peer.addr.to_string();
+                let progress = strings::peer_progress(peer.pieces_have, peer.total_pieces);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+                    text_cell(ui, widths[0], &addr);
+                    text_cell(ui, widths[1], &progress);
+                    text_cell(ui, widths[2], yes_no(peer.is_seed));
+                    text_cell(ui, widths[3], yes_no(peer.is_choked));
+                    text_cell(ui, widths[4], yes_no(peer.am_choking));
+                });
             }
         });
 }
@@ -311,23 +357,33 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
         ui.label(strings::NO_TRACKERS);
         return;
     };
-    egui::Grid::new("details_trackers_grid")
-        .num_columns(2)
-        .striped(true)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            ui.strong(strings::TRACKER_COL_URL);
-            ui.strong(strings::TRACKER_COL_MESSAGE);
-            ui.end_row();
-            for tracker in trackers {
-                ui.label(tracker.url.as_str());
+    let content_width = list_content_width(ui);
+    let message_width = 220.0_f32;
+    let url_width = (content_width - message_width - LIST_COLUMN_GAP).max(120.0);
+    let widths = [url_width, message_width];
+    header_row(
+        ui,
+        &widths,
+        &[strings::TRACKER_COL_URL, strings::TRACKER_COL_MESSAGE],
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("details_trackers_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_HEIGHT, trackers.len(), |ui, row_range| {
+            for position in row_range {
+                let Some(tracker) = trackers.get(position) else {
+                    continue;
+                };
                 let message = if tracker.message.is_empty() {
                     strings::EMPTY_VALUE
                 } else {
                     tracker.message.as_str()
                 };
-                ui.label(message);
-                ui.end_row();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+                    text_cell(ui, widths[0], tracker.url.as_str());
+                    text_cell(ui, widths[1], message);
+                });
             }
         });
 }
@@ -341,42 +397,65 @@ fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option
         ui.label(strings::NO_FILES);
         return None;
     }
+    let content_width = list_content_width(ui);
+    let size_width = 88.0_f32;
+    let downloaded_width = 152.0_f32;
+    let priority_width = 104.0_f32;
+    let path_width =
+        (content_width - size_width - downloaded_width - priority_width - LIST_COLUMN_GAP * 3.0)
+            .max(80.0);
+    let widths = [path_width, size_width, downloaded_width, priority_width];
+    header_row(
+        ui,
+        &widths,
+        &[
+            strings::FILES_COL_PATH,
+            strings::FILES_COL_SIZE,
+            strings::FILES_COL_DOWNLOADED,
+            strings::FILES_COL_PRIORITY,
+        ],
+    );
     let mut changed: Option<(usize, FilePriority)> = None;
-    egui::Grid::new("details_files_grid")
-        .num_columns(4)
-        .striped(true)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            ui.strong(strings::FILES_COL_PATH);
-            ui.strong(strings::FILES_COL_SIZE);
-            ui.strong(strings::FILES_COL_DOWNLOADED);
-            ui.strong(strings::FILES_COL_PRIORITY);
-            ui.end_row();
-            for (position, file) in details.files.iter().enumerate() {
-                ui.label(file.path.as_str());
-                ui.label(format::format_size(file.length));
+    egui::ScrollArea::vertical()
+        .id_salt("details_files_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, LIST_ROW_HEIGHT, details.files.len(), |ui, row_range| {
+            for position in row_range {
+                let Some(file) = details.files.get(position) else {
+                    continue;
+                };
+                let size = format::format_size(file.length);
                 let downloaded = format::format_size(file.downloaded);
-                ui.label(strings::file_progress(
-                    &downloaded,
-                    file.downloaded,
-                    file.length,
-                ));
+                let progress = strings::file_progress(&downloaded, file.downloaded, file.length);
                 let mut selected = file.priority;
-                egui::ComboBox::from_id_salt(("details_file_priority", position))
-                    .selected_text(format::file_priority_label(selected))
-                    .show_ui(ui, |ui| {
-                        for priority in PRIORITY_OPTIONS {
-                            ui.selectable_value(
-                                &mut selected,
-                                priority,
-                                format::file_priority_label(priority),
-                            );
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+                    text_cell(ui, widths[0], file.path.as_str());
+                    text_cell(ui, widths[1], &size);
+                    text_cell(ui, widths[2], &progress);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(priority_width, LIST_ROW_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_width(priority_width);
+                            egui::ComboBox::from_id_salt(("details_file_priority", position))
+                                .width(priority_width - 16.0)
+                                .selected_text(format::file_priority_label(selected))
+                                .show_ui(ui, |ui| {
+                                    for priority in PRIORITY_OPTIONS {
+                                        ui.selectable_value(
+                                            &mut selected,
+                                            priority,
+                                            format::file_priority_label(priority),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                });
                 if selected != file.priority && changed.is_none() {
                     changed = Some((position, selected));
                 }
-                ui.end_row();
             }
         });
     let (position, priority) = changed?;
@@ -519,16 +598,41 @@ mod tests {
         }
     }
 
-    fn render_panel(
+    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_rect_fills(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Rect(rect) => out.push(rect.fill),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_rect_fills(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 渲染详情面板并收集 FullOutput 形状中的文本与矩形填充色，供断言使用。
+    fn render_panel_with_text(
         ctx: &egui::Context,
         details: Option<&TorrentDetails>,
         status: Option<&TorrentStatus>,
         tab: &mut DetailTab,
-    ) -> Option<DetailsAction> {
+    ) -> (Option<DetailsAction>, Vec<String>, Vec<egui::Color32>) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(900.0, 260.0),
+                egui::vec2(900.0, 600.0),
             )),
             ..Default::default()
         };
@@ -536,8 +640,37 @@ mod tests {
         let output = ctx.run_ui(input, |ui| {
             action = show_details_panel(ui, details, status, tab);
         });
+        let mut texts = Vec::new();
+        let mut fills = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+            collect_rect_fills(&clipped.shape, &mut fills);
+        }
         output.drop_without_applying_deltas();
-        action
+        (action, texts, fills)
+    }
+
+    fn render_panel(
+        ctx: &egui::Context,
+        details: Option<&TorrentDetails>,
+        status: Option<&TorrentStatus>,
+        tab: &mut DetailTab,
+    ) -> Option<DetailsAction> {
+        render_panel_with_text(ctx, details, status, tab).0
+    }
+
+    fn assert_has(texts: &[String], needle: &str) {
+        assert!(
+            texts.iter().any(|text| text == needle),
+            "missing text {needle:?}; rendered texts: {texts:?}"
+        );
+    }
+
+    fn assert_lacks(texts: &[String], needle: &str) {
+        assert!(
+            texts.iter().all(|text| text != needle),
+            "unexpected text {needle:?} in rendered texts: {texts:?}"
+        );
     }
 
     #[test]
@@ -661,6 +794,244 @@ mod tests {
             let mut current = tab;
             render_panel(&ctx, Some(&magnet), Some(&magnet_status), &mut current);
         }
+    }
+
+    #[test]
+    fn headless_render_details_tabs_show_expected_text() {
+        let ctx = egui::Context::default();
+        let details = sample_details(TorrentId(1));
+        let status = sample_status(TorrentId(1));
+
+        // 每个页签顶部都显示 5 个页签按钮。
+        for tab in DetailTab::ALL {
+            let mut current = tab;
+            let (action, texts, _) =
+                render_panel_with_text(&ctx, Some(&details), Some(&status), &mut current);
+            assert!(action.is_none());
+            for label in [
+                strings::DETAILS_TAB_GENERAL,
+                strings::DETAILS_TAB_PEERS,
+                strings::DETAILS_TAB_TRACKERS,
+                strings::DETAILS_TAB_FILES,
+                strings::DETAILS_TAB_PIECES,
+            ] {
+                assert_has(&texts, label);
+            }
+        }
+
+        // 常规页签：标签与真实值。
+        let mut tab = DetailTab::General;
+        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        for expected in [
+            strings::DETAILS_LABEL_NAME,
+            "sample",
+            strings::DETAILS_LABEL_INFO_HASH,
+            "abcdef0123456789",
+            strings::DETAILS_LABEL_STATE,
+            format::state_label(status.state),
+            strings::DETAILS_LABEL_SAVE_PATH,
+            r"C:\downloads",
+            strings::DETAILS_LABEL_TOTAL_SIZE,
+            "3.00 KiB",
+            strings::DETAILS_LABEL_DOWNLOADED,
+            "2.50 KiB",
+            strings::DETAILS_LABEL_UPLOADED,
+            "1.25 KiB",
+            strings::DETAILS_LABEL_SELECTED_SIZE,
+            strings::DETAILS_LABEL_SELECTED_DOWNLOADED,
+            strings::DETAILS_LABEL_DOWNLOAD_RATE,
+            "2.00 KiB/s",
+            strings::DETAILS_LABEL_UPLOAD_RATE,
+            "1.00 KiB/s",
+            strings::DETAILS_LABEL_RATIO,
+            "0.50",
+            strings::DETAILS_LABEL_PIECES,
+            "3/4",
+            strings::DETAILS_LABEL_SEEDS_PEERS,
+            "1/2",
+            strings::DETAILS_LABEL_ERROR,
+            "simulated error",
+        ] {
+            assert_has(&texts, expected);
+        }
+
+        // Peers 页签：列头、地址、进度与是否值。
+        let mut tab = DetailTab::Peers;
+        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        for expected in [
+            strings::PEERS_COL_ADDR,
+            strings::PEERS_COL_PROGRESS,
+            strings::PEERS_COL_SEED,
+            strings::PEERS_COL_CHOKED_BY_PEER,
+            strings::PEERS_COL_CHOKING_PEER,
+            "127.0.0.1:6881",
+            "2/4 (50.0%)",
+            strings::NO,
+            strings::YES,
+        ] {
+            assert_has(&texts, expected);
+        }
+
+        // Trackers 页签：URL 与 message。
+        let mut tab = DetailTab::Trackers;
+        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        for expected in [
+            strings::TRACKER_COL_URL,
+            strings::TRACKER_COL_MESSAGE,
+            "udp://tracker.example:80/announce",
+            "ok",
+        ] {
+            assert_has(&texts, expected);
+        }
+
+        // 文件页签：路径、大小、已下载/百分比与优先级文案。
+        let mut tab = DetailTab::Files;
+        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        for expected in [
+            strings::FILES_COL_PATH,
+            strings::FILES_COL_SIZE,
+            strings::FILES_COL_DOWNLOADED,
+            strings::FILES_COL_PRIORITY,
+            "movie/file1.bin",
+            "movie/file2.bin",
+            "1.00 KiB",
+            "2.00 KiB",
+            "512 B (50.0%)",
+            "2.00 KiB (100.0%)",
+            strings::PRIORITY_NORMAL,
+            strings::PRIORITY_LOW,
+        ] {
+            assert_has(&texts, expected);
+        }
+
+        // 分片页签：摘要文本 + 已拥有/未拥有色块均已绘制。
+        let mut tab = DetailTab::Pieces;
+        let (_, texts, fills) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        assert_has(&texts, &strings::pieces_summary(3, 4));
+        let full_cells = fills
+            .iter()
+            .filter(|&&fill| fill == PIECE_FULL_COLOR)
+            .count();
+        let empty_cells = fills
+            .iter()
+            .filter(|&&fill| fill == PIECE_EMPTY_COLOR)
+            .count();
+        assert!(full_cells >= 3, "expected >=3 full cells, got {full_cells}");
+        assert!(
+            empty_cells >= 1,
+            "expected >=1 empty cell, got {empty_cells}"
+        );
+    }
+
+    #[test]
+    fn headless_render_details_empty_states_show_messages() {
+        let ctx = egui::Context::default();
+        for tab in DetailTab::ALL {
+            let mut current = tab;
+            let (_, texts, _) = render_panel_with_text(&ctx, None, None, &mut current);
+            match tab {
+                DetailTab::General => {
+                    assert_has(&texts, strings::DETAILS_LABEL_NAME);
+                    assert_has(&texts, strings::DETAILS_LABEL_TOTAL_SIZE);
+                    assert_has(&texts, strings::EMPTY_VALUE);
+                }
+                DetailTab::Peers => assert_has(&texts, strings::NO_PEERS),
+                DetailTab::Trackers => assert_has(&texts, strings::NO_TRACKERS),
+                DetailTab::Files => assert_has(&texts, strings::NO_FILES),
+                DetailTab::Pieces => assert_has(&texts, strings::NO_PIECE_MAP),
+            }
+        }
+
+        // 磁力任务：未获取元数据时文件/节点/Tracker/分片均为空提示，分片摘要 0/0。
+        let mut magnet = sample_details(TorrentId(2));
+        magnet.files.clear();
+        magnet.peers.clear();
+        magnet.trackers.clear();
+        magnet.pieces_owned.clear();
+        magnet.info_hash = None;
+        let mut magnet_status = sample_status(TorrentId(2));
+        magnet_status.total_length = 0;
+        magnet_status.total_pieces = 0;
+        magnet_status.completed_pieces = 0;
+        magnet_status.error = None;
+        for (tab, expected) in [
+            (DetailTab::Peers, strings::NO_PEERS),
+            (DetailTab::Trackers, strings::NO_TRACKERS),
+            (DetailTab::Files, strings::NO_FILES),
+            (DetailTab::Pieces, strings::NO_PIECE_MAP),
+        ] {
+            let mut current = tab;
+            let (_, texts, _) =
+                render_panel_with_text(&ctx, Some(&magnet), Some(&magnet_status), &mut current);
+            assert_has(&texts, expected);
+        }
+        let mut pieces_tab = DetailTab::Pieces;
+        let (_, texts, _) =
+            render_panel_with_text(&ctx, Some(&magnet), Some(&magnet_status), &mut pieces_tab);
+        assert_has(&texts, &strings::pieces_summary(0, 0));
+    }
+
+    #[test]
+    fn headless_render_virtualized_large_lists() {
+        let ctx = egui::Context::default();
+        let mut large = sample_details(TorrentId(4));
+        large.files = (0..2000)
+            .map(|index| FileDetails {
+                index,
+                path: format!("big/file-{index:04}.bin"),
+                length: 1024,
+                downloaded: if index % 2 == 0 { 512 } else { 0 },
+                priority: PRIORITY_OPTIONS[index % PRIORITY_OPTIONS.len()],
+            })
+            .collect();
+        large.peers = (0..500)
+            .map(|index| PeerDetails {
+                addr: format!("10.0.{}.{}:6881", index / 256, index % 256)
+                    .parse()
+                    .expect("valid socket addr"),
+                pieces_have: 1,
+                total_pieces: 4,
+                is_seed: index % 2 == 0,
+                is_choked: false,
+                am_choking: true,
+            })
+            .collect();
+        large.trackers = (0..300)
+            .map(|index| TrackerDetails {
+                url: format!("udp://tracker-{index:03}.example:80/announce"),
+                message: "ok".to_owned(),
+            })
+            .collect();
+        let status = sample_status(TorrentId(4));
+
+        let started = std::time::Instant::now();
+        let mut tab = DetailTab::Files;
+        let (action, texts, _) =
+            render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
+        assert!(action.is_none());
+        assert_has(&texts, strings::FILES_COL_PRIORITY);
+        assert_has(&texts, "big/file-0000.bin");
+        // 虚拟化：仅可见行被实例化，末尾行不在本帧输出中。
+        assert_lacks(&texts, "big/file-1999.bin");
+
+        tab = DetailTab::Peers;
+        let (_, texts, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
+        assert_has(&texts, strings::PEERS_COL_ADDR);
+        assert_has(&texts, "10.0.0.0:6881");
+        assert_lacks(&texts, "10.0.1.243:6881");
+
+        tab = DetailTab::Trackers;
+        let (_, texts, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
+        assert_has(&texts, strings::TRACKER_COL_URL);
+        assert_has(&texts, "udp://tracker-000.example:80/announce");
+        assert_lacks(&texts, "udp://tracker-299.example:80/announce");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "virtualized list rendering took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

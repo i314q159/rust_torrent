@@ -31,9 +31,9 @@ const TOAST_MAX_VISIBLE: usize = 5;
 const TOAST_MAX_STORED: usize = 32;
 /// 兜底重绘间隔：即使没有快照/事件唤醒也定期刷新计时类展示。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
-/// 详情轮询（`SessionClient::details`）的最小间隔。
-const DETAILS_POLL_INTERVAL: Duration = Duration::from_millis(300);
-/// 发送文件优先级后暂缓详情轮询的时长，避免旧详情回包覆盖乐观更新。
+/// 详情轮询（`SessionClient::details`）的最小间隔；配合 250ms 兜底重绘约 4Hz。
+const DETAILS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// 发送文件优先级后等待匹配代际详情回包的超时时间（超时即清除 hold）。
 const PRIORITIES_REFRESH_HOLD: Duration = Duration::from_secs(1);
 /// 详情面板默认高度。
 const DETAILS_PANEL_HEIGHT: f32 = 230.0;
@@ -51,6 +51,13 @@ pub struct Toast {
     pub text: String,
     pub is_error: bool,
     pub created: Instant,
+}
+
+/// 在途详情请求：记录任务 id、请求代际与 oneshot 接收端。
+struct DetailsPending {
+    id: TorrentId,
+    epoch: u64,
+    receiver: oneshot::Receiver<Option<TorrentDetails>>,
 }
 
 /// 桌面端主应用状态。
@@ -74,13 +81,15 @@ pub struct TorrentApp {
     detail_tab: DetailTab,
     /// 当前焦点任务的详情快照。
     details: Option<TorrentDetails>,
-    /// 已发出但尚未收到回执的详情请求（任务 id + oneshot 接收端）。
-    details_pending: Option<(TorrentId, oneshot::Receiver<Option<TorrentDetails>>)>,
-    /// 上一次发出详情请求的时间（节流至每 300 ms 最多一次）。
+    /// 已发出但尚未收到回执的详情请求（携带请求代际，用于丢弃过期回包）。
+    details_pending: Option<DetailsPending>,
+    /// 上一次发出详情请求的时间（节流至每 200 ms 最多一次）。
     details_last_request: Option<Instant>,
     /// 当前详情面板对应的任务 id（来自选择焦点且仍存在于快照）。
     details_id: Option<TorrentId>,
-    /// 最近一次发送文件优先级的时间；1 秒内暂缓详情轮询，收到新详情后解除。
+    /// 详情请求代际：发送文件优先级时递增，旧代际的在途回包一律丢弃。
+    details_epoch: u64,
+    /// 最近一次发送文件优先级的时间；匹配代际的详情回包到达或 1 秒超时后清除。
     priorities_pending: Option<Instant>,
     /// 当前详情请求的 oneshot 已关闭并提示过，避免重复 toast。
     details_closed_reported: bool,
@@ -131,6 +140,7 @@ impl TorrentApp {
             details_pending: None,
             details_last_request: None,
             details_id: None,
+            details_epoch: 0,
             priorities_pending: None,
             details_closed_reported: false,
             dismissed_errors: false,
@@ -267,12 +277,12 @@ impl TorrentApp {
         let Some(id) = self.details_id else {
             return;
         };
-        if let Some(sent_at) = self.priorities_pending {
-            if sent_at.elapsed() >= PRIORITIES_REFRESH_HOLD {
-                self.priorities_pending = None;
-            } else {
-                return;
-            }
+        // 优先级回包 hold 只作为超时标记：过期即清除，不阻挡新代际点查。
+        if self
+            .priorities_pending
+            .is_some_and(|sent_at| sent_at.elapsed() >= PRIORITIES_REFRESH_HOLD)
+        {
+            self.priorities_pending = None;
         }
         if self.details_pending.is_some() {
             return;
@@ -284,12 +294,17 @@ impl TorrentApp {
             return;
         }
         self.details_last_request = Some(Instant::now());
+        let epoch = self.details_epoch;
         match self.client.details(id) {
             Ok(receiver) => {
-                self.details_pending = Some((id, receiver));
+                self.details_pending = Some(DetailsPending {
+                    id,
+                    epoch,
+                    receiver,
+                });
                 self.details_closed_reported = false;
             }
-            // 队列满/通道关闭属于瞬时失败：不刷 toast，由 300ms 节流后重试。
+            // 队列满/通道关闭属于瞬时失败：不刷 toast，由 200ms 节流后重试。
             Err(SessionError::Busy) | Err(SessionError::ChannelClosed) => {}
             Err(err) => {
                 self.push_toast(strings::command_failed(&err.to_string()), true);
@@ -298,26 +313,43 @@ impl TorrentApp {
     }
 
     fn poll_details_pending(&mut self) {
-        let Some((pending_id, mut receiver)) = self.details_pending.take() else {
+        let Some(DetailsPending {
+            id: pending_id,
+            epoch,
+            mut receiver,
+        }) = self.details_pending.take()
+        else {
             return;
         };
         match receiver.try_recv() {
             Ok(Some(details)) => {
-                if pending_id == details.id && self.details_id == Some(details.id) {
-                    self.details = Some(details);
+                if epoch == self.details_epoch {
                     self.priorities_pending = None;
+                    if pending_id == details.id && self.details_id == Some(details.id) {
+                        self.details = Some(details);
+                    }
                 }
             }
             Ok(None) => {
-                if self.details_id == Some(pending_id) {
-                    self.details = None;
+                if epoch == self.details_epoch {
+                    self.priorities_pending = None;
+                    if self.details_id == Some(pending_id) {
+                        self.details = None;
+                    }
                 }
             }
             Err(oneshot::error::TryRecvError::Empty) => {
-                self.details_pending = Some((pending_id, receiver));
+                self.details_pending = Some(DetailsPending {
+                    id: pending_id,
+                    epoch,
+                    receiver,
+                });
             }
             Err(oneshot::error::TryRecvError::Closed) => {
-                if self.details_id == Some(pending_id) && !self.details_closed_reported {
+                if epoch == self.details_epoch
+                    && self.details_id == Some(pending_id)
+                    && !self.details_closed_reported
+                {
                     self.details_closed_reported = true;
                     self.push_toast(
                         strings::command_failed(&SessionError::ChannelClosed.to_string()),
@@ -556,6 +588,12 @@ impl TorrentApp {
                         file.priority = priority;
                     }
                 }
+                // 新代际：使此前在途的详情回包（可能含旧优先级）全部作废；
+                // 取消旧 pending 并重置节流，下一帧立即发出新代际 details 请求。
+                // 命令通道 FIFO，actor 会先处理 SetFilePriorities 再处理新 Details。
+                self.details_epoch = self.details_epoch.wrapping_add(1);
+                self.details_pending = None;
+                self.details_last_request = None;
                 self.priorities_pending = Some(Instant::now());
                 let result = self.client.set_file_priorities(id, priorities);
                 self.track_command(result);
@@ -1312,7 +1350,11 @@ mod tests {
         // 注入 2 文件/1 peer/1 tracker/4 分片的详情；用未完成的 oneshot 占住 pending，
         // 使空会话的 None 回包无法覆盖注入内容（不依赖 1 秒定时）。
         let (keep_tx, keep_rx) = oneshot::channel::<Option<TorrentDetails>>();
-        app.details_pending = Some((TorrentId(1), keep_rx));
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch: app.details_epoch,
+            receiver: keep_rx,
+        });
         app.details = Some(sample_details(TorrentId(1)));
         app.priorities_pending = None;
         for tab in DetailTab::ALL {
@@ -1344,7 +1386,7 @@ mod tests {
         app.update_details();
         assert_eq!(app.details_id, Some(TorrentId(1)));
         assert_eq!(
-            app.details_pending.as_ref().map(|(id, _)| *id),
+            app.details_pending.as_ref().map(|pending| pending.id),
             Some(TorrentId(1))
         );
         assert!(app.details_last_request.is_some());
@@ -1356,7 +1398,7 @@ mod tests {
         assert_eq!(app.details_id, Some(TorrentId(2)));
         assert!(app.details.is_none());
         assert_eq!(
-            app.details_pending.as_ref().map(|(id, _)| *id),
+            app.details_pending.as_ref().map(|pending| pending.id),
             Some(TorrentId(2))
         );
 
@@ -1389,12 +1431,17 @@ mod tests {
         let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
         app.details_id = Some(TorrentId(1));
         app.priorities_pending = Some(Instant::now());
+        let epoch = app.details_epoch;
 
-        // 匹配当前 id 的 Some：存入详情并解除优先级 hold。
+        // 匹配当前 id 与代际的 Some：存入详情并解除优先级 hold。
         let (tx, rx) = oneshot::channel();
         let mut fresh = sample_details(TorrentId(1));
         fresh.name = "fresh".to_owned();
-        app.details_pending = Some((TorrentId(1), rx));
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch,
+            receiver: rx,
+        });
         tx.send(Some(fresh)).expect("send details");
         app.poll_details_pending();
         assert_eq!(
@@ -1407,7 +1454,11 @@ mod tests {
         // 不匹配当前 id 的回包被忽略。
         let (tx, rx) = oneshot::channel();
         tx.send(Some(sample_details(TorrentId(9)))).expect("send details");
-        app.details_pending = Some((TorrentId(1), rx));
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch,
+            receiver: rx,
+        });
         app.poll_details_pending();
         assert_eq!(
             app.details.as_ref().map(|details| details.id),
@@ -1417,13 +1468,21 @@ mod tests {
         // Ok(None) 清空详情。
         let (tx, rx) = oneshot::channel::<Option<TorrentDetails>>();
         tx.send(None).expect("send none");
-        app.details_pending = Some((TorrentId(1), rx));
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch,
+            receiver: rx,
+        });
         app.poll_details_pending();
         assert!(app.details.is_none());
 
         // 未就绪时保留 pending。
         let (tx, rx) = oneshot::channel::<Option<TorrentDetails>>();
-        app.details_pending = Some((TorrentId(1), rx));
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch,
+            receiver: rx,
+        });
         app.poll_details_pending();
         assert!(app.details_pending.is_some());
 
@@ -1436,14 +1495,18 @@ mod tests {
 
         let (tx2, rx2) = oneshot::channel::<Option<TorrentDetails>>();
         drop(tx2);
-        app.details_pending = Some((TorrentId(1), rx2));
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch,
+            receiver: rx2,
+        });
         app.poll_details_pending();
         assert!(app.details_pending.is_none());
         assert_eq!(app.toasts.len(), 1);
     }
 
     #[test]
-    fn details_polling_respects_interval_and_priorities_hold() {
+    fn details_polling_respects_interval_and_priorities_hold_timeout() {
         let runtime = runtime();
         let _enter = runtime.enter();
         let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
@@ -1451,29 +1514,149 @@ mod tests {
         app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
         app.update_details();
         assert!(app.details_pending.is_some());
+        // 刷新节奏：200ms 门限配合 250ms 兜底重绘，约 4Hz。
+        assert!(DETAILS_POLL_INTERVAL <= Duration::from_millis(200));
+        assert!(REPAINT_INTERVAL <= Duration::from_millis(250));
 
-        // 丢弃 pending 后立即重试仍被 300ms 节流挡住。
+        // 丢弃 pending 后立即重试仍被节流挡住。
         app.details_pending = None;
         app.update_details();
         assert!(app.details_pending.is_none());
 
-        // 已过 300ms 但处于优先级 hold：不点查。
+        // 超过 200ms 节流后，即使处于优先级 hold 也立即发出新代际点查。
         app.details_last_request =
             Some(Instant::now() - DETAILS_POLL_INTERVAL - Duration::from_millis(10));
         app.priorities_pending = Some(Instant::now());
         app.update_details();
-        assert!(app.details_pending.is_none());
+        let pending = app
+            .details_pending
+            .as_ref()
+            .expect("request issued despite hold");
+        assert_eq!(pending.id, TorrentId(1));
+        assert_eq!(pending.epoch, app.details_epoch);
         assert!(app.priorities_pending.is_some());
 
-        // hold 超过 1 秒后解除并恢复点查。
+        // hold 超过 1 秒后超时清除，可继续点查。
+        app.details_pending = None;
+        app.details_last_request =
+            Some(Instant::now() - DETAILS_POLL_INTERVAL - Duration::from_millis(10));
         app.priorities_pending =
             Some(Instant::now() - PRIORITIES_REFRESH_HOLD - Duration::from_millis(10));
         app.update_details();
         assert!(app.priorities_pending.is_none());
         assert_eq!(
-            app.details_pending.as_ref().map(|(id, _)| *id),
+            app.details_pending.as_ref().map(|pending| pending.id),
             Some(TorrentId(1))
         );
+    }
+
+    #[test]
+    fn stale_details_response_is_discarded_after_priority_action() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "sample")]);
+        let ids = [TorrentId(1)];
+        app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
+        app.details_id = Some(TorrentId(1));
+        app.details = Some(sample_details(TorrentId(1)));
+        let initial_epoch = app.details_epoch;
+
+        // 动作前已有一个在途详情请求（旧代际）。
+        let (old_tx, old_rx) = oneshot::channel::<Option<TorrentDetails>>();
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch: initial_epoch,
+            receiver: old_rx,
+        });
+        app.details_last_request = Some(Instant::now());
+
+        app.handle_details_action(DetailsAction::SetFilePriorities {
+            id: TorrentId(1),
+            priorities: vec![FilePriority::High, FilePriority::Skip],
+        });
+        assert_eq!(app.details_epoch, initial_epoch + 1);
+        assert!(app.details_pending.is_none());
+        assert!(app.details_last_request.is_none());
+        assert!(app.priorities_pending.is_some());
+        assert_eq!(app.pending_ops.len(), 1);
+
+        // 旧请求即使随后回包也被丢弃（接收端已取消），乐观更新保持不变。
+        let mut stale = sample_details(TorrentId(1));
+        stale.name = "stale".to_owned();
+        stale.files[0].priority = FilePriority::Skip;
+        stale.files[1].priority = FilePriority::Normal;
+        let _ = old_tx.send(Some(stale.clone()));
+        app.poll_details_pending();
+        assert_eq!(
+            app.details.as_ref().map(|details| details.name.as_str()),
+            Some("sample")
+        );
+        assert_eq!(
+            app.details
+                .as_ref()
+                .and_then(|details| details.files.first())
+                .map(|file| file.priority),
+            Some(FilePriority::High)
+        );
+        assert!(app.priorities_pending.is_some());
+
+        // 下一帧立即发出新代际详情请求（节流已重置），hold 标记仍在。
+        app.update_details();
+        let pending = app.details_pending.as_ref().expect("fresh pending request");
+        assert_eq!(pending.id, TorrentId(1));
+        assert_eq!(pending.epoch, initial_epoch + 1);
+        assert!(app.priorities_pending.is_some());
+
+        // 旧代际回包（即使被轮询到）也不应用、不清除 hold。
+        app.details_pending = None;
+        let (stale_tx, stale_rx) = oneshot::channel();
+        stale_tx.send(Some(stale)).expect("send stale details");
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch: initial_epoch,
+            receiver: stale_rx,
+        });
+        app.poll_details_pending();
+        assert_eq!(
+            app.details.as_ref().map(|details| details.name.as_str()),
+            Some("sample")
+        );
+        assert!(app.priorities_pending.is_some());
+        assert!(app.details_pending.is_none());
+
+        // 新代际回包：应用并清除 hold。
+        let (fresh_tx, fresh_rx) = oneshot::channel();
+        let mut fresh = sample_details(TorrentId(1));
+        fresh.name = "fresh".to_owned();
+        fresh.files[0].priority = FilePriority::High;
+        fresh.files[1].priority = FilePriority::Skip;
+        fresh_tx.send(Some(fresh)).expect("send fresh details");
+        app.details_pending = Some(DetailsPending {
+            id: TorrentId(1),
+            epoch: app.details_epoch,
+            receiver: fresh_rx,
+        });
+        app.poll_details_pending();
+        assert_eq!(
+            app.details.as_ref().map(|details| details.name.as_str()),
+            Some("fresh")
+        );
+        assert_eq!(
+            app.details
+                .as_ref()
+                .and_then(|details| details.files.first())
+                .map(|file| file.priority),
+            Some(FilePriority::High)
+        );
+        assert_eq!(
+            app.details
+                .as_ref()
+                .and_then(|details| details.files.get(1))
+                .map(|file| file.priority),
+            Some(FilePriority::Skip)
+        );
+        assert!(app.priorities_pending.is_none());
+        assert!(app.details_pending.is_none());
     }
 
     #[test]
@@ -1483,6 +1666,7 @@ mod tests {
         let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "sample")]);
         app.details_id = Some(TorrentId(1));
         app.details = Some(sample_details(TorrentId(1)));
+        let initial_epoch = app.details_epoch;
         app.handle_details_action(DetailsAction::SetFilePriorities {
             id: TorrentId(1),
             priorities: vec![FilePriority::High, FilePriority::Skip],
@@ -1491,6 +1675,7 @@ mod tests {
         assert_eq!(updated.files[0].priority, FilePriority::High);
         assert_eq!(updated.files[1].priority, FilePriority::Skip);
         assert_eq!(app.pending_ops.len(), 1);
+        assert_eq!(app.details_epoch, initial_epoch + 1);
         assert!(app.priorities_pending.is_some());
     }
 }
