@@ -1,7 +1,7 @@
 //! 文件布局、按块读写与分片 SHA-1 校验。
 
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha1::{Digest, Sha1};
@@ -19,6 +19,8 @@ pub enum StorageError {
     OutOfBounds(String),
     #[error("piece index out of range: {0}")]
     InvalidPiece(u32),
+    #[error("invalid file selection: {0}")]
+    InvalidSelection(String),
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,8 @@ struct StoredFile {
     path: PathBuf,
     offset: u64,
     length: u64,
+    /// 未选中的文件：打开时不创建，写入时按需创建，读取缺失区域按全 0 处理。
+    optional: bool,
 }
 
 /// 一个 torrent 的全部文件布局，支持按 torrent 字节偏移跨文件读写。
@@ -40,13 +44,31 @@ pub struct TorrentStorage {
 impl TorrentStorage {
     /// 创建目录与空文件（按目标长度 set_len），返回可并发使用的布局对象。
     pub fn open(meta: &TorrentMeta, save_path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let selected = vec![true; meta.files.len()];
+        Self::open_selected(meta, save_path, &selected)
+    }
+
+    /// 按文件选择打开存储：选中文件立即创建目录、文件并 set_len；
+    /// 未选中文件记为可选（不创建文件/目录），缺失区域读取为全 0，写入时按需创建。
+    pub fn open_selected(
+        meta: &TorrentMeta,
+        save_path: impl AsRef<Path>,
+        selected: &[bool],
+    ) -> Result<Self, StorageError> {
+        if selected.len() != meta.files.len() {
+            return Err(StorageError::InvalidSelection(format!(
+                "selected length {} does not match file count {}",
+                selected.len(),
+                meta.files.len()
+            )));
+        }
         let root_path = save_path.as_ref().to_path_buf();
         std::fs::create_dir_all(&root_path)?;
         let single_file = meta.files.len() == 1
             && meta.files[0].path.len() == 1
             && meta.files[0].path[0] == meta.name;
         let mut files = Vec::with_capacity(meta.files.len());
-        for entry in &meta.files {
+        for (index, entry) in meta.files.iter().enumerate() {
             let mut relative = PathBuf::new();
             if !single_file {
                 relative.push(&meta.name);
@@ -55,21 +77,25 @@ impl TorrentStorage {
                 relative.push(component);
             }
             let path = root_path.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)?;
-            if file.metadata()?.len() != entry.length {
-                file.set_len(entry.length)?;
+            let optional = !selected.get(index).copied().unwrap_or(false);
+            if !optional {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)?;
+                if file.metadata()?.len() != entry.length {
+                    file.set_len(entry.length)?;
+                }
             }
             files.push(StoredFile {
                 path,
                 offset: entry.offset,
                 length: entry.length,
+                optional,
             });
         }
         Ok(Self {
@@ -109,7 +135,14 @@ impl TorrentStorage {
     pub fn file_stats(&self) -> Result<Vec<(String, u64, Option<u64>)>, StorageError> {
         let mut stats = Vec::with_capacity(self.files.len());
         for file in &self.files {
-            let metadata = std::fs::metadata(&file.path)?;
+            let metadata = match std::fs::metadata(&file.path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
+                    stats.push((file.path.to_string_lossy().into_owned(), 0, None));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let modified = metadata
                 .modified()
                 .ok()
@@ -122,6 +155,47 @@ impl TorrentStorage {
             ));
         }
         Ok(stats)
+    }
+
+    /// 返回按文件顺序排列的完整路径列表。
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|file| file.path.clone()).collect()
+    }
+
+    /// 删除本任务的全部文件，并自内向外清理位于保存目录内的空父目录。
+    ///
+    /// 删除前先校验所有路径都位于保存目录内且不等于保存目录本身；
+    /// 任一不满足即返回 `OutOfBounds` 且不删除任何文件。
+    pub fn delete_files(&self) -> Result<(), StorageError> {
+        for file in &self.files {
+            if !file.path.starts_with(&self.save_path) || file.path == self.save_path {
+                return Err(StorageError::OutOfBounds(format!(
+                    "refusing to delete path outside save path: {}",
+                    file.path.display()
+                )));
+            }
+        }
+        for file in &self.files {
+            match std::fs::remove_file(&file.path) {
+                Ok(()) => self.prune_empty_parents(&file.path),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_empty_parents(&self, path: &Path) {
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir == self.save_path.as_path() || !dir.starts_with(&self.save_path) {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            current = dir.parent();
+        }
     }
 
     /// 写入某个分片内偏移处的块数据，可跨越多个文件。
@@ -141,7 +215,7 @@ impl TorrentStorage {
             let local_offset = torrent_offset - file.offset;
             let available = (file.length - local_offset) as usize;
             let take = remaining.len().min(available);
-            let mut handle = OpenOptions::new().write(true).open(&file.path)?;
+            let mut handle = open_file_for_write(file)?;
             handle.seek(SeekFrom::Start(local_offset))?;
             handle.write_all(&remaining[..take])?;
             remaining = &remaining[take..];
@@ -168,9 +242,16 @@ impl TorrentStorage {
             let local_offset = torrent_offset - file.offset;
             let available = (file.length - local_offset) as usize;
             let take = (len_usize - filled).min(available);
-            let mut handle = OpenOptions::new().read(true).open(&file.path)?;
-            handle.seek(SeekFrom::Start(local_offset))?;
-            handle.read_exact(&mut out[filled..filled + take])?;
+            match OpenOptions::new().read(true).open(&file.path) {
+                Ok(mut handle) => {
+                    handle.seek(SeekFrom::Start(local_offset))?;
+                    handle.read_exact(&mut out[filled..filled + take])?;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
+                    // 尚未创建的可选文件按全 0 处理；out 已初始化为 0。
+                }
+                Err(error) => return Err(error.into()),
+            }
             filled += take;
             torrent_offset += take as u64;
         }
@@ -200,4 +281,25 @@ impl TorrentStorage {
             .find(|file| offset >= file.offset && offset < file.offset + file.length)
             .ok_or_else(|| StorageError::OutOfBounds(format!("offset {offset} is outside all files")))
     }
+}
+
+/// 打开文件用于写入：可选文件缺失时创建其父目录与文件；
+/// 已存在（或刚创建）的文件保证长度为声明的文件长度。
+fn open_file_for_write(file: &StoredFile) -> Result<std::fs::File, StorageError> {
+    let handle = if file.optional {
+        if let Some(parent) = file.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&file.path)?
+    } else {
+        OpenOptions::new().write(true).open(&file.path)?
+    };
+    if handle.metadata()?.len() != file.length {
+        handle.set_len(file.length)?;
+    }
+    Ok(handle)
 }

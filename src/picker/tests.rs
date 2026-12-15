@@ -190,3 +190,203 @@ fn owned_bits_reflects_piece_state() {
     picker.mark_piece_owned(1);
     assert_eq!(picker.owned_bits(), vec![false, true]);
 }
+
+#[test]
+fn file_priority_pieces_handle_crossing_and_skip() {
+    assert_eq!(FilePriority::default(), FilePriority::Normal);
+    assert_eq!(FilePriority::Skip.as_u8(), 0);
+    assert_eq!(FilePriority::Low.as_u8(), 1);
+    assert_eq!(FilePriority::Normal.as_u8(), 2);
+    assert_eq!(FilePriority::High.as_u8(), 3);
+    assert_eq!(FilePriority::from_u8(0), Some(FilePriority::Skip));
+    assert_eq!(FilePriority::from_u8(1), Some(FilePriority::Low));
+    assert_eq!(FilePriority::from_u8(2), Some(FilePriority::Normal));
+    assert_eq!(FilePriority::from_u8(3), Some(FilePriority::High));
+    assert_eq!(FilePriority::from_u8(4), None);
+    assert!(FilePriority::Low < FilePriority::Normal);
+    assert!(FilePriority::Normal < FilePriority::High);
+
+    let files = [(0u64, 5u64), (5, 5)];
+    assert_eq!(
+        piece_priority_map(10, 4, &files, &[FilePriority::Normal, FilePriority::Skip]),
+        vec![
+            FilePriority::Normal,
+            FilePriority::Normal,
+            FilePriority::Skip
+        ]
+    );
+    assert_eq!(
+        piece_priority_map(10, 4, &files, &[FilePriority::Low, FilePriority::High]),
+        vec![
+            FilePriority::Low,
+            FilePriority::High,
+            FilePriority::High
+        ]
+    );
+    // Zero-length files do not contribute, even when given a high priority.
+    assert_eq!(
+        piece_priority_map(5, 4, &[(0, 0), (0, 5)], &[FilePriority::High, FilePriority::Low]),
+        vec![FilePriority::Low, FilePriority::Low]
+    );
+    // Missing priority entries default to Normal.
+    assert_eq!(
+        piece_priority_map(10, 4, &files, &[]),
+        vec![
+            FilePriority::Normal,
+            FilePriority::Normal,
+            FilePriority::Normal
+        ]
+    );
+    assert!(
+        piece_priority_map(
+            0,
+            4,
+            &files,
+            &[FilePriority::High, FilePriority::High]
+        )
+        .is_empty()
+    );
+    // No files: all pieces default to Normal.
+    assert_eq!(
+        piece_priority_map(8, 4, &[], &[]),
+        vec![FilePriority::Normal, FilePriority::Normal]
+    );
+}
+
+#[test]
+fn picker_prefers_high_priority_skips_and_completes_on_required() {
+    let mut picker = Picker::new(12, 4);
+    picker.set_piece_priorities(&[
+        FilePriority::Normal,
+        FilePriority::Skip,
+        FilePriority::High,
+    ]);
+    assert_eq!(picker.piece_priority(0), FilePriority::Normal);
+    assert_eq!(picker.piece_priority(1), FilePriority::Skip);
+    assert_eq!(picker.piece_priority(2), FilePriority::High);
+    assert_eq!(picker.required_piece_count(), 2);
+    assert_eq!(picker.missing_required_count(), 2);
+
+    picker.add_peer(1, &[true, true, true]);
+    let high = picker.pick_for_peer(1).expect("high priority piece");
+    assert_eq!(high.piece, 2);
+    assert_ne!(high.piece, 1);
+    assert!(picker.take_block(1, &high));
+    picker.mark_block_received(&high);
+    assert!(picker.mark_piece_owned(2));
+    assert_eq!(picker.missing_required_count(), 1);
+    assert!(!picker.is_complete());
+
+    let normal = picker.pick_for_peer(1).expect("normal priority piece");
+    assert_eq!(normal.piece, 0);
+    assert_ne!(normal.piece, 1);
+    // Only the skipped piece is left unowned; it is never handed out.
+    assert_eq!(picker.pick_for_peer(1), None);
+    assert!(!picker.is_complete());
+
+    assert!(picker.take_block(1, &normal));
+    picker.mark_block_received(&normal);
+    assert!(picker.mark_piece_owned(0));
+    assert!(picker.is_complete());
+    assert_eq!(picker.missing_required_count(), 0);
+    assert_eq!(picker.required_piece_count(), 2);
+    assert!(!picker.is_piece_owned(1));
+    assert_eq!(picker.pick_for_peer(1), None);
+
+    let mut all_skipped = Picker::new(8, 4);
+    all_skipped.set_piece_priorities(&[FilePriority::Skip, FilePriority::Skip]);
+    assert_eq!(all_skipped.required_piece_count(), 0);
+    assert_eq!(all_skipped.missing_required_count(), 0);
+    assert!(all_skipped.is_complete());
+    all_skipped.add_peer(1, &[true, true]);
+    assert_eq!(all_skipped.pick_for_peer(1), None);
+}
+
+#[test]
+fn picker_endgame_skips_skipped_pieces() {
+    let mut picker = Picker::new(32, 16);
+    picker.set_piece_priorities(&[FilePriority::Normal, FilePriority::Skip]);
+    picker.add_peer(1, &[true, true]);
+    picker.add_peer(2, &[true, true]);
+
+    let first = picker.pick_for_peer(1).expect("piece 0");
+    assert_eq!(first.piece, 0);
+    // Peer 2 can duplicate the in-flight non-skipped piece, never piece 1.
+    let duplicate = picker.pick_for_peer(2).expect("endgame duplicate");
+    assert_eq!(duplicate, first);
+    assert_ne!(duplicate.piece, 1);
+    assert_eq!(picker.pick_for_peer(2), None);
+
+    // A single peer gets nothing once its only required piece is in flight.
+    let mut single = Picker::new(32, 16);
+    single.set_piece_priorities(&[FilePriority::Skip, FilePriority::Normal]);
+    single.add_peer(7, &[true, true]);
+    let only = single.pick_for_peer(7).expect("piece 1");
+    assert_eq!(only.piece, 1);
+    assert_eq!(single.pick_for_peer(7), None);
+}
+
+#[test]
+fn set_piece_priorities_pads_truncates_and_clears_skipped_state() {
+    let mut picker = Picker::new(16, 4);
+    picker.set_piece_priorities(&[FilePriority::High]);
+    assert_eq!(picker.piece_priority(0), FilePriority::High);
+    assert_eq!(picker.piece_priority(1), FilePriority::Normal);
+    assert_eq!(picker.piece_priority(2), FilePriority::Normal);
+    assert_eq!(picker.piece_priority(3), FilePriority::Normal);
+    assert_eq!(picker.piece_priority(99), FilePriority::Normal);
+
+    picker.set_piece_priorities(&[
+        FilePriority::High,
+        FilePriority::Skip,
+        FilePriority::Low,
+        FilePriority::Skip,
+        FilePriority::High,
+    ]);
+    assert_eq!(picker.piece_priority(2), FilePriority::Low);
+    assert_eq!(picker.piece_priority(3), FilePriority::Skip);
+    assert_eq!(picker.required_piece_count(), 2);
+
+    // Becoming Skip drops in-flight requests and received marks.
+    let mut clearing = Picker::new(16, 32);
+    clearing.add_peer(1, &[true]);
+    let first = clearing.pick_for_peer(1).expect("in-flight block");
+    clearing.set_piece_priorities(&[FilePriority::Skip]);
+    assert_eq!(clearing.in_flight_for(1), 0);
+    assert_eq!(clearing.pick_for_peer(1), None);
+    clearing.set_piece_priorities(&[FilePriority::Normal]);
+    assert_eq!(clearing.pick_for_peer(1), Some(first));
+
+    assert!(clearing.take_block(1, &first));
+    clearing.mark_block_received(&first);
+    assert_eq!(clearing.pick_for_peer(1), None);
+    clearing.set_piece_priorities(&[FilePriority::Skip]);
+    clearing.set_piece_priorities(&[FilePriority::Normal]);
+    assert_eq!(clearing.pick_for_peer(1), Some(first));
+}
+
+#[test]
+fn picker_orders_priority_tiers_high_normal_low() {
+    let mut tiers = Picker::new(12, 4);
+    tiers.set_piece_priorities(&[
+        FilePriority::Low,
+        FilePriority::Normal,
+        FilePriority::High,
+    ]);
+    tiers.add_peer(1, &[true, true, true]);
+    for expected in [2u32, 1, 0] {
+        let block = tiers.pick_for_peer(1).expect("next priority tier");
+        assert_eq!(block.piece, expected);
+        assert!(tiers.take_block(1, &block));
+        assert!(tiers.mark_piece_owned(expected));
+    }
+    assert_eq!(tiers.pick_for_peer(1), None);
+
+    // Priority tier wins over rarity: the High piece is more common here.
+    let mut priority_first = Picker::new(8, 4);
+    priority_first.set_piece_priorities(&[FilePriority::High, FilePriority::Normal]);
+    priority_first.add_peer(1, &[true, true]);
+    priority_first.add_peer(2, &[true, false]);
+    assert_eq!(priority_first.pick_for_peer(1).unwrap().piece, 0);
+}
+

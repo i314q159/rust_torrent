@@ -159,3 +159,209 @@ fn exposes_save_path_and_file_stats() {
     assert!(stats[0].0.ends_with("stats.bin"));
     assert!(stats[0].2.is_some());
 }
+
+fn nested_multi_file_meta(
+    root_name: &str,
+    files: &[(&[&str], &[u8])],
+    piece_length: u32,
+) -> TorrentMeta {
+    let mut content = Vec::new();
+    for (_, data) in files {
+        content.extend_from_slice(data);
+    }
+    let mut pieces = Vec::new();
+    for chunk in content.chunks(piece_length as usize) {
+        pieces.extend_from_slice(&sha1_of(chunk));
+    }
+    let file_values: Vec<Value> = files
+        .iter()
+        .map(|(path, data)| {
+            let components = path
+                .iter()
+                .map(|component| Value::Bytes(component.as_bytes().to_vec()))
+                .collect();
+            dict(&[
+                (b"length", Value::Int(data.len() as i64)),
+                (b"path", Value::List(components)),
+            ])
+        })
+        .collect();
+    let info = dict(&[
+        (b"files", Value::List(file_values)),
+        (b"name", Value::Bytes(root_name.as_bytes().to_vec())),
+        (b"piece length", Value::Int(i64::from(piece_length))),
+        (b"pieces", Value::Bytes(pieces)),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+    TorrentMeta::from_bytes(&torrent).unwrap()
+}
+
+fn two_file_eight_bytes_meta() -> TorrentMeta {
+    multi_file_meta(
+        "bundle",
+        &[("a.bin", &[0u8, 1, 2, 3]), ("b.bin", &[4, 5, 6, 7])],
+        8,
+    )
+}
+
+#[test]
+fn open_selected_does_not_create_skipped_files_and_reads_zeros() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, false]).unwrap();
+    let first = dir.path.join("bundle").join("a.bin");
+    let second = dir.path.join("bundle").join("b.bin");
+
+    let first_metadata = std::fs::metadata(&first).unwrap();
+    assert_eq!(first_metadata.len(), 4);
+    assert!(!second.exists());
+
+    assert_eq!(storage.read_block(0, 0, 8).unwrap(), vec![0u8; 8]);
+    assert!(!storage.verify_piece(0).unwrap());
+
+    let stats = storage.file_stats().unwrap();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(PathBuf::from(&stats[0].0), first);
+    assert_eq!(stats[0].1, 4);
+    assert_eq!(PathBuf::from(&stats[1].0), second);
+    assert_eq!(stats[1].1, 0);
+    assert_eq!(stats[1].2, None);
+}
+
+#[test]
+fn write_to_optional_file_creates_full_length_and_verifies() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, false]).unwrap();
+    let first = dir.path.join("bundle").join("a.bin");
+    let second = dir.path.join("bundle").join("b.bin");
+
+    assert_eq!(
+        storage.file_paths(),
+        vec![first.clone(), second.clone()]
+    );
+
+    let data = [0u8, 1, 2, 3, 4, 5, 6, 7];
+    storage.write_block(0, 0, &data).unwrap();
+
+    assert_eq!(std::fs::read(&first).unwrap(), &data[..4]);
+    assert!(second.exists());
+    assert_eq!(std::fs::metadata(&second).unwrap().len(), 4);
+    assert_eq!(std::fs::read(&second).unwrap(), &data[4..]);
+    assert!(storage.verify_piece(0).unwrap());
+    assert_eq!(storage.read_block(0, 0, 8).unwrap(), data);
+}
+
+#[test]
+fn delete_files_removes_only_torrent_files_and_prunes_empty_dirs() {
+    let dir = TempDir::new();
+    let files: [(&[&str], &[u8]); 3] = [
+        (&["docs", "readme.txt"], &[1, 2, 3, 4]),
+        (&["media", "clip.bin"], &[5, 6, 7, 8, 9, 10]),
+        (&["top.bin"], &[11, 12]),
+    ];
+    let meta = nested_multi_file_meta("bundle", &files, 8);
+    let storage = TorrentStorage::open(&meta, &dir.path).unwrap();
+    let root = dir.path.join("bundle");
+    let unrelated = dir.path.join("unrelated.txt");
+    std::fs::write(&unrelated, b"keep me").unwrap();
+
+    let paths = storage.file_paths();
+    assert_eq!(paths.len(), 3);
+    for path in &paths {
+        assert!(path.exists(), "{} should exist before delete", path.display());
+    }
+    assert!(root.join("docs").is_dir());
+    assert!(root.join("media").is_dir());
+
+    storage.delete_files().unwrap();
+    for path in &paths {
+        assert!(!path.exists(), "{} should be removed", path.display());
+    }
+    assert!(!root.join("docs").exists());
+    assert!(!root.join("media").exists());
+    assert!(!root.exists());
+    assert!(unrelated.exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep me");
+    assert!(dir.path.is_dir());
+
+    // Deleting again is idempotent.
+    storage.delete_files().unwrap();
+    assert!(unrelated.exists());
+
+    // Selected length must match the file count.
+    assert!(matches!(
+        TorrentStorage::open_selected(&meta, &dir.path, &[true]),
+        Err(StorageError::InvalidSelection(_))
+    ));
+    assert!(matches!(
+        TorrentStorage::open_selected(&meta, &dir.path, &[true, true, true, true]),
+        Err(StorageError::InvalidSelection(_))
+    ));
+}
+
+#[test]
+fn delete_files_rejects_paths_outside_save_path_without_deleting() {
+    let dir = TempDir::new();
+    let outside_dir = TempDir::new();
+    let outside = outside_dir.path.join("secret.txt");
+    std::fs::write(&outside, b"secret").unwrap();
+    let inside = dir.path.join("inside.txt");
+    std::fs::write(&inside, b"inside").unwrap();
+
+    let storage = TorrentStorage {
+        files: vec![
+            StoredFile {
+                path: inside.clone(),
+                offset: 0,
+                length: 6,
+                optional: false,
+            },
+            StoredFile {
+                path: outside.clone(),
+                offset: 6,
+                length: 6,
+                optional: false,
+            },
+        ],
+        piece_length: 16,
+        piece_hashes: vec![[0u8; 20]],
+        total_length: 12,
+        save_path: dir.path.clone(),
+    };
+    assert!(matches!(
+        storage.delete_files(),
+        Err(StorageError::OutOfBounds(_))
+    ));
+    assert!(inside.exists());
+    assert!(outside.exists());
+
+    // The save root itself is never a valid file deletion target either.
+    let root_as_file = TorrentStorage {
+        files: vec![
+            StoredFile {
+                path: dir.path.clone(),
+                offset: 0,
+                length: 6,
+                optional: false,
+            },
+            StoredFile {
+                path: inside.clone(),
+                offset: 6,
+                length: 6,
+                optional: false,
+            },
+        ],
+        piece_length: 16,
+        piece_hashes: vec![[0u8; 20]],
+        total_length: 12,
+        save_path: dir.path.clone(),
+    };
+    assert!(matches!(
+        root_as_file.delete_files(),
+        Err(StorageError::OutOfBounds(_))
+    ));
+    assert!(inside.exists());
+    assert!(dir.path.is_dir());
+}
+
