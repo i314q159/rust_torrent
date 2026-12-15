@@ -23,10 +23,12 @@ use crate::wire::ext::{
 
 const PER_PEER_PIPELINE: usize = 16;
 const MAX_PEERS: usize = 50;
+const MAX_SEEN_PEERS: usize = 4096;
 const MAX_UNCHOKED: usize = 4;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 struct PeerState {
+    addr: SocketAddr,
     cmd_tx: mpsc::Sender<PeerCommand>,
     ctrl_tx: mpsc::UnboundedSender<PeerCommand>,
     task: JoinHandle<()>,
@@ -636,6 +638,7 @@ async fn download(
         peers.insert(
             peer,
             PeerState {
+                addr: address,
                 cmd_tx: handle.cmd_tx,
                 ctrl_tx: handle.ctrl_tx,
                 task: handle.task,
@@ -795,6 +798,7 @@ impl Downloader<'_> {
                 PeerEvent::Disconnected { peer, reason } => {
                     if let Some(state) = self.peers.remove(&peer) {
                         state.task.abort();
+                        self.seen_peers.remove(&state.addr);
                     }
                     self.picker.remove_peer(peer);
                     let choke_actions = self.choke.remove_peer(peer);
@@ -852,16 +856,17 @@ impl Downloader<'_> {
                     return Ok(());
                 };
                 let total = info_bytes.len();
-                let start = piece as usize * METADATA_PIECE_SIZE;
-                let response = if start >= total {
-                    MetadataMessage::Reject { piece }
-                } else {
-                    let end = (start + METADATA_PIECE_SIZE).min(total);
-                    MetadataMessage::Data {
-                        piece,
-                        total_size: total as u32,
-                        metadata: info_bytes[start..end].to_vec(),
+                let start = (piece as usize).checked_mul(METADATA_PIECE_SIZE);
+                let response = match start {
+                    Some(start) if start < total => {
+                        let end = (start + METADATA_PIECE_SIZE).min(total);
+                        MetadataMessage::Data {
+                            piece,
+                            total_size: total as u32,
+                            metadata: info_bytes[start..end].to_vec(),
+                        }
                     }
+                    _ => MetadataMessage::Reject { piece },
                 };
                 let _ = ctrl_tx.send(PeerCommand::Extended {
                     id: remote_id,
@@ -882,6 +887,9 @@ impl Downloader<'_> {
     }
 
     async fn add_discovered_peer(&mut self, addr: SocketAddr) {
+        if !self.seen_peers.contains(&addr) && self.seen_peers.len() >= MAX_SEEN_PEERS {
+            return;
+        }
         if self.peers.len() >= MAX_PEERS || !self.seen_peers.insert(addr) {
             return;
         }
@@ -906,6 +914,7 @@ impl Downloader<'_> {
         self.peers.insert(
             peer,
             PeerState {
+                addr,
                 cmd_tx: handle.cmd_tx,
                 ctrl_tx: handle.ctrl_tx,
                 task: handle.task,

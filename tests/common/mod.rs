@@ -699,24 +699,25 @@ pub async fn spawn_pex_announcer(
                             let _ = socket.write_all(&Message::Unchoke.encode()).await;
                         }
                         Message::Extended { id: 0, payload } if !sent_pex => {
-                            if let Ok(remote) = ExtendedHandshake::decode(&payload) {
-                                if let Some(remote_id) = remote.ut_pex {
-                                    let pex = PexMessage {
-                                        added: added.clone(),
-                                        dropped: Vec::new(),
-                                    }
-                                    .encode();
-                                    let _ = socket
-                                        .write_all(
-                                            &Message::Extended {
-                                                id: remote_id,
-                                                payload: pex,
-                                            }
-                                            .encode(),
-                                        )
-                                        .await;
-                                    sent_pex = true;
+                            let remote_ut_pex = ExtendedHandshake::decode(&payload)
+                                .ok()
+                                .and_then(|remote| remote.ut_pex);
+                            if let Some(remote_id) = remote_ut_pex {
+                                let pex = PexMessage {
+                                    added: added.clone(),
+                                    dropped: Vec::new(),
                                 }
+                                .encode();
+                                let _ = socket
+                                    .write_all(
+                                        &Message::Extended {
+                                            id: remote_id,
+                                            payload: pex,
+                                        }
+                                        .encode(),
+                                    )
+                                    .await;
+                                sent_pex = true;
                             }
                         }
                         _ => {}
