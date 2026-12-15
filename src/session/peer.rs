@@ -13,6 +13,7 @@ use crate::wire::{Handshake, MAX_MESSAGE_LEN, Message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_QUEUE: usize = 64;
 
 /// 编排器发给 peer writer 的命令。
@@ -41,8 +42,12 @@ pub(super) enum PeerEvent {
 }
 
 /// 编排器持有的 peer 句柄。
+///
+/// 数据通道（Request/Piece）有界，用于通过背压限制内存；控制通道（Unchoke/Choke/Have/Bitfield）
+/// 无界，确保控制消息不会被丢弃。
 pub(super) struct PeerHandle {
     pub(super) cmd_tx: mpsc::Sender<PeerCommand>,
+    pub(super) ctrl_tx: mpsc::UnboundedSender<PeerCommand>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -52,9 +57,10 @@ pub(super) fn spawn_peer(
     info_hash: [u8; 20],
     our_peer_id: [u8; 20],
     piece_count: u32,
-    events_tx: mpsc::UnboundedSender<PeerEvent>,
+    events_tx: mpsc::Sender<PeerEvent>,
 ) -> PeerHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<PeerCommand>(WRITE_QUEUE);
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<PeerCommand>();
     let task = tokio::spawn(async move {
         let reason = run_peer(
             peer,
@@ -64,11 +70,14 @@ pub(super) fn spawn_peer(
             piece_count,
             events_tx.clone(),
             cmd_rx,
+            ctrl_rx,
         )
         .await;
-        let _ = events_tx.send(PeerEvent::Disconnected { peer, reason });
+        let _ = events_tx
+            .send(PeerEvent::Disconnected { peer, reason })
+            .await;
     });
-    PeerHandle { cmd_tx, task }
+    PeerHandle { cmd_tx, ctrl_tx, task }
 }
 
 async fn run_peer(
@@ -77,8 +86,9 @@ async fn run_peer(
     info_hash: [u8; 20],
     our_peer_id: [u8; 20],
     piece_count: u32,
-    events_tx: mpsc::UnboundedSender<PeerEvent>,
+    events_tx: mpsc::Sender<PeerEvent>,
     mut cmd_rx: mpsc::Receiver<PeerCommand>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<PeerCommand>,
 ) -> String {
     let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
@@ -117,7 +127,28 @@ async fn run_peer(
 
     let (mut reader, mut writer) = stream.into_split();
     let writer_task = tokio::spawn(async move {
-        while let Some(command) = cmd_rx.recv().await {
+        let mut ctrl_open = true;
+        let mut cmd_open = true;
+        while ctrl_open || cmd_open {
+            let command = tokio::select! {
+                biased;
+                maybe = ctrl_rx.recv(), if ctrl_open => {
+                    if maybe.is_none() {
+                        ctrl_open = false;
+                    }
+                    maybe
+                }
+                maybe = cmd_rx.recv(), if cmd_open => {
+                    if maybe.is_none() {
+                        cmd_open = false;
+                    }
+                    maybe
+                }
+                else => None,
+            };
+            let Some(command) = command else {
+                continue;
+            };
             let message = match command {
                 PeerCommand::Request(block) => Message::Request {
                     index: block.piece,
@@ -137,14 +168,17 @@ async fn run_peer(
     });
 
     let reason = loop {
-        match read_frame(&mut reader).await {
-            Ok(None) => break "connection closed".to_owned(),
-            Err(err) => break err,
-            Ok(Some(message)) => {
-                if let Err(reason) = handle_message(peer, piece_count, message, &events_tx) {
+        match timeout(READ_IDLE_TIMEOUT, read_frame(&mut reader)).await {
+            Ok(Ok(None)) => break "connection closed".to_owned(),
+            Ok(Err(err)) => break err,
+            Ok(Ok(Some(message))) => {
+                if let Err(reason) =
+                    handle_message(peer, piece_count, message, &events_tx).await
+                {
                     break reason;
                 }
             }
+            Err(_) => break "read timed out".to_owned(),
         }
     };
     writer_task.abort();
@@ -175,45 +209,59 @@ async fn read_frame(reader: &mut OwnedReadHalf) -> Result<Option<Message>, Strin
         .map_err(|err| format!("invalid message: {err}"))
 }
 
-fn handle_message(
+async fn send_event(
+    events_tx: &mpsc::Sender<PeerEvent>,
+    event: PeerEvent,
+) -> Result<(), String> {
+    events_tx
+        .send(event)
+        .await
+        .map_err(|_| "event channel closed".to_owned())
+}
+
+async fn handle_message(
     peer: u64,
     piece_count: u32,
     message: Message,
-    events_tx: &mpsc::UnboundedSender<PeerEvent>,
+    events_tx: &mpsc::Sender<PeerEvent>,
 ) -> Result<(), String> {
     match message {
         Message::KeepAlive => {}
         Message::Choke => {
-            let _ = events_tx.send(PeerEvent::Choked { peer });
+            send_event(events_tx, PeerEvent::Choked { peer }).await?;
         }
         Message::Unchoke => {
-            let _ = events_tx.send(PeerEvent::Unchoked { peer });
+            send_event(events_tx, PeerEvent::Unchoked { peer }).await?;
         }
         Message::Interested => {
-            let _ = events_tx.send(PeerEvent::Interested { peer });
+            send_event(events_tx, PeerEvent::Interested { peer }).await?;
         }
         Message::NotInterested => {
-            let _ = events_tx.send(PeerEvent::NotInterested { peer });
+            send_event(events_tx, PeerEvent::NotInterested { peer }).await?;
         }
         Message::Request {
             index,
             begin,
             length,
         } => {
-            let _ = events_tx.send(PeerEvent::Request {
-                peer,
-                index,
-                begin,
-                length,
-            });
+            send_event(
+                events_tx,
+                PeerEvent::Request {
+                    peer,
+                    index,
+                    begin,
+                    length,
+                },
+            )
+            .await?;
         }
         Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {}
         Message::Have(piece) => {
-            let _ = events_tx.send(PeerEvent::Have { peer, piece });
+            send_event(events_tx, PeerEvent::Have { peer, piece }).await?;
         }
         Message::Bitfield(bytes) => {
             let pieces = decode_bitfield(&bytes, piece_count);
-            let _ = events_tx.send(PeerEvent::Bitfield { peer, pieces });
+            send_event(events_tx, PeerEvent::Bitfield { peer, pieces }).await?;
         }
         Message::Piece {
             index,
@@ -231,7 +279,7 @@ fn handle_message(
                 begin,
                 length: data.len() as u32,
             };
-            let _ = events_tx.send(PeerEvent::Block { peer, block, data });
+            send_event(events_tx, PeerEvent::Block { peer, block, data }).await?;
         }
     }
     Ok(())

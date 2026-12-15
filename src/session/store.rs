@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,8 +67,8 @@ impl StoredConfig {
             },
             download_limit: (self.download_limit > 0).then_some(self.download_limit),
             upload_limit: (self.upload_limit > 0).then_some(self.upload_limit),
-            max_active_downloads: self.max_active_downloads.max(1),
-            max_active_seeds: self.max_active_seeds.max(1),
+            max_active_downloads: self.max_active_downloads.clamp(1, 1024),
+            max_active_seeds: self.max_active_seeds.clamp(1, 1024),
         }
     }
 }
@@ -118,11 +119,20 @@ pub fn unpack_bitfield(encoded: &str, piece_count: usize) -> Result<Vec<bool>, S
     Ok(bits)
 }
 
-/// 原子写入：先写同目录临时文件，再重命名覆盖目标（重命名失败时删除目标后重试一次）。
+/// 原子写入：先写同目录唯一临时文件（进程 id + 原子计数，避免并发写共享同一临时路径），
+/// 再重命名覆盖目标（重命名失败时删除目标后重试一次）。
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let mut temp_name = path.as_os_str().to_os_string();
-    temp_name.push(".tmp");
-    let temp_path = PathBuf::from(temp_name);
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "temp".to_owned());
+    let temp_path = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&temp_path, bytes)?;
     if fs::rename(&temp_path, path).is_err() {
         let _ = fs::remove_file(path);
@@ -184,7 +194,14 @@ impl Persistence {
     }
 
     pub fn save_torrent(&self, meta: &TorrentMeta) -> Result<(), StoreError> {
-        write_atomic(&self.torrent_path(&meta.info_hash), &meta.raw_bytes)?;
+        let path = self.torrent_path(&meta.info_hash);
+        // 已存在且字节完全一致时无需重写，避免只读目录/文件上打开会话时的不必要失败。
+        if let Ok(existing) = fs::read(&path) {
+            if existing == meta.raw_bytes {
+                return Ok(());
+            }
+        }
+        write_atomic(&path, &meta.raw_bytes)?;
         Ok(())
     }
 
@@ -462,6 +479,47 @@ mod tests {
         let hash = InfoHash([0x22; 20]);
         std::fs::write(store.resume_path(&hash), "{bad").unwrap();
         assert!(matches!(store.load_resume(&hash), Err(StoreError::Json(_))));
+    }
+
+    #[test]
+    fn config_clamps_active_limits_to_safe_range() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        std::fs::write(
+            store.config_path(),
+            "max_active_downloads = 999999\nmax_active_seeds = 0\n",
+        )
+        .unwrap();
+        let loaded = store.load_config().unwrap().unwrap();
+        assert_eq!(loaded.max_active_downloads, 1024);
+        assert_eq!(loaded.max_active_seeds, 1);
+        std::fs::write(
+            store.config_path(),
+            "max_active_downloads = 50000\nmax_active_seeds = 100000\n",
+        )
+        .unwrap();
+        let loaded = store.load_config().unwrap().unwrap();
+        assert_eq!(loaded.max_active_downloads, 1024);
+        assert_eq!(loaded.max_active_seeds, 1024);
+    }
+
+    #[test]
+    fn save_torrent_skips_identical_content() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        store.save_torrent(&meta).unwrap();
+        let path = store.torrent_path(&meta.info_hash);
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // 内容一致时应跳过重写，因此即便目标只读也能成功。
+        store.save_torrent(&meta).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
     }
 
     #[test]

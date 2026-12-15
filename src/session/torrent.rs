@@ -16,9 +16,11 @@ use crate::tracker::{self, AnnounceEvent, AnnounceRequest};
 const PER_PEER_PIPELINE: usize = 16;
 const MAX_PEERS: usize = 50;
 const MAX_UNCHOKED: usize = 4;
+const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 struct PeerState {
     cmd_tx: mpsc::Sender<PeerCommand>,
+    ctrl_tx: mpsc::UnboundedSender<PeerCommand>,
     task: JoinHandle<()>,
     choked: bool,
     am_choking: bool,
@@ -74,18 +76,20 @@ async fn run_torrent_inner(
     let piece_count = storage.piece_count() as usize;
     let claimed = shared.load_resume_owned(meta, piece_count);
     let storage_clone = Arc::clone(storage);
-    let verified_owned = match tokio::task::spawn_blocking(move || {
+    let (verified_owned, corrected) = match tokio::task::spawn_blocking(move || {
         let mut valid = claimed.clone();
+        let mut corrected = false;
         for (index, claimed_bit) in claimed.iter().enumerate() {
             if *claimed_bit && !storage_clone.verify_piece(index as u32).unwrap_or(false) {
                 valid[index] = false;
+                corrected = true;
             }
         }
-        valid
+        (valid, corrected)
     })
     .await
     {
-        Ok(valid) => valid,
+        Ok(result) => result,
         Err(err) => {
             let message = format!("storage verify task failed: {err}");
             let empty = Progress {
@@ -106,6 +110,16 @@ async fn run_torrent_inner(
             return Err(message);
         }
     };
+    if corrected {
+        let shared = Arc::clone(shared);
+        let meta = meta.clone();
+        let storage = Arc::clone(storage);
+        let owned = verified_owned.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = shared.save_progress(&meta, &storage, &owned);
+        })
+        .await;
+    }
 
     let mut picker = Picker::new(meta.total_length, meta.piece_length);
     let mut progress = Progress {
@@ -175,7 +189,11 @@ async fn run_torrent_inner(
     .await
 }
 
-async fn discover_peers(meta: &TorrentMeta, shared: &SessionInner) -> Result<Vec<SocketAddr>, String> {
+async fn discover_peers(
+    meta: &TorrentMeta,
+    shared: &SessionInner,
+    progress: &Progress,
+) -> Result<Vec<SocketAddr>, String> {
     if meta.trackers.is_empty() {
         return Err("torrent has no trackers".to_owned());
     }
@@ -183,9 +201,9 @@ async fn discover_peers(meta: &TorrentMeta, shared: &SessionInner) -> Result<Vec
         info_hash: meta.info_hash.0,
         peer_id: shared.peer_id(),
         port: shared.config().listen_port,
-        uploaded: 0,
-        downloaded: 0,
-        left: meta.total_length,
+        uploaded: progress.uploaded,
+        downloaded: progress.downloaded,
+        left: meta.total_length.saturating_sub(progress.downloaded),
         event: AnnounceEvent::Started,
     };
     let mut last_error = None;
@@ -221,7 +239,7 @@ async fn download(
     seed_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
     let seeding_only = picker.is_complete();
-    let peer_addresses = match discover_peers(meta, shared).await {
+    let peer_addresses = match discover_peers(meta, shared, &progress).await {
         Ok(addresses) => addresses,
         Err(message) => {
             if seeding_only {
@@ -249,7 +267,7 @@ async fn download(
         }
     };
 
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let (events_tx, events_rx) = mpsc::channel::<PeerEvent>(EVENT_CHANNEL_CAPACITY);
     let mut choke = ChokeAlgorithm::new(MAX_UNCHOKED);
     let initial_bitfield = encode_bitfield(&picker.owned_bits());
     let mut peers = HashMap::new();
@@ -271,11 +289,12 @@ async fn download(
             events_tx.clone(),
         );
         choke.add_peer(peer);
-        let _ = handle.cmd_tx.try_send(PeerCommand::Bitfield(initial_bitfield.clone()));
+        let _ = handle.ctrl_tx.send(PeerCommand::Bitfield(initial_bitfield.clone()));
         peers.insert(
             peer,
             PeerState {
                 cmd_tx: handle.cmd_tx,
+                ctrl_tx: handle.ctrl_tx,
                 task: handle.task,
                 choked: true,
                 am_choking: true,
@@ -317,7 +336,7 @@ struct Downloader<'a> {
     picker: Picker,
     peers: HashMap<u64, PeerState>,
     received_blocks: Vec<HashSet<u32>>,
-    events_rx: mpsc::UnboundedReceiver<PeerEvent>,
+    events_rx: mpsc::Receiver<PeerEvent>,
     download_permit: Option<OwnedSemaphorePermit>,
     seed_permit: Option<OwnedSemaphorePermit>,
     seed_slots: Arc<Semaphore>,
@@ -402,13 +421,13 @@ impl Downloader<'_> {
                 PeerEvent::Interested { peer } => {
                     if self.peers.contains_key(&peer) {
                         self.choke.set_interested(peer, true);
-                        self.apply_choke_actions().await;
+                        self.apply_choke_actions();
                     }
                 }
                 PeerEvent::NotInterested { peer } => {
                     if self.peers.contains_key(&peer) {
                         self.choke.set_interested(peer, false);
-                        self.apply_choke_actions().await;
+                        self.apply_choke_actions();
                     }
                 }
                 PeerEvent::Request {
@@ -510,9 +529,6 @@ impl Downloader<'_> {
         let piece = block.piece;
         let was_requested = self.picker.take_block(peer, &block);
         if was_requested {
-            self.choke.record_download(peer, data.len() as u64);
-        }
-        if was_requested {
             let piece_index = piece as usize;
             if piece_index < self.received_blocks.len() && !self.picker.is_piece_owned(piece) {
                 let expected_len = self.storage.piece_length(piece);
@@ -520,6 +536,9 @@ impl Downloader<'_> {
                     && (block.begin as usize)
                         .checked_add(data.len())
                         .is_some_and(|end| end <= expected_len);
+                if valid {
+                    self.choke.record_download(peer, u64::from(block.length));
+                }
                 let mut piece_ready = false;
                 if valid && self.received_blocks[piece_index].insert(block.begin) {
                     self.picker.mark_block_received(&block);
@@ -558,7 +577,7 @@ impl Downloader<'_> {
                             self.progress.downloaded += self.storage.piece_length(piece) as u64;
                             let have = PeerCommand::Have(piece);
                             for state in self.peers.values() {
-                                let _ = state.cmd_tx.try_send(have.clone());
+                                let _ = state.ctrl_tx.send(have.clone());
                             }
                             self.save_resume().await;
                             if self.picker.is_complete() {
@@ -574,12 +593,12 @@ impl Downloader<'_> {
                 }
             }
         }
-        self.apply_choke_actions().await;
+        self.apply_choke_actions();
         self.fill_unchoked().await;
         Ok(())
     }
 
-    async fn apply_choke_actions(&mut self) {
+    fn apply_choke_actions(&mut self) {
         let actions = self.choke.recompute();
         self.apply_choke_action_list(actions);
     }
@@ -591,15 +610,13 @@ impl Downloader<'_> {
             };
             match action {
                 ChokeAction::Unchoke => {
-                    if state.am_choking {
+                    if state.am_choking && state.ctrl_tx.send(PeerCommand::Unchoke).is_ok() {
                         state.am_choking = false;
-                        let _ = state.cmd_tx.try_send(PeerCommand::Unchoke);
                     }
                 }
                 ChokeAction::Choke => {
-                    if !state.am_choking {
+                    if !state.am_choking && state.ctrl_tx.send(PeerCommand::Choke).is_ok() {
                         state.am_choking = true;
-                        let _ = state.cmd_tx.try_send(PeerCommand::Choke);
                     }
                 }
             }
@@ -617,6 +634,9 @@ impl Downloader<'_> {
             return Ok(());
         };
         if state.am_choking || length == 0 || length > crate::picker::BLOCK_SIZE {
+            return Ok(());
+        }
+        if state.cmd_tx.capacity() == 0 {
             return Ok(());
         }
         if index >= self.storage.piece_count() || !self.picker.is_piece_owned(index) {

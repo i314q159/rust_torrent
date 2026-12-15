@@ -113,6 +113,7 @@ struct SessionInner {
     entries: Mutex<BTreeMap<TorrentId, TorrentEntry>>,
     tasks: Mutex<HashMap<TorrentId, JoinHandle<()>>>,
     generations: Mutex<HashMap<TorrentId, u64>>,
+    load_errors: Mutex<Vec<String>>,
     next_generation: AtomicU64,
     persistence: Option<Arc<Persistence>>,
     download_slots: Arc<Semaphore>,
@@ -129,14 +130,17 @@ impl SessionInner {
     }
 
     /// 仅当该 torrent 当前任务代际匹配时写入状态；用于忽略已中止旧任务的滞后写入。
+    /// 持有 `generations` 锁的同时获取 `statuses` 锁（固定锁序 generations -> statuses），
+    /// 避免代际检查与状态写入之间被并发的暂停/恢复插入。
     pub(super) fn set_status_for(&self, generation: u64, status: TorrentStatus) {
-        let current = self
-            .generations
-            .lock()
-            .ok()
-            .and_then(|generations| generations.get(&status.id).copied());
-        if current == Some(generation) {
-            self.set_status(status);
+        let Ok(generations) = self.generations.lock() else {
+            return;
+        };
+        if generations.get(&status.id).copied() != Some(generation) {
+            return;
+        }
+        if let Ok(mut statuses) = self.statuses.lock() {
+            statuses.insert(status.id, status);
         }
     }
 
@@ -244,6 +248,8 @@ impl Session {
     }
 
     /// 从数据目录加载 config.toml 与已保存的 torrent/resume，并自动恢复任务。
+    /// 单个条目的 resume 缺失/损坏或加入失败不会导致整体失败，错误记录在
+    /// `load_errors()` 中并跳过该条目。
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SessionError> {
         let persistence = Arc::new(Persistence::new(data_dir)?);
         let config = match persistence.load_config()? {
@@ -256,19 +262,44 @@ impl Session {
         };
         let session = Self::with_persistence(config, Some(Arc::clone(&persistence)));
         for meta in persistence.load_torrents()? {
-            let save_path = match persistence.load_resume(&meta.info_hash) {
+            let info_hash = meta.info_hash;
+            let save_path = match persistence.load_resume(&info_hash) {
                 Ok(Some(resume)) => resume.save_path,
                 Ok(None) => {
-                    return Err(SessionError::Store(StoreError::InvalidResume(format!(
-                        "missing resume data for {}",
-                        meta.info_hash
-                    ))));
+                    session.record_load_error(format!(
+                        "{info_hash}: missing resume data"
+                    ));
+                    continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    session.record_load_error(format!(
+                        "{info_hash}: failed to load resume data: {err}"
+                    ));
+                    continue;
+                }
             };
-            session.add_torrent(meta, save_path)?;
+            if let Err(err) = session.add_torrent(meta, save_path) {
+                session.record_load_error(format!(
+                    "{info_hash}: failed to add persisted torrent: {err}"
+                ));
+            }
         }
         Ok(session)
+    }
+
+    fn record_load_error(&self, message: String) {
+        if let Ok(mut errors) = self.inner.load_errors.lock() {
+            errors.push(message);
+        }
+    }
+
+    /// 返回最近一次 `Session::open` 加载持久化任务时遇到并跳过的错误。
+    pub fn load_errors(&self) -> Vec<String> {
+        self.inner
+            .load_errors
+            .lock()
+            .map(|errors| errors.clone())
+            .unwrap_or_default()
     }
 
     fn with_persistence(config: SessionConfig, persistence: Option<Arc<Persistence>>) -> Self {
@@ -283,6 +314,7 @@ impl Session {
             entries: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
+            load_errors: Mutex::new(Vec::new()),
             next_generation: AtomicU64::new(1),
             persistence,
             download_slots,
@@ -360,21 +392,24 @@ impl Session {
 
     /// 暂停 torrent：中止任务并保留当前进度计数，不删除已保存的续传文件。
     pub fn pause_torrent(&self, id: TorrentId) -> Result<(), SessionError> {
-        let Some(mut status) = self.status(id) else {
-            return Err(SessionError::UnknownTorrent(id));
-        };
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(handle) = tasks.remove(&id) {
                 handle.abort();
             }
         }
-        if let Ok(mut generations) = self.inner.generations.lock() {
-            generations.remove(&id);
-        }
-        if status.state != TorrentState::Paused {
-            status.state = TorrentState::Paused;
-            self.inner.set_status(status);
-        }
+        // 固定锁序 generations -> statuses（与 set_status_for 一致）：移除代际与置为 Paused
+        // 在同一临界区内完成，旧任务无法在两者之间写入，同时原地修改最新状态避免进度回退。
+        let Ok(mut generations) = self.inner.generations.lock() else {
+            return Err(SessionError::UnknownTorrent(id));
+        };
+        generations.remove(&id);
+        let Ok(mut statuses) = self.inner.statuses.lock() else {
+            return Err(SessionError::UnknownTorrent(id));
+        };
+        let Some(status) = statuses.get_mut(&id) else {
+            return Err(SessionError::UnknownTorrent(id));
+        };
+        status.state = TorrentState::Paused;
         Ok(())
     }
 

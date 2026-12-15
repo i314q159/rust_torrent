@@ -90,7 +90,7 @@ async fn peer_worker_handshakes_and_emits_events() {
             .unwrap();
     });
 
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(16);
     let handle = peer::spawn_peer(7, addr, info_hash, our_peer_id, 3, events_tx);
     handle.cmd_tx.send(peer::PeerCommand::Request(BlockId { piece: 2, begin: 0, length: 16 })).await.unwrap();
 
@@ -206,7 +206,7 @@ async fn peer_worker_surfaces_interested_and_request_events() {
             .unwrap();
     });
 
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(16);
     let handle = peer::spawn_peer(9, addr, info_hash, our_peer_id, 4, events_tx);
     let mut saw_interested = false;
     let mut saw_request = None;
@@ -249,19 +249,23 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     path
 }
 
-fn sample_meta() -> crate::metainfo::TorrentMeta {
+fn sample_meta_named(name: &[u8], piece_hash_byte: u8) -> crate::metainfo::TorrentMeta {
     use std::collections::BTreeMap;
 
     use crate::bencode::{Value, encode};
 
     let mut info = BTreeMap::new();
     info.insert(b"length".to_vec(), Value::Int(4));
-    info.insert(b"name".to_vec(), Value::Bytes(b"a.bin".to_vec()));
+    info.insert(b"name".to_vec(), Value::Bytes(name.to_vec()));
     info.insert(b"piece length".to_vec(), Value::Int(16));
-    info.insert(b"pieces".to_vec(), Value::Bytes(vec![0u8; 20]));
+    info.insert(b"pieces".to_vec(), Value::Bytes(vec![piece_hash_byte; 20]));
     let mut root = BTreeMap::new();
     root.insert(b"info".to_vec(), Value::Dict(info));
     crate::metainfo::TorrentMeta::from_bytes(&encode(&Value::Dict(root))).unwrap()
+}
+
+fn sample_meta() -> crate::metainfo::TorrentMeta {
+    sample_meta_named(b"a.bin", 0)
 }
 
 #[tokio::test]
@@ -340,15 +344,89 @@ async fn set_limits_updates_config_and_persists_to_disk() {
 }
 
 #[tokio::test]
-async fn open_fails_when_resume_is_missing() {
+async fn open_skips_torrent_when_resume_is_missing() {
     let data_dir = temp_dir("missing_resume");
     let persistence = store::Persistence::new(&data_dir).unwrap();
     persistence.save_torrent(&sample_meta()).unwrap();
-    assert!(matches!(
-        Session::open(&data_dir),
-        Err(SessionError::Store(_))
-    ));
+    let session = Session::open(&data_dir).unwrap();
+    assert!(session.snapshot().torrents.is_empty());
+    let errors = session.load_errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("missing resume data"), "{errors:?}");
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn open_skips_corrupt_resume_and_loads_valid_torrent() {
+    let data_dir = temp_dir("corrupt_resume");
+    let valid_save = temp_dir("corrupt_resume_valid_save");
+    let bad_save = temp_dir("corrupt_resume_bad_save");
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let valid = sample_meta_named(b"valid.bin", 0);
+    let bad = sample_meta_named(b"bad.bin", 1);
+    persistence.save_torrent(&valid).unwrap();
+    persistence.save_torrent(&bad).unwrap();
+    persistence
+        .save_resume(&store::ResumeData {
+            version: store::RESUME_VERSION,
+            info_hash: valid.info_hash.to_hex(),
+            save_path: valid_save.clone(),
+            owned_bitfield: store::pack_bitfield(&[false]),
+            files: Vec::new(),
+        })
+        .unwrap();
+    std::fs::write(
+        persistence.resume_path(&bad.info_hash),
+        "{not valid json",
+    )
+    .unwrap();
+
+    let session = Session::open(&data_dir).unwrap();
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.torrents.len(), 1);
+    assert_eq!(snapshot.torrents[0].name, "valid.bin");
+    let errors = session.load_errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains(&bad.info_hash.to_hex()), "{errors:?}");
+    drop(session);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&valid_save);
+    let _ = std::fs::remove_dir_all(&bad_save);
+}
+
+#[tokio::test]
+async fn pause_preserves_latest_progress_and_ignores_late_writes() {
+    let save_dir = temp_dir("pause_latest");
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+    let generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+    if let Some(task) = session.inner.tasks.lock().unwrap().remove(&id) {
+        task.abort();
+    }
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    let mut latest = session.status(id).unwrap();
+    latest.state = TorrentState::Downloading;
+    latest.downloaded = 1234;
+    latest.uploaded = 56;
+    latest.completed_pieces = 2;
+    latest.connected_peers = 3;
+    session.inner.set_status_for(generation, latest.clone());
+    session.pause_torrent(id).unwrap();
+    let paused = session.status(id).unwrap();
+    assert_eq!(paused.state, TorrentState::Paused);
+    assert_eq!(paused.downloaded, latest.downloaded);
+    assert_eq!(paused.uploaded, latest.uploaded);
+    assert_eq!(paused.completed_pieces, latest.completed_pieces);
+    assert_eq!(paused.connected_peers, latest.connected_peers);
+    let mut late = paused.clone();
+    late.state = TorrentState::Completed;
+    late.downloaded = 9999;
+    session.inner.set_status_for(generation, late);
+    let after = session.status(id).unwrap();
+    assert_eq!(after.state, TorrentState::Paused);
+    assert_eq!(after.downloaded, latest.downloaded);
+    let _ = std::fs::remove_dir_all(&save_dir);
 }
 
 #[tokio::test]
