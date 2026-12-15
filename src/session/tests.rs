@@ -325,13 +325,73 @@ async fn open_loads_persisted_config_and_torrent() {
 async fn set_limits_updates_config_and_persists_to_disk() {
     let data_dir = temp_dir("limits_data");
     let session = Session::open(&data_dir).unwrap();
-    session.set_download_limit(Some(1234));
-    session.set_upload_limit(Some(5678));
+    session.set_download_limit(Some(1234)).unwrap();
+    session.set_upload_limit(Some(5678)).unwrap();
     assert_eq!(session.download_limit(), Some(1234));
     assert_eq!(session.upload_limit(), Some(5678));
+    session.set_download_limit(Some(0)).unwrap();
+    assert_eq!(session.download_limit(), None);
+    session.set_download_limit(Some(1234)).unwrap();
     drop(session);
     let reloaded = Session::open(&data_dir).unwrap();
     assert_eq!(reloaded.download_limit(), Some(1234));
     assert_eq!(reloaded.upload_limit(), Some(5678));
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn open_fails_when_resume_is_missing() {
+    let data_dir = temp_dir("missing_resume");
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    persistence.save_torrent(&sample_meta()).unwrap();
+    assert!(matches!(
+        Session::open(&data_dir),
+        Err(SessionError::Store(_))
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn set_limit_returns_error_when_config_persist_fails() {
+    let data_dir = temp_dir("limits_fail");
+    let session = Session::open(&data_dir).unwrap();
+    let config_path = data_dir.join("config.toml");
+    std::fs::remove_file(&config_path).unwrap();
+    std::fs::create_dir(&config_path).unwrap();
+    assert!(matches!(
+        session.set_download_limit(Some(1)),
+        Err(SessionError::Store(_))
+    ));
+    assert_eq!(session.download_limit(), Some(1));
+    assert!(matches!(
+        session.set_upload_limit(Some(2)),
+        Err(SessionError::Store(_))
+    ));
+    drop(session);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn stale_generation_status_writes_are_ignored() {
+    let save_dir = temp_dir("stale_generation");
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+    let old_generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+    session.pause_torrent(id).unwrap();
+    assert!(!session.inner.generations.lock().unwrap().contains_key(&id));
+    let mut stale = session.status(id).unwrap();
+    assert_eq!(stale.state, TorrentState::Paused);
+    stale.state = TorrentState::Downloading;
+    session.inner.set_status_for(old_generation, stale);
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Paused);
+
+    session.resume_torrent(id).unwrap();
+    let new_generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+    assert_ne!(new_generation, old_generation);
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Queued);
+    let mut stale_after_resume = session.status(id).unwrap();
+    stale_after_resume.state = TorrentState::Failed;
+    session.inner.set_status_for(old_generation, stale_after_resume);
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Queued);
+    let _ = std::fs::remove_dir_all(&save_dir);
 }

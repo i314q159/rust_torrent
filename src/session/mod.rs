@@ -112,6 +112,8 @@ struct SessionInner {
     statuses: Mutex<BTreeMap<TorrentId, TorrentStatus>>,
     entries: Mutex<BTreeMap<TorrentId, TorrentEntry>>,
     tasks: Mutex<HashMap<TorrentId, JoinHandle<()>>>,
+    generations: Mutex<HashMap<TorrentId, u64>>,
+    next_generation: AtomicU64,
     persistence: Option<Arc<Persistence>>,
     download_slots: Arc<Semaphore>,
     download_limiter: Arc<RateLimiter>,
@@ -122,6 +124,18 @@ impl SessionInner {
     pub(super) fn set_status(&self, status: TorrentStatus) {
         if let Ok(mut statuses) = self.statuses.lock() {
             statuses.insert(status.id, status);
+        }
+    }
+
+    /// 仅当该 torrent 当前任务代际匹配时写入状态；用于忽略已中止旧任务的滞后写入。
+    pub(super) fn set_status_for(&self, generation: u64, status: TorrentStatus) {
+        let current = self
+            .generations
+            .lock()
+            .ok()
+            .and_then(|generations| generations.get(&status.id).copied());
+        if current == Some(generation) {
+            self.set_status(status);
         }
     }
 
@@ -192,10 +206,11 @@ impl SessionInner {
         Ok(())
     }
 
-    fn save_config(&self) {
+    fn save_config(&self) -> Result<(), StoreError> {
         if let Some(persistence) = &self.persistence {
-            let _ = persistence.save_config(&self.config());
+            persistence.save_config(&self.config())?;
         }
+        Ok(())
     }
 }
 
@@ -230,7 +245,12 @@ impl Session {
         for meta in persistence.load_torrents()? {
             let save_path = match persistence.load_resume(&meta.info_hash) {
                 Ok(Some(resume)) => resume.save_path,
-                Ok(None) => std::env::temp_dir(),
+                Ok(None) => {
+                    return Err(SessionError::Store(StoreError::InvalidResume(format!(
+                        "missing resume data for {}",
+                        meta.info_hash
+                    ))));
+                }
                 Err(err) => return Err(err.into()),
             };
             session.add_torrent(meta, save_path)?;
@@ -248,6 +268,8 @@ impl Session {
             statuses: Mutex::new(BTreeMap::new()),
             entries: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(1),
             persistence,
             download_slots,
             download_limiter,
@@ -306,9 +328,13 @@ impl Session {
         let Some((meta, storage)) = task_data else {
             return;
         };
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut generations) = self.inner.generations.lock() {
+            generations.insert(id, generation);
+        }
         let inner = Arc::clone(&self.inner);
         let handle = tokio::spawn(async move {
-            torrent::run_torrent(id, meta, storage, inner).await;
+            torrent::run_torrent(id, meta, storage, inner, generation).await;
         });
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(old) = tasks.insert(id, handle) {
@@ -326,6 +352,9 @@ impl Session {
             if let Some(handle) = tasks.remove(&id) {
                 handle.abort();
             }
+        }
+        if let Ok(mut generations) = self.inner.generations.lock() {
+            generations.remove(&id);
         }
         if status.state != TorrentState::Paused {
             status.state = TorrentState::Paused;
@@ -353,14 +382,16 @@ impl Session {
         Ok(())
     }
 
-    pub fn set_download_limit(&self, limit: Option<u64>) {
+    pub fn set_download_limit(&self, limit: Option<u64>) -> Result<(), SessionError> {
+        let limit = limit.filter(|&value| value > 0);
         self.inner.download_limiter.set_limit(limit);
-        self.update_config(|config| config.download_limit = limit);
+        self.update_config(|config| config.download_limit = limit)
     }
 
-    pub fn set_upload_limit(&self, limit: Option<u64>) {
+    pub fn set_upload_limit(&self, limit: Option<u64>) -> Result<(), SessionError> {
+        let limit = limit.filter(|&value| value > 0);
         self.inner.upload_limiter.set_limit(limit);
-        self.update_config(|config| config.upload_limit = limit);
+        self.update_config(|config| config.upload_limit = limit)
     }
 
     pub fn download_limit(&self) -> Option<u64> {
@@ -371,11 +402,12 @@ impl Session {
         self.inner.upload_limiter.limit()
     }
 
-    fn update_config(&self, update: impl FnOnce(&mut SessionConfig)) {
+    fn update_config(&self, update: impl FnOnce(&mut SessionConfig)) -> Result<(), SessionError> {
         if let Ok(mut config) = self.inner.config.lock() {
             update(&mut config);
         }
-        self.inner.save_config();
+        self.inner.save_config()?;
+        Ok(())
     }
 
     pub fn status(&self, id: TorrentId) -> Option<TorrentStatus> {

@@ -34,8 +34,9 @@ fn publish_status(
     state: TorrentState,
     progress: &Progress,
     error: Option<String>,
+    generation: u64,
 ) {
-    shared.set_status(TorrentStatus {
+    shared.set_status_for(generation, TorrentStatus {
         id,
         state,
         name: meta.name.clone(),
@@ -54,12 +55,13 @@ pub(super) async fn run_torrent(
     meta: TorrentMeta,
     storage: Arc<TorrentStorage>,
     shared: Arc<SessionInner>,
+    generation: u64,
 ) {
     let slots = shared.download_slots();
     let Ok(permit) = slots.acquire_owned().await else {
         return;
     };
-    let _ = download(id, &meta, &storage, &shared).await;
+    let _ = download(id, &meta, &storage, &shared, generation).await;
     drop(permit);
 }
 
@@ -104,6 +106,7 @@ async fn download(
     meta: &TorrentMeta,
     storage: &Arc<TorrentStorage>,
     shared: &Arc<SessionInner>,
+    generation: u64,
 ) -> Result<(), String> {
     let zero_progress = Progress {
         downloaded: 0,
@@ -121,6 +124,7 @@ async fn download(
                 TorrentState::Failed,
                 &zero_progress,
                 Some(message.clone()),
+                generation,
             );
             return Err(message);
         }
@@ -161,6 +165,7 @@ async fn download(
         meta,
         storage: Arc::clone(storage),
         shared: Arc::clone(shared),
+        generation,
         progress: Progress {
             downloaded: 0,
             uploaded: 0,
@@ -180,6 +185,7 @@ struct Downloader<'a> {
     meta: &'a TorrentMeta,
     storage: Arc<TorrentStorage>,
     shared: Arc<SessionInner>,
+    generation: u64,
     progress: Progress,
     picker: Picker,
     peers: HashMap<u64, PeerState>,
@@ -204,6 +210,7 @@ impl Downloader<'_> {
             state,
             &self.progress,
             error,
+            self.generation,
         );
     }
 
