@@ -400,3 +400,19 @@ fn rejects_invalid_magnet_uris() {
         "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=%ff";
     assert!(MagnetLink::parse(bad_utf8).is_err());
 }
+
+#[test]
+fn keeps_original_raw_torrent_bytes() {
+    let data = b"hello world";
+    let info = dict(&[
+        (b"length", Value::Int(data.len() as i64)),
+        (b"name", Value::Bytes(b"raw.bin".to_vec())),
+        (b"piece length", Value::Int(16)),
+        (b"pieces", Value::Bytes(sha1_of(data).to_vec())),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.raw_bytes, torrent);
+    let reparsed = TorrentMeta::from_bytes(&meta.raw_bytes).unwrap();
+    assert_eq!(reparsed.info_hash, meta.info_hash);
+}

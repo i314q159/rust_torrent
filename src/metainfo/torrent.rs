@@ -37,6 +37,8 @@ pub struct TorrentMeta {
     pub total_length: u64,
     pub trackers: Vec<String>,
     pub private: bool,
+    /// 原始 `.torrent` 字节（持久化重载时保持 info hash 不变）。
+    pub raw_bytes: Vec<u8>,
 }
 
 impl TorrentMeta {
@@ -148,6 +150,7 @@ impl TorrentMeta {
             total_length,
             trackers,
             private,
+            raw_bytes: data.to_vec(),
         })
     }
 }

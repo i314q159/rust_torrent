@@ -34,13 +34,14 @@ pub struct TorrentStorage {
     piece_length: u32,
     piece_hashes: Vec<[u8; 20]>,
     total_length: u64,
+    save_path: PathBuf,
 }
 
 impl TorrentStorage {
     /// 创建目录与空文件（按目标长度 set_len），返回可并发使用的布局对象。
     pub fn open(meta: &TorrentMeta, save_path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let root = save_path.as_ref();
-        std::fs::create_dir_all(root)?;
+        let root_path = save_path.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root_path)?;
         let single_file = meta.files.len() == 1
             && meta.files[0].path.len() == 1
             && meta.files[0].path[0] == meta.name;
@@ -53,7 +54,7 @@ impl TorrentStorage {
             for component in &entry.path {
                 relative.push(component);
             }
-            let path = root.join(relative);
+            let path = root_path.join(relative);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -76,6 +77,7 @@ impl TorrentStorage {
             piece_length: meta.piece_length,
             piece_hashes: meta.pieces.clone(),
             total_length: meta.total_length,
+            save_path: root_path,
         })
     }
 
@@ -97,6 +99,29 @@ impl TorrentStorage {
 
     pub fn total_length(&self) -> u64 {
         self.total_length
+    }
+
+    pub fn save_path(&self) -> &Path {
+        &self.save_path
+    }
+
+    /// 返回 (完整路径, 长度, 修改时间 unix 秒) 列表，用于续传数据。
+    pub fn file_stats(&self) -> Result<Vec<(String, u64, Option<u64>)>, StorageError> {
+        let mut stats = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let metadata = std::fs::metadata(&file.path)?;
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs());
+            stats.push((
+                file.path.to_string_lossy().into_owned(),
+                metadata.len(),
+                modified,
+            ));
+        }
+        Ok(stats)
     }
 
     /// 写入某个分片内偏移处的块数据，可跨越多个文件。

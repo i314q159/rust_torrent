@@ -145,3 +145,17 @@ fn writes_blocks_across_multiple_files() {
         part_b
     );
 }
+
+#[test]
+fn exposes_save_path_and_file_stats() {
+    let dir = TempDir::new();
+    let data: Vec<u8> = (0..40u8).collect();
+    let meta = single_file_meta("stats.bin", &data, 32);
+    let storage = TorrentStorage::open(&meta, &dir.path).unwrap();
+    assert_eq!(storage.save_path(), dir.path.as_path());
+    let stats = storage.file_stats().unwrap();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].1, 40);
+    assert!(stats[0].0.ends_with("stats.bin"));
+    assert!(stats[0].2.is_some());
+}
