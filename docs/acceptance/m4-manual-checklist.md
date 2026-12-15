@@ -3,6 +3,7 @@
 - 日期：2026-12-16
 - 环境：Windows 10.0.26300 x64 / PowerShell 7.7.1 / cargo 1.99.1 / rustc 1.99.1 / debug 构建
 - 基线：提交 `6cd66a2`（M4 Task 1–8 已完成）；本文件与 `tests/m4_acceptance.rs` 由 Task 9 引入
+- 最终复审修复：在提交 `99274d1` 之上完成一轮最终复审修复（代际门控 `set_metadata`、`add_torrent_with_options` 原子查重、优先级落盘失败恢复任务、删除持久化/数据文件独立清理、添加对话框重开保留在途回执并 surface 失败、快照更新/过滤裁剪选择、单实例按数据目录隔离与转发总时限、添加对话框文件列表虚拟化、Failed 任务可重试、`max_connections` 上限集成测试），并重跑全部自动化验证
 - 范围：M4 桌面端 MVP（引擎 M4 能力 + egui 桌面界面 + 托盘/最小化/单实例/用户确认后的注册表关联）
 
 > 重要声明：本次自动执行**未启动 GUI 进程、未操作真实窗口/系统托盘/注册表、未访问公网**。
@@ -40,7 +41,7 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 
 - `RUST_TORRENT_DATA_DIR` 非空时，应用数据目录使用该路径；否则为系统配置目录下的 `rust_torrent`（`src/ui/paths.rs`）。`config.toml`、`torrents/` 与单实例端口文件 `runtime/instance.port` 均位于该数据目录下。
 - 应用启动与自动化测试不会写入注册表；注册表写入仅可能发生在设置对话框点击关联按钮并在确认弹窗点击“确认写入”之后。
-- 同一 `RUST_TORRENT_DATA_DIR` 下只运行一个 GUI 实例；第二次 `cargo run -- ...` 会把参数转发给已有主实例后退出。
+- 单实例互斥锁名按数据目录派生（`ui::instance::scoped_app_id`）：同一 `RUST_TORRENT_DATA_DIR` 下只运行一个 GUI 实例，第二次 `cargo run -- ...` 会把参数转发给该目录对应的已有主实例后退出；不同 `RUST_TORRENT_DATA_DIR` 的实例互不冲突。参数转发使用自开始起算的总时限（约 3 秒，含重试与单次连接/读写超时）。
 
 ## 2. 本次自动验证记录
 
@@ -48,30 +49,31 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test` | 退出码 0；全部通过：**310 passed / 0 failed / 0 ignored**；无编译或测试警告 |
+| `cargo test` | 退出码 0；全部通过：**324 passed / 0 failed / 0 ignored**；无编译或测试警告 |
 | `cargo build` | 退出码 0；`Finished dev profile [unoptimized + debuginfo] target(s)`；无警告 |
 
 `cargo test` 明细（取自实际输出）：
 
 | 测试目标 | 通过数 | 失败数 | 输出显示用时 |
 | --- | --- | --- | --- |
-| 单元测试 `src/lib.rs`（含引擎与 `ui` 无头/纯逻辑测试） | 279 | 0 | 1.11 s |
+| 单元测试 `src/lib.rs`（含引擎与 `ui` 无头/纯逻辑测试） | 292 | 0 | 1.12 s |
 | 单元测试 `src/main.rs` | 0 | 0 | 0.00 s |
 | `tests/m0_acceptance.rs` | 1 | 0 | 0.00 s |
 | `tests/m1_download.rs` | 2 | 0 | 0.04 s |
 | `tests/m2_resume.rs` | 5 | 0 | 3.30 s |
-| `tests/m2_upload.rs` | 1 | 0 | 0.07 s |
+| `tests/m2_upload.rs` | 1 | 0 | 0.04 s |
 | `tests/m3_magnet.rs` | 6 | 0 | 6.06 s |
-| `tests/m3_pex.rs` | 1 | 0 | 0.03 s |
-| `tests/m4_acceptance.rs` | 1 | 0 | 1.02 s |
-| `tests/m4_commands.rs` | 4 | 0 | 1.29 s |
-| `tests/m4_details.rs` | 4 | 0 | 2.26 s |
+| `tests/m3_pex.rs` | 1 | 0 | 0.04 s |
+| `tests/m4_acceptance.rs` | 1 | 0 | 1.03 s |
+| `tests/m4_commands.rs` | 4 | 0 | 1.30 s |
+| `tests/m4_connections.rs` | 1 | 0 | 0.03 s |
+| `tests/m4_details.rs` | 4 | 0 | 2.27 s |
 | `tests/m4_priority.rs` | 3 | 0 | 0.13 s |
-| `tests/m4_remove.rs` | 3 | 0 | 0.04 s |
+| `tests/m4_remove.rs` | 3 | 0 | 0.05 s |
 | Doc-tests | 0 | 0 | 0.00 s |
-| **合计** | **310**（lib 279 + 集成 31） | **0** | — |
+| **合计** | **324**（lib 292 + 集成 32） | **0** | — |
 
-> 复审修复后已重跑 `cargo test` 与 `cargo build`：计数与上表一致（310 passed / 0 failed / 0 ignored，零警告），上表用时取自最终一轮 `cargo test` 输出。
+> 最终复审修复后已重新执行 `cargo clean -p rust_torrent` 后重建：`cargo build` 重新编译 `rust_torrent` 成功（11.57 s）且零警告；`cargo test` 退出码 0，计数与上表一致（324 passed / 0 failed / 0 ignored，零编译/测试警告），上表用时取自该轮 `cargo test` 输出。
 
 ## 3. 引擎与命令通道自动化验收清单（全部已勾选）
 
@@ -117,7 +119,11 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 - [x] `remove_torrent_without_deleting_keeps_files` — 通过
 - [x] `apply_config_clamps_and_persists` — 通过
 
-### 3.6 既有 M0–M3 回归（保持通过）
+### 3.6 连接数上限 `tests/m4_connections.rs`（1 项）
+
+- [x] `max_connections_one_caps_peers_and_still_completes_download` — 通过（0.03 s）。`SessionConfig { max_connections: 1, .. }` 下本地 tracker 返回 `[可用 seeder, 第二个仅计数 TCP 监听地址]`：下载全程断言 `status.connected_peers <= 1`，仍由唯一被连接的 seeder 完成全部 4 个分片并写出完整文件（seeder 请求日志非空、文件逐字节一致）；第二个地址的监听器入站连接数为 0，证明超出 `max_connections` 的 peer 地址被截断且从未拨号。
+
+### 3.7 既有 M0–M3 回归（保持通过）
 
 - [x] `tests/m0_acceptance.rs`（1）：`m0_acceptance_torrent_and_magnet`
 - [x] `tests/m1_download.rs`（2）：`downloads_single_file_torrent`、`downloads_multi_file_torrent_spanning_piece_boundaries`
@@ -126,20 +132,21 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 - [x] `tests/m3_magnet.rs`（6）：`magnet_fetches_metadata_and_downloads`、`magnet_without_trackers_fails`、`duplicate_magnet_is_rejected`、`magnet_ignores_poisoned_metadata_from_malicious_peer`、`torrent_serves_metadata_to_peer_with_non_default_id`、`magnet_abandons_peer_stalled_on_wrong_total_size`
 - [x] `tests/m3_pex.rs`（1）：`pex_added_peer_is_used_for_download`
 
-### 3.7 UI 无头渲染与纯逻辑（`src/ui` 单元测试，计入 lib 279）
+### 3.8 UI 无头渲染与纯逻辑（`src/ui` 单元测试，计入 lib 292）
 
 - [x] 无头渲染：`ui::app::tests::headless_render_empty_session_does_not_panic`、`headless_render_with_wake_tasks_does_not_panic`、`headless_render_error_banner_and_toasts`、`headless_render_dialogs_open_does_not_panic`、`headless_render_selected_details_tabs_with_panel`；`ui::details::tests::headless_render_details_tabs`、`headless_render_details_tabs_show_expected_text`、`headless_render_details_empty_states_show_messages`、`headless_render_pieces_many_cells` — 通过。
-- [x] 2000 行渲染不阻塞：`ui::app::tests::headless_render_many_torrents`（2000 个任务、多种筛选/排序、3 帧无头渲染，虚拟化保证只渲染可见行）；详情大列表由 `ui::details::tests::headless_render_virtualized_large_lists` 覆盖 — 通过。
+- [x] 2000 行渲染不阻塞：`ui::app::tests::headless_render_many_torrents`（2000 个任务、多种筛选/排序、3 帧无头渲染，虚拟化保证只渲染可见行）；详情大列表由 `ui::details::tests::headless_render_virtualized_large_lists` 覆盖；添加对话框 2000 个文件的检视列表由 `ui::dialogs::tests::add_dialog_file_list_virtualizes_large_inspection` 覆盖（`show_rows` 虚拟化，测试探针统计实际实例化的文件行数 `> 0` 且 `< 200`，勾选状态与首个文件保持不变）— 通过。
 - [x] 命令通道不阻塞：`session::tests::client_actor_serves_commands_while_url_add_is_in_flight`、`client_returns_channel_closed_after_runtime_shutdown`、`try_send_error_maps_full_to_busy_and_closed_to_channel_closed` — 通过。
-- [x] 筛选/排序/多选/右键/表格：`ui::state::tests::*`、`ui::table::tests::*`、`ui::app::tests::pointer_click_on_filter_label_switches_filter_and_prunes_hidden_selection` 等 — 通过。
+- [x] 筛选/排序/多选/右键/表格：`ui::state::tests::*`、`ui::table::tests::*`、`ui::app::tests::pointer_click_on_filter_label_switches_filter_and_prunes_hidden_selection`、`snapshot_update_prunes_selection_when_task_leaves_active_filter`（快照更新后任务离开当前过滤视图时同步裁剪选择集/锚点/焦点）、`resume_selected_targets_paused_and_failed_and_actions_dispatch`（工具栏“开始”对 Paused 与 Failed 均发 resume，`TableAction::Resume` 对 Failed 同样生效）等 — 通过。
 - [x] 托盘菜单与窗口行为纯逻辑：`ui::tray::tests::menu_ids_map_to_show_and_quit_only`、`ui::app::tests::close_requested_with_close_to_tray_cancels_close_and_hides`、`tray_quit_sets_quitting_and_does_not_cancel_close`、`start_minimized_hides_on_first_frame_without_startup_input`、`start_minimized_keeps_window_visible_when_startup_input_opens_dialog`、`minimize_to_tray_hides_once_and_restore_is_not_rehidden`、`window_hide_decision_helpers` — 通过（仅逻辑/无头，未创建真实托盘图标）。
-- [x] 单实例 IPC 与启动参数：`ui::instance::tests::single_instance_forwards_args_and_releases_after_drop`、`token_line_must_match_and_payload_is_json_array`、`parse_startup_args_extracts_magnet_url_and_existing_torrent`、`parse_startup_args_accepts_lowercase_magnet_and_http`；`ui::app::tests::startup_prefill_opens_add_dialog`、`torrent_startup_input_prefills_selected_file`、`queued_startup_inputs_open_next_after_dialog_closes`、`forwarded_instance_args_restore_window_and_open_add_dialog`、`forwarded_empty_args_only_restore_window` — 通过（未在真实 GUI 下验证跨进程联动）。
+- [x] 单实例 IPC 与启动参数：`ui::instance::tests::single_instance_forwards_args_and_releases_after_drop`、`token_line_must_match_and_payload_is_json_array`、`parse_startup_args_extracts_magnet_url_and_existing_torrent`、`parse_startup_args_accepts_lowercase_magnet_and_http`、`scoped_app_id_is_deterministic_and_scoped_by_data_dir`（同一目录/词法等价路径映射同一 id，不同目录 id 不同）、`acquire_with_scoped_ids_is_independent_for_distinct_data_dirs`（不同数据目录可同时各为主实例，同目录第二次仍转发）、`forward_args_deadline_bounds_retries_when_no_primary_is_listening`（总时限约束重试，不再按固定 30 次累加超时）、`forward_args_with_deadline_reaches_reachable_primary`；`ui::app::tests::startup_prefill_opens_add_dialog`、`torrent_startup_input_prefills_selected_file`、`queued_startup_inputs_open_next_after_dialog_closes`、`forwarded_instance_args_restore_window_and_open_add_dialog`、`forwarded_empty_args_only_restore_window` — 通过（未在真实 GUI 下验证跨进程联动；不同数据目录隔离仅在进程内验证）。
 - [x] 注册表确认流程与命令字符串（不写真实注册表）：`ui::dialogs::tests::registry_actions_list_target_keys_and_open_command`、`registry_confirm_modal_renders_without_executing_registration`、`registry_confirm_cancel_closes_dialog_without_registration`、`reopen_clears_pending_registry_confirm_and_notice`；`ui::integration::tests::open_command_value_quotes_exe_path_and_placeholder`、`open_command_value_neutralizes_embedded_quotes` — 通过。
-- 补充：`ui::integration::tests::non_windows_registration_returns_unsupported_error` 带 `#[cfg(not(windows))]`，仅在非 Windows 平台编译；本次 Windows 运行**未编译也未执行**该测试，不计入 lib 279 个通过数。
+- 补充：`ui::integration::tests::non_windows_registration_returns_unsupported_error` 带 `#[cfg(not(windows))]`，仅在非 Windows 平台编译；本次 Windows 运行**未编译也未执行**该测试，不计入 lib 292 个通过数。
 - [x] 设置与持久化：`session::tests::open_loads_persisted_config_and_torrent`、`set_limits_updates_config_and_persists_to_disk`；`ui::dialogs::tests::settings_draft_roundtrip_preserves_all_fields`、`dht_note_explains_save_only_behavior`、`reopen_settings_while_save_in_flight_keeps_receipt_and_updates_settings` — 通过。
-- [x] 错误提示链路：`ui::app::tests::events_map_to_toasts`、`headless_render_error_banner_and_toasts`、`pending_ops_report_failures_as_error_toasts`；`ui::dialogs::tests::closed_add_dialog_keeps_polling_pending_receipts_and_surfaces_errors`（以及 3.2/3.3 的错误路径集成测试）— 通过。
+- [x] 错误提示链路：`ui::app::tests::events_map_to_toasts`、`headless_render_error_banner_and_toasts`、`pending_ops_report_failures_as_error_toasts`；`ui::dialogs::tests::closed_add_dialog_keeps_polling_pending_receipts_and_surfaces_errors`、`reopening_add_dialog_keeps_in_flight_receipts_and_surfaces_failure`（重开添加对话框时旧在途添加/检视回执移入 detached 列表继续轮询：旧添加失败仍弹错误 toast 且不改写新表单，旧添加成功不重复 toast、不关闭新对话框，通道关闭提示错误）（以及 3.2/3.3 的错误路径集成测试）— 通过。
+- [x] 引擎加固回归（`session::tests`）：`set_metadata_is_gated_by_task_generation`（过期/已移除代际不写 `.torrent`/`.resume.json`、不改条目/详情/状态、不广播 `MetadataLoaded`；当前代际正常生效）、`add_torrent_with_options_rejects_duplicates_and_keeps_single_entry`（文件/磁力同 info hash 顺序重复均返回 `DuplicateTorrent`，存储失败不残留占位且重试成功）、`concurrent_add_torrent_with_options_yields_one_success_and_one_duplicate`（双线程并发添加同一 `.torrent` 恰好一个成功一个 `DuplicateTorrent`）、`set_file_priorities_save_failure_restores_live_task`（resume 落盘失败返回 Store 错误，非暂停任务恢复 Queued 并以旧优先级重启任务，暂停任务保持 Paused 不启动任务）、`remove_torrent_deletes_files_even_when_persistence_removal_fails`（持久化删除失败仍删除数据文件、发出 Removed 并返回首个错误）、`resume_torrent_restarts_failed_task_and_clears_error`（Failed 任务可恢复：清错误 → Queued → 新代际任务重试并再次失败；Completed 保持空操作）— 通过。
 
-### 3.8 仍为“仅保存设置 + 文案标注”的能力
+### 3.9 仍为“仅保存设置 + 文案标注”的能力
 
 - DHT 自动发现尚未接入 `Session`（M3 仅实现独立 DHT 模块）。设置项 `dht_enabled` 会持久化并在重启后保留，但不会触发 DHT peer 发现；设置页展示“当前版本仅保存设置，DHT 自动发现将在后续里程碑接入”（`ui::dialogs::tests::dht_note_explains_save_only_behavior` 验证文案存在）。DHT 自动发现与 `dht_enabled` 开关真正接入 Session 留待 M5。
 
@@ -174,8 +181,9 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 2. 选中任务点击“删除”（或右键“删除任务”），确认弹窗中**不勾选**“同时删除下载的文件”并确认：任务从列表消失，保存目录中的已下载文件保留。
 3. 再次添加任务（或使用已完成任务），删除时**勾选**“同时删除下载的文件”并确认：任务消失且该任务的数据文件/任务目录被删除，保存路径下其它无关文件保留。
 4. 重启客户端，确认已删除任务不再出现。
+5. 添加一个无法完成的任务（如无可用 tracker 的种子），等待其进入“错误”状态；选中后点击工具栏“开始”（或右键“开始”）：任务应清除错误信息并重新进入队列/再次尝试（无 tracker 时会再次进入“错误”）。
 
-预期：暂停后不再增长下载量、恢复后继续；未勾选删文件时文件保留；勾选删文件时数据文件删除；删除后持久化的 `.torrent`/`.resume.json` 被清理。自动化对应用例：`client_drives_add_pause_resume_remove_and_details`、`remove_torrent_deletes_files_and_persists`、`remove_torrent_without_deleting_keeps_files`、`pause_stops_download_traffic_and_resume_completes`。
+预期：暂停后不再增长下载量、恢复后继续；未勾选删文件时文件保留；勾选删文件时数据文件删除（即使持久化文件清理失败也仍尝试删除数据文件并返回错误提示）；删除后持久化的 `.torrent`/`.resume.json` 被清理；Failed 任务可通过“开始”重试（清空错误 → Queued → 新代际任务重新运行）。自动化对应用例：`client_drives_add_pause_resume_remove_and_details`、`remove_torrent_deletes_files_and_persists`、`remove_torrent_without_deleting_keeps_files`、`remove_torrent_deletes_files_even_when_persistence_removal_fails`、`pause_stops_download_traffic_and_resume_completes`、`resume_torrent_restarts_failed_task_and_clears_error`。
 
 ### 4.3 [ ] 文件优先级：添加时取消勾选 + 详情页修改优先级
 
@@ -230,8 +238,9 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 3. 观察第二个 `cargo run` 很快结束（退出码 0，不打开第二个 GUI 窗口）；主实例窗口被唤起/显示到前台，并打开“添加任务”对话框：磁力文本已预填，或 `.torrent` 已选择并检视/预填。
 4. 再执行 `cargo run --`（无参数）：应仅唤起主窗口，不新开第二个实例。
 5. 退出主实例后检查 `runtime/instance.port` 已清理，随后可重新启动主实例。
+6. 在第三个终端设置**不同**的 `RUST_TORRENT_DATA_DIR` 后执行 `cargo run`：应作为独立数据目录的主实例启动（单实例锁名按数据目录派生，不与第一个实例冲突）；在该实例运行期间，以相同（第二个）数据目录再次 `cargo run` 仍会转发到它。
 
-预期：参数转发成功、主窗口唤起并打开添加对话框预填、第二进程退出、端口文件清理正确。自动化仅覆盖 IPC/参数解析/队列逻辑（`ui::instance::tests::single_instance_forwards_args_and_releases_after_drop`、`token_line_must_match_and_payload_is_json_array`、`ui::app::tests::forwarded_instance_args_restore_window_and_open_add_dialog`、`forwarded_empty_args_only_restore_window` 等），**真实 GUI 下跨进程唤起对话框未验证**。
+预期：参数转发成功（总时限约 3 秒，超时返回统一错误而非长时间等待）、主窗口唤起并打开添加对话框预填、第二进程退出、端口文件清理正确；不同数据目录的实例互不冲突。自动化仅覆盖 IPC/参数解析/队列逻辑与按数据目录派生的互斥锁名（`ui::instance::tests::single_instance_forwards_args_and_releases_after_drop`、`token_line_must_match_and_payload_is_json_array`、`scoped_app_id_is_deterministic_and_scoped_by_data_dir`、`acquire_with_scoped_ids_is_independent_for_distinct_data_dirs`、`forward_args_deadline_bounds_retries_when_no_primary_is_listening`、`forward_args_with_deadline_reaches_reachable_primary`、`ui::app::tests::forwarded_instance_args_restore_window_and_open_add_dialog`、`forwarded_empty_args_only_restore_window` 等），**真实 GUI 下跨进程唤起对话框与双数据目录并行实例未验证**。
 
 ### 4.7 [ ] 关联注册：仅用户确认后写 HKCU；取消不写入
 
@@ -254,8 +263,9 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 1. 准备损坏的 `.torrent`（如把任意文本文件改名为 `broken.torrent`），在“添加任务”中通过“选择 .torrent 文件…”选择它；或直接输入无效 URL/磁力链接（如 `ftp://example.com/x`、非法 `magnet:` 文本）并提交。
 2. 添加一个无法完成的任务（例如无可用 tracker/peer 的任务），等待其进入“错误”状态。
 3. 在数据目录的 `torrents/` 下放入损坏的 `.torrent` 文件后重启客户端。
+4. 在添加对话框提交一个慢速/不可达的 URL（如本机未监听端口或不可达地址）后立即取消/关闭并重新打开“添加”对话框，等待旧添加失败：旧请求失败仍应弹出错误 toast，且不覆盖/关闭新打开的对话框；若旧请求成功，只由任务添加事件提示一次。
 
-预期：损坏种子/无效 URL 在对话框内显示内联错误或 toast；失败任务在列表/详情显示“错误”/红色错误信息并弹出错误 toast（`SessionEvent::Error`）；启动加载错误在顶部显示“启动时遇到问题”横幅且可关闭，程序不崩溃。自动化仅覆盖引擎错误与无头 toast/横幅渲染，真实桌面视觉呈现需人工确认。
+预期：损坏种子/无效 URL 在对话框内显示内联错误或 toast；失败任务在列表/详情显示“错误”/红色错误信息并弹出错误 toast（`SessionEvent::Error`），可通过“开始”重试；启动加载错误在顶部显示“启动时遇到问题”横幅且可关闭，程序不崩溃；重新打开添加对话框不丢失旧在途添加/检视回执的失败提示。自动化仅覆盖引擎错误与无头 toast/横幅渲染（`reopening_add_dialog_keeps_in_flight_receipts_and_surfaces_failure`、`closed_add_dialog_keeps_polling_pending_receipts_and_surfaces_errors`），真实桌面视觉呈现需人工确认。
 
 ### 4.9 [ ] UI 不阻塞与大量任务滚动
 
@@ -266,7 +276,7 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 1. 启动客户端后添加大量任务（或使用含大量任务的测试数据目录），反复滚动任务列表、切换筛选（全部/下载中/已完成/已暂停/错误）与排序，点击多选、打开详情页签。
 2. 在存在进行中下载/限速/长耗时 URL 添加时操作界面，观察窗口仍可响应（命令队列/长 I/O 不阻塞 UI 线程）。
 
-预期：滚动/筛选/排序/选择流畅，无明显卡顿或假死；大量任务下仅渲染可见行。自动化已覆盖：`ui::app::tests::headless_render_many_torrents`（2000 个任务多种筛选/排序无头渲染 3 帧）、`ui::details::tests::headless_render_virtualized_large_lists`、`session::tests::client_actor_serves_commands_while_url_add_is_in_flight`；实际桌面帧率与手感仍需人工观察。
+预期：滚动/筛选/排序/选择流畅，无明显卡顿或假死；大量任务下仅渲染可见行（含添加对话框的大文件列表虚拟化）。自动化已覆盖：`ui::app::tests::headless_render_many_torrents`（2000 个任务多种筛选/排序无头渲染 3 帧）、`ui::details::tests::headless_render_virtualized_large_lists`、`ui::dialogs::tests::add_dialog_file_list_virtualizes_large_inspection`（2000 文件仅实例化可见行）、`session::tests::client_actor_serves_commands_while_url_add_is_in_flight`；实际桌面帧率与手感仍需人工观察。
 
 ### 4.10 [ ] 与 qBittorrent 互操作与真实公网磁力/DHT（可选手动项，未验证）
 
@@ -286,7 +296,7 @@ Remove-Item Env:RUST_TORRENT_DATA_DIR
 - 真实 GUI 交互：窗口渲染/布局观感、鼠标点击/拖拽/滚轮、系统文件/目录选择对话框、真实桌面上的错误横幅/toast 视觉呈现。
 - 系统托盘事件：托盘图标能否在真实 Windows 桌面上创建/显示，左键单击/双击、右键菜单“显示主窗口/退出”的真实事件链路。
 - 真实窗口行为：最小化到托盘、关闭按钮最小化到托盘、启动时最小化在真实窗口中的隐藏/恢复（仅逻辑与无头测试）。
-- 单实例跨进程在真实 GUI 下唤起窗口、打开添加对话框并预填的联动（IPC 与参数解析/预填状态逻辑有测试，真实双 GUI 进程未操作）。
+- 单实例跨进程在真实 GUI 下唤起窗口、打开添加对话框并预填的联动（IPC 与参数解析/预填状态逻辑有测试，真实双 GUI 进程未操作）；按数据目录派生互斥锁名仅在进程内验证，两个真实 GUI 进程使用不同 `RUST_TORRENT_DATA_DIR` 并行运行的场景未手动验证。
 - 注册表写入：未执行任何 `HKCU\Software\Classes` 写入，未测试 `.torrent`/`magnet:` 双击启动；仅命令字符串与确认弹窗逻辑被测试，测试套件没有触碰注册表。
 - 真实网络下载：未使用公网 tracker/peer/真实 `.torrent`/HTTP URL 下载；使用网络的集成测试仅连接本机回环（`127.0.0.1`）的 tracker/seeder 与有界超时，纯逻辑测试不访问网络。
 - 与 qBittorrent 互操作冒烟：未执行。
@@ -303,5 +313,5 @@ M4 明确延后到 M5 的事项（来自任务 brief/计划）：
 
 ## 6. 结论
 
-- 自动化：`cargo test` 共 310 个测试通过（lib 单元 279 + 集成 31，0 失败、0 忽略），`cargo build` 成功，编译与测试零警告；M4 综合验收测试 `tests/m4_acceptance.rs::m4_acceptance_flow_through_client` 通过。
+- 自动化：`cargo test` 共 324 个测试通过（lib 单元 292 + 集成 32，0 失败、0 忽略），`cargo build` 成功，编译与测试零警告；M4 综合验收测试 `tests/m4_acceptance.rs::m4_acceptance_flow_through_client` 通过；新增 `tests/m4_connections.rs::max_connections_one_caps_peers_and_still_completes_download` 通过。
 - 手动：第 4 节 10 项均“需人工在桌面环境验证（本次自动执行未操作 GUI 窗口/托盘/注册表）”，尚未人工验证；本清单不宣称“已对标”。

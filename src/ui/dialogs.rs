@@ -71,6 +71,13 @@ pub struct AddDialogState {
     pub error: Option<String>,
     pub pending_add: Option<oneshot::Receiver<Result<TorrentId, SessionError>>>,
     pub pending_inspect: Option<oneshot::Receiver<Result<TorrentInspection, SessionError>>>,
+    /// 重新打开对话框时从 `pending_add` 转存的历史在途回执：继续每帧轮询，
+    /// 失败以通知（toast）反馈，成功不重复通知（由 TorrentAdded 事件 toast 反馈），
+    /// 且不改动当前新对话框的表单/错误状态。
+    detached_adds: Vec<oneshot::Receiver<Result<TorrentId, SessionError>>>,
+    /// 重新打开对话框时从 `pending_inspect` 转存的历史在途回执：继续每帧轮询，
+    /// 失败以通知反馈，成功结果直接丢弃（不覆盖新对话框的检视状态）。
+    detached_inspects: Vec<oneshot::Receiver<Result<TorrentInspection, SessionError>>>,
     pub file_dialog: FileDialog,
     pub dir_dialog: FileDialog,
     /// 当前在途检视请求对应的文件路径（用于回包校验与记录 inspection_path）。
@@ -99,6 +106,8 @@ impl Default for AddDialogState {
             error: None,
             pending_add: None,
             pending_inspect: None,
+            detached_adds: Vec::new(),
+            detached_inspects: Vec::new(),
             file_dialog: new_torrent_file_dialog(),
             dir_dialog: FileDialog::new(),
             pending_inspect_path: None,
@@ -131,11 +140,16 @@ impl AddDialogState {
         self.dir_dialog = FileDialog::new();
     }
 
-    /// 打开添加对话框：重置全部字段并丢弃上一次遗留的在途回执，
+    /// 打开添加对话框：重置表单字段；若上一轮添加/检视仍在途，把回执移入
+    /// `detached_adds` / `detached_inspects` 继续轮询（失败仍以 toast 反馈），不丢弃。
     /// 保存路径取当前生效下载目录，默认立即开始。
     pub fn open_new(&mut self, settings: &SessionConfig) {
-        self.pending_add = None;
-        self.pending_inspect = None;
+        if let Some(receiver) = self.pending_add.take() {
+            self.detached_adds.push(receiver);
+        }
+        if let Some(receiver) = self.pending_inspect.take() {
+            self.detached_inspects.push(receiver);
+        }
         self.pending_inspect_path = None;
         self.reset_fields();
         self.open = true;
@@ -336,6 +350,49 @@ fn poll_add(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
     }
 }
 
+/// 轮询重新打开对话框时转存的历史添加回执：就绪项消费，未就绪项保留继续轮询。
+/// 成功不推送对话框通知（统一由会话 TorrentAdded 事件 toast 反馈），
+/// 失败/通道关闭以错误通知（toast）反馈；不改动当前对话框的表单或内联错误。
+fn poll_detached_adds(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
+    let mut remaining = Vec::new();
+    for mut receiver in state.detached_adds.drain(..) {
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => remaining.push(receiver),
+            Ok(Ok(_id)) => {}
+            Ok(Err(err)) => notices.push(UiNotice {
+                text: strings::add_failed(&err.to_string()),
+                is_error: true,
+            }),
+            Err(TryRecvError::Closed) => notices.push(UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }),
+        }
+    }
+    state.detached_adds = remaining;
+}
+
+/// 轮询重新打开对话框时转存的历史检视回执：就绪项消费，未就绪项保留继续轮询。
+/// 成功结果丢弃（不覆盖新对话框的检视状态），失败/通道关闭以错误通知（toast）反馈。
+fn poll_detached_inspects(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
+    let mut remaining = Vec::new();
+    for mut receiver in state.detached_inspects.drain(..) {
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => remaining.push(receiver),
+            Ok(Ok(_inspection)) => {}
+            Ok(Err(err)) => notices.push(UiNotice {
+                text: strings::inspect_failed(&err.to_string()),
+                is_error: true,
+            }),
+            Err(TryRecvError::Closed) => notices.push(UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }),
+        }
+    }
+    state.detached_inspects = remaining;
+}
+
 /// 添加任务提交意图：来源（文件/磁力/URL）与已确定的选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddRequest {
@@ -424,6 +481,8 @@ fn submit_add(state: &mut AddDialogState, client: &SessionClient) {
 /// 窗口关闭后仍继续轮询在途的 `pending_add` / `pending_inspect` 回执（关闭窗口不取消
 /// 会话侧命令）：失败通过 `notices` 以 toast 反馈，检视结果在关闭状态下丢弃，
 /// 添加成功由会话 `TorrentAdded` 事件 toast 反馈并静默关闭。
+/// 重新打开对话框时转存到 detached 列表的历史回执同样每帧在此轮询（无论当前是否打开），
+/// 旧添加失败会继续以错误 toast 反馈，旧添加成功不重复通知、不关闭/重置新对话框。
 pub fn show_add_dialog(
     ctx: &egui::Context,
     state: &mut AddDialogState,
@@ -435,6 +494,8 @@ pub fn show_add_dialog(
     }
     poll_inspect(state, notices);
     poll_add(state, notices);
+    poll_detached_inspects(state, notices);
+    poll_detached_adds(state, notices);
     if !state.open {
         return;
     }
@@ -516,24 +577,36 @@ pub fn show_add_dialog(
                 if inspection.files.is_empty() {
                     ui.label(strings::ADD_NO_FILES);
                 } else {
+                    // 固定行高虚拟化（egui show_rows）：无论文件数多少，每帧仅实例化可见范围内的
+                    // 文件行，保留复选框、路径、大小与全选/全不选行为。
+                    let row_height = ui.spacing().interact_size.y.max(18.0);
                     egui::ScrollArea::vertical()
                         .id_salt("add_dialog_file_list")
                         .max_height(160.0)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (index, file) in inspection.files.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    if let Some(checked) = file_checks.get_mut(index) {
-                                        ui.checkbox(checked, "");
-                                    }
-                                    ui.label(file.path.as_str());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(format::format_size(file.length));
-                                        },
-                                    );
-                                });
+                        .show_rows(ui, row_height, inspection.files.len(), |ui, row_range| {
+                            for index in row_range {
+                                let Some(file) = inspection.files.get(index) else {
+                                    continue;
+                                };
+                                #[cfg(test)]
+                                probe::record_file_row_draw();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), row_height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(checked) = file_checks.get_mut(index) {
+                                            ui.checkbox(checked, "");
+                                        }
+                                        ui.add(egui::Label::new(file.path.as_str()).truncate());
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(format::format_size(file.length));
+                                            },
+                                        );
+                                    },
+                                );
                             }
                         });
                 }
@@ -1116,7 +1189,6 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
 pub struct DeleteConfirmState {
     pub ids: Vec<TorrentId>,
     pub delete_files: bool,
-    pub error: Option<String>,
 }
 
 /// 删除确认框的用户决定。
@@ -1145,10 +1217,6 @@ pub fn show_delete_confirm(
         ui.label(strings::delete_confirm_message(state.ids.len()));
         ui.add_space(4.0);
         ui.checkbox(&mut state.delete_files, strings::DELETE_CONFIRM_FILES);
-        if let Some(message) = state.error.as_ref() {
-            ui.add_space(4.0);
-            ui.colored_label(ERROR_TEXT, message.as_str());
-        }
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
@@ -1179,11 +1247,27 @@ pub fn show_delete_confirm(
 #[cfg(test)]
 pub(crate) mod probe {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use eframe::egui::Rect;
 
     thread_local! {
         static RECTS: RefCell<(Option<Rect>, Option<Rect>)> = const { RefCell::new((None, None)) };
+    }
+
+    /// 添加对话框文件列表每帧实际实例化的行数（用于验证虚拟化只绘制可见行）。
+    static FILE_ROW_DRAWS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset_file_row_draws() {
+        FILE_ROW_DRAWS.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_file_row_draw() {
+        FILE_ROW_DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn file_row_draws() -> usize {
+        FILE_ROW_DRAWS.load(Ordering::Relaxed)
     }
 
     pub(crate) fn reset() {
@@ -1784,11 +1868,24 @@ mod tests {
         assert!(state.inspection.is_none());
         assert!(notices.is_empty());
 
-        // 再次打开会丢弃遗留回执。
+        // 再次打开会把遗留回执移入 detached 列表继续轮询（不再丢弃）；
+        // 未就绪前保持轮询且不产生通知。
         let (_left_tx, left_rx) = oneshot::channel();
         state.pending_add = Some(left_rx);
         state.open_new(&SessionConfig::default());
         assert!(state.pending_add.is_none());
+        assert_eq!(state.detached_adds.len(), 1);
+        assert!(state.open);
+        let mut notices = Vec::new();
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert_eq!(
+            state.detached_adds.len(),
+            1,
+            "unresolved detached receipt must stay polled"
+        );
+        assert!(notices.is_empty());
+        state.detached_adds.clear();
+        state.reset_after_close();
 
         // 关闭状态下到达的成功添加回执：静默关闭，不重复推送成功通知
         // （成功反馈统一由会话 TorrentAdded 事件 toast 提供）。
@@ -1800,6 +1897,167 @@ mod tests {
         show_add_dialog(&ctx, &mut state, &client, &mut notices);
         assert!(state.pending_add.is_none());
         assert!(!state.open);
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn reopening_add_dialog_keeps_in_flight_receipts_and_surfaces_failure() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+
+        // 第一次提交（模拟慢速 URL 添加仍在途）与文件检视，随后关闭并重新打开对话框。
+        let (add_tx, add_rx) = oneshot::channel();
+        state.pending_add = Some(add_rx);
+        let (inspect_tx, inspect_rx) = oneshot::channel();
+        state.pending_inspect = Some(inspect_rx);
+        state.pending_inspect_path = Some(PathBuf::from(r"C:\torrents\old.torrent"));
+        state.reset_after_close();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads\new".to_owned();
+        state.text_source = "https://example.com/new.torrent".to_owned();
+        assert_eq!(state.detached_adds.len(), 1);
+        assert_eq!(state.detached_inspects.len(), 1);
+        assert!(state.pending_add.is_none());
+        assert!(state.pending_inspect.is_none());
+
+        // 旧回执未就绪：继续保留轮询，不产生通知。
+        let mut notices = Vec::new();
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert_eq!(state.detached_adds.len(), 1);
+        assert_eq!(state.detached_inspects.len(), 1);
+        assert!(notices.is_empty());
+
+        // 旧添加/检视失败：即使新对话框已打开且表单被编辑，仍以错误通知反馈；
+        // 不改动新对话框的表单/内联错误，也不关闭新对话框。
+        let add_message = strings::add_failed(
+            &SessionError::TorrentFetch("timed out".to_owned()).to_string(),
+        );
+        let inspect_message = strings::inspect_failed(
+            &SessionError::InvalidTorrent("bad torrent".to_owned()).to_string(),
+        );
+        let _ = add_tx.send(Err(SessionError::TorrentFetch("timed out".to_owned())));
+        let _ = inspect_tx.send(Err(SessionError::InvalidTorrent(
+            "bad torrent".to_owned(),
+        )));
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.detached_adds.is_empty());
+        assert!(state.detached_inspects.is_empty());
+        assert!(state.open, "new dialog must stay open");
+        assert_eq!(state.save_path, r"C:\downloads\new");
+        assert_eq!(state.text_source, "https://example.com/new.torrent");
+        assert!(
+            state.error.is_none(),
+            "old failure must not overwrite the new form error"
+        );
+        // 轮询顺序：先 detached 检视回执，再 detached 添加回执。
+        assert_eq!(
+            notices,
+            vec![
+                UiNotice {
+                    text: inspect_message,
+                    is_error: true,
+                },
+                UiNotice {
+                    text: add_message,
+                    is_error: true,
+                },
+            ]
+        );
+
+        // 旧添加成功：不产生任何通知（成功统一由 TorrentAdded 事件 toast 反馈），
+        // 也不关闭/重置当前新对话框。
+        let (ok_tx, ok_rx) = oneshot::channel();
+        state.detached_adds.push(ok_rx);
+        let _ = ok_tx.send(Ok(TorrentId(9)));
+        let mut notices = Vec::new();
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.detached_adds.is_empty());
+        assert!(state.open);
+        assert_eq!(state.text_source, "https://example.com/new.torrent");
+        assert!(
+            notices.is_empty(),
+            "detached success must not duplicate toast"
+        );
+
+        // 旧检视成功：结果丢弃，不覆盖新对话框的检视状态，也不产生通知。
+        let (ok_inspect_tx, ok_inspect_rx) = oneshot::channel();
+        state.detached_inspects.push(ok_inspect_rx);
+        let _ = ok_inspect_tx.send(Ok(inspection_fixture()));
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.detached_inspects.is_empty());
+        assert!(state.inspection.is_none());
+        assert!(notices.is_empty());
+
+        // 旧回执通道关闭：以通道关闭错误通知反馈。
+        let (dropped_tx, dropped_rx) = oneshot::channel::<Result<TorrentId, SessionError>>();
+        drop(dropped_tx);
+        state.detached_adds.push(dropped_rx);
+        let mut notices = Vec::new();
+        show_add_dialog(&ctx, &mut state, &client, &mut notices);
+        assert!(state.detached_adds.is_empty());
+        assert_eq!(
+            notices,
+            vec![UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn add_dialog_file_list_virtualizes_large_inspection() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+        let mut inspection = inspection_fixture();
+        inspection.files = (0..2000)
+            .map(|index| FilePreview {
+                path: format!("bundle/dir/file-{index:04}.bin"),
+                length: 1024 + index as u64,
+            })
+            .collect();
+        let expected_checks = inspection.files.len();
+        state.selected_file = Some(PathBuf::from(r"C:\torrents\big.torrent"));
+        state.inspection_path = state.selected_file.clone();
+        state.inspection = Some(inspection);
+        state.file_checks = vec![true; expected_checks];
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let mut notices = Vec::new();
+        probe::reset_file_row_draws();
+        for _ in 0..2 {
+            let output = ctx.run_ui(input.clone(), |ui| {
+                let ctx = ui.ctx().clone();
+                show_add_dialog(&ctx, &mut state, &client, &mut notices);
+            });
+            output.drop_without_applying_deltas();
+        }
+        let drawn = probe::file_row_draws();
+        assert!(drawn > 0, "visible file rows must be rendered");
+        assert!(
+            drawn < 200,
+            "virtualized file list must only instantiate visible rows, drew {drawn} of {}",
+            state.file_checks.len()
+        );
+        // 勾选状态与首个文件保持不变，渲染无 panic。
+        assert_eq!(state.file_checks.len(), expected_checks);
+        assert!(state.file_checks.iter().all(|checked| *checked));
+        assert_eq!(
+            state.inspection.as_ref().unwrap().files[0].path,
+            "bundle/dir/file-0000.bin"
+        );
+        assert!(state.open);
         assert!(notices.is_empty());
     }
 
@@ -1859,7 +2117,6 @@ mod tests {
         let mut state = DeleteConfirmState {
             ids: vec![TorrentId(1), TorrentId(2)],
             delete_files: true,
-            error: None,
         };
 
         // 预热两帧完成布局后取按钮矩形；点击“删除”返回 Confirm（含当前勾选状态）。
@@ -1902,7 +2159,6 @@ mod tests {
         let mut empty = DeleteConfirmState {
             ids: Vec::new(),
             delete_files: false,
-            error: None,
         };
         assert_eq!(
             run_modal_frame(&ctx, &mut empty, Vec::new()),

@@ -32,8 +32,9 @@ use crate::session::{Session, SessionClient, SessionConfig};
 pub fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let data_dir = paths::data_dir();
-    let app_id = "rust_torrent-single-instance-v1";
-    let (guard, receiver) = match instance::acquire(app_id, &data_dir, &args)
+    // 单实例互斥锁名按数据目录派生：同目录保持单实例，不同数据目录（RUST_TORRENT_DATA_DIR）互不冲突。
+    let app_id = instance::scoped_app_id(&data_dir);
+    let (guard, receiver) = match instance::acquire(&app_id, &data_dir, &args)
         .map_err(|err| anyhow!("{err}"))?
     {
         instance::InstanceOutcome::Forwarded => return Ok(()),

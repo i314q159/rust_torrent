@@ -2,19 +2,21 @@
 //!
 //! `single-instance 0.3.3` 仅提供互斥锁与 `is_single()`，不支持参数转发；
 //! 因此主实例在 `data_dir/runtime/instance.port` 发布随机 token 与监听端口，
-//! 次实例通过本机回环 TCP 把原始参数转发给主实例（最多重试约 3 秒）。
+//! 次实例通过本机回环 TCP 把原始参数转发给主实例（总时限约 3 秒）。
+//! 单实例互斥锁名由 `scoped_app_id` 按数据目录派生：同一数据目录仍为单实例，
+//! 不同数据目录（如不同 `RUST_TORRENT_DATA_DIR`）互不冲突。
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use single_instance::SingleInstance;
 
@@ -26,13 +28,13 @@ const PORT_FILE_NAME: &str = "instance.port";
 const MAX_RESPONSE_BYTES: usize = 64;
 /// 每个连接请求（两行）总读取上限：64 KiB。
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// 转发重试次数（首次立即尝试，其后每次间隔 100 ms，总约 3 秒）。
-const FORWARD_ATTEMPTS: u32 = 30;
-/// 转发重试间隔。
+/// 转发总时限：从首次尝试起算的共享截止时间（含重试、连接与读写）。
+const FORWARD_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// 转发重试间隔（受剩余预算约束）。
 const FORWARD_RETRY_DELAY: Duration = Duration::from_millis(100);
-/// 连接主实例的超时。
+/// 单次连接主实例的超时上限（实际取与剩余预算的较小值）。
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-/// 转发读取响应的超时。
+/// 单次转发读取/写入响应的超时上限（实际取与剩余预算的较小值）。
 const FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// 监听线程处理单个连接的读/写超时。
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,6 +79,38 @@ impl Drop for InstanceGuard {
             let _ = thread.join();
         }
     }
+}
+
+/// 按数据目录派生确定性的单实例应用 id：同一数据目录始终映射到同一互斥锁名
+/// （保持同目录单实例语义），不同数据目录映射到不同 id（数据目录隔离互不冲突）。
+///
+/// 仅做绝对路径 + 词法规范化（解析 `.` / `..`，Windows 下按小写比较），
+/// 不访问文件系统：避免目录创建前后 `canonicalize` 结果不同导致首次/再次启动
+/// 派生出不同 id 而同时成为主实例。
+pub fn scoped_app_id(data_dir: &Path) -> String {
+    let absolute = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(data_dir))
+            .unwrap_or_else(|_| data_dir.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let key = normalized.to_string_lossy();
+    #[cfg(windows)]
+    let key = key.to_lowercase();
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    format!("rust_torrent-single-instance-v1-{:016x}", hasher.finish())
 }
 
 fn runtime_dir(data_dir: &Path) -> PathBuf {
@@ -271,24 +305,40 @@ fn read_capped_line<R: BufRead>(reader: &mut R, budget: &mut usize) -> Option<St
     String::from_utf8(buf).ok()
 }
 
-/// 向已运行的主实例转发原始参数（最多重试 30 次，每次间隔 100 ms）。
-/// 主实例尚未写好端口文件或暂时不可达时继续重试；超时返回统一错误。
+/// 向已运行的主实例转发原始参数：自调用时刻起共享一个总时限（`FORWARD_TOTAL_TIMEOUT`），
+/// 每次连接/读写超时都取与剩余预算的较小值；主实例尚未写好端口文件或暂时不可达时
+/// 按 `FORWARD_RETRY_DELAY` 间隔重试；超过总时限返回统一错误（最坏耗时受总预算约束）。
 pub fn forward_args(data_dir: &Path, args: &[String]) -> Result<(), String> {
+    forward_args_with_deadline(data_dir, args, FORWARD_TOTAL_TIMEOUT)
+}
+
+fn forward_args_with_deadline(
+    data_dir: &Path,
+    args: &[String],
+    total_timeout: Duration,
+) -> Result<(), String> {
     let payload = serde_json::to_string(args)
         .map_err(|err| format!("serialize forwarded arguments: {err}"))?;
     let port_file = port_file_path(data_dir);
-    for attempt in 0..FORWARD_ATTEMPTS {
-        if attempt > 0 {
-            thread::sleep(FORWARD_RETRY_DELAY);
+    let deadline = Instant::now() + total_timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        if try_forward_once(&port_file, &payload) {
+        if try_forward_once(&port_file, &payload, remaining) {
             return Ok(());
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(FORWARD_RETRY_DELAY));
     }
     Err(FORWARD_TIMEOUT_ERROR.to_owned())
 }
 
-fn try_forward_once(port_file: &Path, payload: &str) -> bool {
+fn try_forward_once(port_file: &Path, payload: &str, budget: Duration) -> bool {
     let Ok(contents) = fs::read_to_string(port_file) else {
         return false;
     };
@@ -299,12 +349,23 @@ fn try_forward_once(port_file: &Path, payload: &str) -> bool {
     let Ok(port) = port.trim().parse::<u16>() else {
         return false;
     };
+    let attempt_started = Instant::now();
+    let connect_timeout = CONNECT_TIMEOUT.min(budget);
+    if connect_timeout.is_zero() {
+        return false;
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(FORWARD_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(FORWARD_READ_TIMEOUT));
+    // 读写超时同样受本次尝试剩余预算约束，保证总耗时不超过截止时间。
+    let io_budget = budget.saturating_sub(attempt_started.elapsed());
+    if io_budget.is_zero() {
+        return false;
+    }
+    let io_timeout = FORWARD_READ_TIMEOUT.min(io_budget);
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     let request = format!("{}\n{payload}\n", token.trim());
     if stream.write_all(request.as_bytes()).is_err() || stream.flush().is_err() {
         return false;
@@ -501,6 +562,109 @@ mod tests {
             vec!["a".to_owned(), "b".to_owned()]
         );
 
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_app_id_is_deterministic_and_scoped_by_data_dir() {
+        let dir_a = unique_temp_dir("scope_id_a");
+        let sub = dir_a.join("nested");
+        fs::create_dir_all(&sub).expect("create nested dir");
+        let dir_b = unique_temp_dir("scope_id_b");
+
+        let id_a = scoped_app_id(&dir_a);
+        assert_eq!(id_a, scoped_app_id(&dir_a), "same dir must map to same id");
+        assert!(id_a.starts_with("rust_torrent-single-instance-v1-"));
+        assert_eq!(id_a.len(), "rust_torrent-single-instance-v1-".len() + 16);
+
+        // 词法等价路径（含 `.` / `..`）映射到同一 id；不同目录映射到不同 id。
+        assert_eq!(id_a, scoped_app_id(&sub.join("..")));
+        assert_eq!(id_a, scoped_app_id(&dir_a.join(".")));
+        let id_b = scoped_app_id(&dir_b);
+        assert_ne!(id_a, id_b);
+        assert_eq!(id_b, scoped_app_id(&dir_b));
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn acquire_with_scoped_ids_is_independent_for_distinct_data_dirs() {
+        let dir_a = unique_temp_dir("scope_acquire_a");
+        let dir_b = unique_temp_dir("scope_acquire_b");
+        let id_a = scoped_app_id(&dir_a);
+        let id_b = scoped_app_id(&dir_b);
+        assert_ne!(id_a, id_b);
+
+        // 不同数据目录可同时各有一个主实例（互不冲突）。
+        let outcome_a = acquire(&id_a, &dir_a, &[]).expect("primary a");
+        let outcome_b = acquire(&id_b, &dir_b, &[]).expect("primary b");
+        let (guard_a, receiver_a) = match outcome_a {
+            InstanceOutcome::Primary { guard, receiver } => (guard, receiver),
+            InstanceOutcome::Forwarded => panic!("data dir a must be primary"),
+        };
+        assert!(matches!(outcome_b, InstanceOutcome::Primary { .. }));
+        assert!(dir_a.join("runtime").join("instance.port").exists());
+        assert!(dir_b.join("runtime").join("instance.port").exists());
+
+        // 同一数据目录的第二次启动仍被识别为次实例，并把参数转发到该目录的主实例。
+        let forwarded = acquire(&id_a, &dir_a, &["same-dir".to_owned()]);
+        assert!(matches!(forwarded, Ok(InstanceOutcome::Forwarded)));
+        assert_eq!(
+            receiver_a
+                .recv_timeout(Duration::from_secs(3))
+                .expect("forwarded args"),
+            vec!["same-dir".to_owned()]
+        );
+
+        drop(guard_a);
+        drop(outcome_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn forward_args_deadline_bounds_retries_when_no_primary_is_listening() {
+        let dir = unique_temp_dir("deadline_missing");
+        let started = Instant::now();
+        let err = forward_args_with_deadline(
+            &dir,
+            &["magnet:?xt=urn:btih:00".to_owned()],
+            Duration::from_millis(250),
+        )
+        .expect_err("no primary instance listening");
+        let elapsed = started.elapsed();
+        assert_eq!(err, FORWARD_TIMEOUT_ERROR);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "should keep retrying until the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "retry loop must be bounded by the total deadline: {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forward_args_with_deadline_reaches_reachable_primary() {
+        let id = unique_app_id("deadline_ok");
+        let dir = unique_temp_dir("deadline_ok");
+        let outcome = acquire(&id, &dir, &[]).expect("primary acquire");
+        let (guard, receiver) = match outcome {
+            InstanceOutcome::Primary { guard, receiver } => (guard, receiver),
+            InstanceOutcome::Forwarded => panic!("first acquire must be primary"),
+        };
+        let forwarded =
+            forward_args_with_deadline(&dir, &["arg".to_owned()], Duration::from_millis(250));
+        assert!(forwarded.is_ok(), "{forwarded:?}");
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(3))
+                .expect("forwarded args"),
+            vec!["arg".to_owned()]
+        );
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }

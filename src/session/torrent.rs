@@ -204,11 +204,16 @@ async fn prepare_magnet(
     if meta.info_hash != magnet.info_hash {
         return Err("metadata info hash mismatch".to_owned());
     }
+    // 元数据拉取完成后、创建存储之前再次确认任务代际：若任务已在拉取期间被移除/重启，
+    // 直接返回错误（run_magnet 的 fail_torrent 按代际门控为空操作），不再创建目录与数据文件。
+    if !shared.is_current_generation(id, generation) {
+        return Err("task was removed before metadata storage".to_owned());
+    }
     let storage = Arc::new(
         TorrentStorage::open(&meta, save_path)
             .map_err(|err| format!("storage open failed: {err}"))?,
     );
-    shared.set_metadata(id, meta.clone(), Arc::clone(&storage))?;
+    shared.set_metadata(id, generation, meta.clone(), Arc::clone(&storage))?;
     Ok(MagnetSetup { meta, storage })
 }
 

@@ -492,15 +492,28 @@ impl TorrentApp {
                 let guard = self.snapshot_rx.borrow_and_update();
                 Arc::clone(&guard)
             };
-            self.snapshot = updated;
-            let existing: Vec<TorrentId> = self
-                .snapshot
-                .torrents
-                .iter()
-                .map(|status| status.id)
-                .collect();
-            self.selection.prune(&existing);
+            self.apply_snapshot(updated);
         }
+    }
+
+    /// 应用新快照并把选择集裁剪到当前过滤条件下仍然可见的任务（同时修正锚点/焦点），
+    /// 防止任务因状态变化离开过滤视图（如 Downloading -> Completed）后仍被工具栏/右键动作操作。
+    fn apply_snapshot(&mut self, updated: Arc<SessionSnapshot>) {
+        self.snapshot = updated;
+        self.prune_selection_to_visible();
+    }
+
+    /// 将选择集裁剪到当前快照中同时存在且匹配当前过滤条件的任务 id。
+    fn prune_selection_to_visible(&mut self) {
+        let filter = self.filter;
+        let visible: Vec<TorrentId> = self
+            .snapshot
+            .torrents
+            .iter()
+            .filter(|status| filter.matches(status))
+            .map(|status| status.id)
+            .collect();
+        self.selection.prune(&visible);
     }
 
     /// 同步详情面板对应的焦点任务，轮询回包并在节流间隔后发起点查。
@@ -637,14 +650,14 @@ impl TorrentApp {
         }
     }
 
+    /// 工具栏“开始”：仅对可恢复任务（Paused 或 Failed）发送 resume，其余状态忽略。
     fn resume_selected(&mut self, ids: &[TorrentId]) {
         for &id in ids {
-            let paused = self
-                .snapshot
-                .torrents
-                .iter()
-                .any(|status| status.id == id && status.state == TorrentState::Paused);
-            if paused {
+            let resumable = self.snapshot.torrents.iter().any(|status| {
+                status.id == id
+                    && matches!(status.state, TorrentState::Paused | TorrentState::Failed)
+            });
+            if resumable {
                 let result = self.client.resume(id);
                 self.track_command(result);
             }
@@ -664,7 +677,6 @@ impl TorrentApp {
         let mut state = self.delete_confirm.take().unwrap_or(DeleteConfirmState {
             ids: Vec::new(),
             delete_files: false,
-            error: None,
         });
         for id in ids {
             let exists = self.snapshot.torrents.iter().any(|status| status.id == id);
@@ -684,14 +696,7 @@ impl TorrentApp {
             return;
         }
         self.filter = filter;
-        let visible: Vec<TorrentId> = self
-            .snapshot
-            .torrents
-            .iter()
-            .filter(|status| filter.matches(status))
-            .map(|status| status.id)
-            .collect();
-        self.selection.prune(&visible);
+        self.prune_selection_to_visible();
     }
 
     /// 将表格动作转换为会话命令或待确认删除记录。
@@ -1664,7 +1669,61 @@ mod tests {
     }
 
     #[test]
-    fn resume_selected_only_targets_paused_and_actions_dispatch() {
+    fn snapshot_update_prunes_selection_when_task_leaves_active_filter() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "moving"),
+            status(2, TorrentState::Downloading, "staying"),
+        ]);
+        app.set_filter(FilterState::Downloading);
+        let ids = [TorrentId(1), TorrentId(2)];
+        app.selection.select_all(&ids);
+        assert_eq!(app.selection.len(), 2);
+        assert_eq!(app.selection.anchor(), Some(TorrentId(1)));
+        assert_eq!(app.selection.focus(), Some(TorrentId(2)));
+
+        // 任务 1 进入 Completed 离开“下载中”过滤视图：快照更新后选择集/锚点同步裁剪，
+        // 被隐藏的任务不能再通过工具栏/右键动作被操作；仍可见的焦点任务保留。
+        app.apply_snapshot(Arc::new(SessionSnapshot {
+            torrents: vec![
+                status(1, TorrentState::Completed, "moving"),
+                status(2, TorrentState::Downloading, "staying"),
+            ],
+        }));
+        assert_eq!(
+            app.selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(2)]
+        );
+        assert_eq!(app.selection.anchor(), None);
+        assert_eq!(app.selection.focus(), Some(TorrentId(2)));
+        assert!(!app.selection.contains(TorrentId(1)));
+
+        // 快照中移除任务同样裁剪选择集与焦点。
+        app.apply_snapshot(Arc::new(SessionSnapshot {
+            torrents: vec![status(1, TorrentState::Completed, "moving")],
+        }));
+        assert!(app.selection.is_empty());
+        assert_eq!(app.selection.anchor(), None);
+        assert_eq!(app.selection.focus(), None);
+
+        // “全部”过滤下保留所有仍存在的任务选择。
+        app.set_filter(FilterState::All);
+        app.selection.select_all(&[TorrentId(1)]);
+        app.apply_snapshot(Arc::new(SessionSnapshot {
+            torrents: vec![
+                status(1, TorrentState::Completed, "moving"),
+                status(3, TorrentState::Failed, "broken"),
+            ],
+        }));
+        assert_eq!(
+            app.selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(1)]
+        );
+    }
+
+    #[test]
+    fn resume_selected_targets_paused_and_failed_and_actions_dispatch() {
         let runtime = runtime();
         let _enter = runtime.enter();
         let mut app = app_with_snapshot(vec![
@@ -1672,21 +1731,28 @@ mod tests {
             status(2, TorrentState::Downloading, "d2"),
             status(3, TorrentState::Completed, "c3"),
             status(4, TorrentState::Paused, "p4"),
+            status(5, TorrentState::Failed, "f5"),
         ]);
-        let all = [TorrentId(1), TorrentId(2), TorrentId(3), TorrentId(4)];
+        let all = [
+            TorrentId(1),
+            TorrentId(2),
+            TorrentId(3),
+            TorrentId(4),
+            TorrentId(5),
+        ];
 
-        // 工具栏“开始”仅对 Paused 任务发 resume（id 1 与 4）。
+        // 工具栏“开始”仅对可恢复任务（Paused / Failed）发 resume（id 1、4、5）。
         app.resume_selected(&all);
-        assert_eq!(app.pending_ops.len(), 2);
+        assert_eq!(app.pending_ops.len(), 3);
 
-        // 工具栏“暂停”对全部选中任务发 pause（+4）。
+        // 工具栏“暂停”对全部选中任务发 pause（+5）。
         app.pause_selected(&all);
-        assert_eq!(app.pending_ops.len(), 6);
-
-        // 右键/表格动作：Pause/Resume 各入队一条命令，Remove 记录待删除 id。
-        app.handle_table_action(TableAction::Pause(TorrentId(2)));
-        app.handle_table_action(TableAction::Resume(TorrentId(1)));
         assert_eq!(app.pending_ops.len(), 8);
+
+        // 右键/表格动作：Pause/Resume（含 Failed 重试）各入队一条命令，Remove 记录待删除 id。
+        app.handle_table_action(TableAction::Pause(TorrentId(2)));
+        app.handle_table_action(TableAction::Resume(TorrentId(5)));
+        assert_eq!(app.pending_ops.len(), 10);
         app.handle_table_action(TableAction::Remove(vec![TorrentId(2), TorrentId(4)]));
         assert_eq!(
             app.delete_confirm.as_ref().map(|state| state.ids.clone()),
@@ -2051,7 +2117,6 @@ mod tests {
         app.delete_confirm = Some(DeleteConfirmState {
             ids: vec![TorrentId(1), TorrentId(2)],
             delete_files: true,
-            error: Some("retry later".to_owned()),
         });
         let ctx = egui::Context::default();
         render_frames(&ctx, &mut app, 3);

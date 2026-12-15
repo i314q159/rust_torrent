@@ -1455,3 +1455,492 @@ async fn add_magnet_with_options_rejects_priorities_and_honors_start_paused() {
         .unwrap();
     assert_eq!(session.status(other_id).unwrap().state, TorrentState::Queued);
 }
+
+#[test]
+fn set_metadata_is_gated_by_task_generation() {
+    let data_dir = temp_dir("meta_gate_data");
+    let save_dir = temp_dir("meta_gate_save");
+    let session = Session::open(&data_dir).unwrap();
+    let meta = sample_meta();
+    let hash_hex = meta.info_hash.to_hex();
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let torrent_path = persistence.torrent_path(&meta.info_hash);
+    let resume_path = persistence.resume_path(&meta.info_hash);
+    let magnet = MagnetLink::parse(&format!("magnet:?xt=urn:btih:{hash_hex}")).unwrap();
+    let id = session
+        .add_magnet_with_options(
+            magnet,
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let mut events = session.subscribe_events();
+    let storage = Arc::new(TorrentStorage::open(&meta, &save_dir).unwrap());
+
+    // 1) 无代际（暂停磁力任务）：返回错误，不写 .torrent/.resume，不改条目/详情/状态，不广播事件。
+    let err = session
+        .inner
+        .set_metadata(id, 1, meta.clone(), Arc::clone(&storage))
+        .unwrap_err();
+    assert!(err.contains("stale"), "{err}");
+    assert!(!torrent_path.exists(), "stale set_metadata must not write .torrent");
+    assert!(!resume_path.exists(), "stale set_metadata must not write resume");
+    let status = session.status(id).unwrap();
+    assert_eq!(status.name, hash_hex);
+    assert_eq!(status.total_length, 0);
+    assert_eq!(status.total_pieces, 0);
+    let details = session.torrent_details(id).unwrap();
+    assert_eq!(details.name, hash_hex);
+    assert!(details.files.is_empty());
+    assert!(
+        events.try_recv().is_err(),
+        "stale set_metadata must not emit MetadataLoaded"
+    );
+
+    // 2) 代际不匹配（旧任务滞后完成）：同样无任何副作用。
+    session.inner.generations.lock().unwrap().insert(id, 7);
+    let err = session
+        .inner
+        .set_metadata(id, 6, meta.clone(), Arc::clone(&storage))
+        .unwrap_err();
+    assert!(err.contains("stale"), "{err}");
+    assert!(!torrent_path.exists());
+    assert!(!resume_path.exists());
+    assert_eq!(session.status(id).unwrap().total_length, 0);
+    assert!(events.try_recv().is_err());
+
+    // 3) 当前代际且条目/状态存在：正常写持久化、更新条目/详情/状态并广播 MetadataLoaded。
+    session
+        .inner
+        .set_metadata(id, 7, meta.clone(), Arc::clone(&storage))
+        .unwrap();
+    assert!(torrent_path.exists());
+    assert!(resume_path.exists());
+    let status = session.status(id).unwrap();
+    assert_eq!(status.name, "a.bin");
+    assert_eq!(status.total_length, meta.total_length);
+    assert_eq!(status.total_pieces, 1);
+    assert_eq!(status.selected_length, meta.total_length);
+    let details = session.torrent_details(id).unwrap();
+    assert_eq!(details.name, "a.bin");
+    assert_eq!(details.files.len(), 1);
+    assert_eq!(details.files[0].path, "a.bin");
+    assert_eq!(
+        events.try_recv().unwrap(),
+        SessionEvent::MetadataLoaded {
+            id,
+            name: "a.bin".to_owned()
+        }
+    );
+    assert!(events.try_recv().is_err());
+
+    // 4) 移除后（代际已删除）旧任务再调用 set_metadata：不得重建持久化/条目/状态或事件。
+    session.remove_torrent(id, false).unwrap();
+    assert!(!torrent_path.exists());
+    assert!(!resume_path.exists());
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Removed { id: removed, .. }) if removed == id
+    ));
+    let err = session
+        .inner
+        .set_metadata(id, 7, meta.clone(), Arc::clone(&storage))
+        .unwrap_err();
+    assert!(err.contains("stale"), "{err}");
+    assert!(
+        !torrent_path.exists(),
+        "removed torrent must not be re-persisted"
+    );
+    assert!(
+        !resume_path.exists(),
+        "removed torrent must not recreate resume"
+    );
+    assert!(session.status(id).is_none());
+    assert!(session.torrent_details(id).is_none());
+    assert!(session.snapshot().torrents.is_empty());
+    assert!(
+        events.try_recv().is_err(),
+        "removed torrent must not emit MetadataLoaded"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn add_torrent_with_options_rejects_duplicates_and_keeps_single_entry() {
+    let data_dir = temp_dir("dup_data");
+    let save_dir = temp_dir("dup_save");
+    let session = Session::open(&data_dir).unwrap();
+    let meta = sample_meta();
+    let options = AddTorrentOptions {
+        save_path: save_dir.clone(),
+        file_priorities: Vec::new(),
+        start_paused: true,
+    };
+    let first = session
+        .add_torrent_with_options(meta.clone(), options.clone())
+        .unwrap();
+    let mut events = session.subscribe_events();
+
+    // 顺序重复添加同一 .torrent：返回 DuplicateTorrent，不新增条目/状态/事件。
+    let err = session
+        .add_torrent_with_options(meta.clone(), options.clone())
+        .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::DuplicateTorrent(found) if found == &meta.info_hash.to_hex()),
+        "{err:?}"
+    );
+    assert_eq!(session.snapshot().torrents.len(), 1);
+    assert_eq!(session.status(first).unwrap().state, TorrentState::Paused);
+    assert_eq!(session.inner.entries.lock().unwrap().len(), 1);
+    assert!(
+        events.try_recv().is_err(),
+        "duplicate add must not emit TorrentAdded"
+    );
+
+    // 已有文件任务时添加同 info hash 磁力链接同样被拒绝。
+    let magnet =
+        MagnetLink::parse(&format!("magnet:?xt=urn:btih:{}", meta.info_hash.to_hex())).unwrap();
+    let err = session
+        .add_magnet_with_options(
+            magnet,
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, SessionError::DuplicateTorrent(_)), "{err:?}");
+
+    // 先添加磁力任务、再添加同一 info hash 的 .torrent：同样被拒绝。
+    let magnet_only = sample_meta_named(b"magnet-first.bin", 9);
+    let magnet_only_hex = magnet_only.info_hash.to_hex();
+    let magnet_link =
+        MagnetLink::parse(&format!("magnet:?xt=urn:btih:{magnet_only_hex}")).unwrap();
+    let magnet_id = session
+        .add_magnet_with_options(
+            magnet_link,
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let err = session
+        .add_torrent_with_options(magnet_only.clone(), options.clone())
+        .unwrap_err();
+    assert!(
+        matches!(&err, SessionError::DuplicateTorrent(found) if found == &magnet_only_hex),
+        "{err:?}"
+    );
+    assert_eq!(session.snapshot().torrents.len(), 2);
+    assert_eq!(session.inner.entries.lock().unwrap().len(), 2);
+    assert!(
+        session
+            .torrent_details(magnet_id)
+            .unwrap()
+            .files
+            .is_empty(),
+        "magnet-only entry must be untouched by rejected duplicate"
+    );
+
+    // 持久化仍只有单个 .torrent 与 .resume.json，resume 可正常加载。
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let names: Vec<String> = std::fs::read_dir(data_dir.join("torrents"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|name| name.ends_with(".torrent")).count(),
+        1,
+        "{names:?}"
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.ends_with(".resume.json"))
+            .count(),
+        1,
+        "{names:?}"
+    );
+    assert!(persistence.load_resume(&meta.info_hash).unwrap().is_some());
+
+    // 存储创建失败时不留下占位条目/状态，修正保存目录后重试成功。
+    let blocked = temp_dir("dup_blocked");
+    let blocked_file = blocked.join("not-a-dir");
+    std::fs::write(&blocked_file, b"x").unwrap();
+    let retry_meta = sample_meta_named(b"retry.bin", 5);
+    let err = session
+        .add_torrent_with_options(
+            retry_meta.clone(),
+            AddTorrentOptions {
+                save_path: blocked_file,
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Storage(_)), "{err:?}");
+    assert_eq!(session.snapshot().torrents.len(), 2);
+    assert_eq!(session.inner.entries.lock().unwrap().len(), 2);
+    let retry_id = session
+        .add_torrent_with_options(retry_meta, options)
+        .unwrap();
+    assert_eq!(session.status(retry_id).unwrap().state, TorrentState::Paused);
+    assert_eq!(session.snapshot().torrents.len(), 3);
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+    let _ = std::fs::remove_dir_all(&blocked);
+}
+
+#[test]
+fn concurrent_add_torrent_with_options_yields_one_success_and_one_duplicate() {
+    let data_dir = temp_dir("race_data");
+    let save_dir = temp_dir("race_save");
+    let session = Session::open(&data_dir).unwrap();
+    for round in 0..4u8 {
+        let meta = sample_meta_named(format!("race-{round}.bin").as_bytes(), round);
+        let options = AddTorrentOptions {
+            save_path: save_dir.clone(),
+            file_priorities: Vec::new(),
+            start_paused: true,
+        };
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<Result<TorrentId, SessionError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        session.add_torrent_with_options(meta.clone(), options.clone())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        let ok_count = results.iter().filter(|result| result.is_ok()).count();
+        let duplicate_count = results
+            .iter()
+            .filter(|result| {
+                matches!(
+                    result,
+                    Err(SessionError::DuplicateTorrent(found)) if found == &meta.info_hash.to_hex()
+                )
+            })
+            .count();
+        assert_eq!(ok_count, 1, "round {round}: {results:?}");
+        assert_eq!(duplicate_count, 1, "round {round}: {results:?}");
+    }
+    assert_eq!(session.snapshot().torrents.len(), 4);
+    assert_eq!(session.inner.entries.lock().unwrap().len(), 4);
+    let torrent_count = std::fs::read_dir(data_dir.join("torrents"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "torrent"))
+        .count();
+    assert_eq!(torrent_count, 4);
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn set_file_priorities_save_failure_restores_live_task() {
+    let data_dir = temp_dir("prio_fail_data");
+    let save_dir = temp_dir("prio_fail_save");
+    let session = Session::open(&data_dir).unwrap();
+    let meta = sample_meta();
+    let info_hash = meta.info_hash;
+    let id = session.add_torrent(meta, save_dir.clone()).unwrap();
+    let before_generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+
+    // 强制 resume 落盘失败：把 .resume.json 替换为同名非空目录（文件重命名无法覆盖目录）。
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let resume_path = persistence.resume_path(&info_hash);
+    assert!(resume_path.exists());
+    std::fs::remove_file(&resume_path).unwrap();
+    std::fs::create_dir(&resume_path).unwrap();
+    std::fs::write(resume_path.join("blocker"), b"x").unwrap();
+
+    let err = session
+        .set_file_priorities(id, &[crate::picker::FilePriority::Skip])
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Store(_)), "{err:?}");
+
+    // 落盘失败：优先级/选择统计保持旧值；状态为 Queued 且旧优先级任务已以新代际重新启动。
+    let status = session.status(id).unwrap();
+    assert_eq!(status.state, TorrentState::Queued);
+    assert!(status.error.is_none());
+    assert_eq!(status.selected_length, 4);
+    let details = session.torrent_details(id).unwrap();
+    assert_eq!(
+        details.files[0].priority,
+        crate::picker::FilePriority::Normal
+    );
+    let after_generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+    assert_ne!(after_generation, before_generation);
+    assert!(session.inner.tasks.lock().unwrap().contains_key(&id));
+
+    // 暂停中的任务落盘失败：保持 Paused，不凭空启动任务。
+    let paused_dir = temp_dir("prio_fail_paused");
+    let paused_meta = sample_meta_named(b"paused.bin", 3);
+    let paused_hash = paused_meta.info_hash;
+    let paused_id = session
+        .add_torrent_with_options(
+            paused_meta,
+            AddTorrentOptions {
+                save_path: paused_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let paused_resume = persistence.resume_path(&paused_hash);
+    assert!(paused_resume.exists());
+    std::fs::remove_file(&paused_resume).unwrap();
+    std::fs::create_dir(&paused_resume).unwrap();
+    let err = session
+        .set_file_priorities(paused_id, &[crate::picker::FilePriority::Skip])
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Store(_)), "{err:?}");
+    assert_eq!(
+        session.status(paused_id).unwrap().state,
+        TorrentState::Paused
+    );
+    assert!(session.inner.generations.lock().unwrap().get(&paused_id).is_none());
+    assert!(session.inner.tasks.lock().unwrap().get(&paused_id).is_none());
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+    let _ = std::fs::remove_dir_all(&paused_dir);
+}
+
+#[test]
+fn remove_torrent_deletes_files_even_when_persistence_removal_fails() {
+    let data_dir = temp_dir("remove_fail_data");
+    let save_dir = temp_dir("remove_fail_save");
+    let session = Session::open(&data_dir).unwrap();
+    let meta = sample_meta();
+    let info_hash = meta.info_hash;
+    let id = session
+        .add_torrent_with_options(
+            meta,
+            AddTorrentOptions {
+                save_path: save_dir.clone(),
+                file_priorities: Vec::new(),
+                start_paused: true,
+            },
+        )
+        .unwrap();
+    let data_file = save_dir.join("a.bin");
+    std::fs::write(&data_file, b"payload").unwrap();
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let torrent_path = persistence.torrent_path(&info_hash);
+    let resume_path = persistence.resume_path(&info_hash);
+    assert!(torrent_path.exists());
+    assert!(resume_path.exists());
+    // 强制持久化删除失败：把 .torrent 替换为同名非空目录。
+    std::fs::remove_file(&torrent_path).unwrap();
+    std::fs::create_dir(&torrent_path).unwrap();
+    std::fs::write(torrent_path.join("blocker"), b"x").unwrap();
+    let mut events = session.subscribe_events();
+
+    let err = session.remove_torrent(id, true).unwrap_err();
+    assert!(matches!(err, SessionError::Store(_)), "{err:?}");
+
+    // 内存状态已移除并广播 Removed；持久化删除失败不阻止数据文件删除。
+    assert!(session.snapshot().torrents.is_empty());
+    assert!(session.status(id).is_none());
+    assert!(session.torrent_details(id).is_none());
+    assert!(
+        matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Removed { id: removed, .. }) if removed == id
+        ),
+        "Removed event must still be emitted"
+    );
+    assert!(
+        !data_file.exists(),
+        "data files must be deleted even when persistence removal fails"
+    );
+    assert!(
+        !resume_path.exists(),
+        "resume file deletion is still attempted after torrent deletion failure"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn resume_torrent_restarts_failed_task_and_clears_error() {
+    let save_dir = temp_dir("resume_failed");
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+
+    // 无 tracker 的任务会很快进入 Failed。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = session.status(id) {
+                if status.state == TorrentState::Failed {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("torrent without trackers should fail quickly");
+    assert!(session.status(id).unwrap().error.is_some());
+    let before_generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+
+    // Failed 任务可被恢复：清空错误、置为 Queued 并启动新代际任务。
+    session.resume_torrent(id).unwrap();
+    let resumed = session.status(id).unwrap();
+    assert_eq!(resumed.state, TorrentState::Queued);
+    assert!(resumed.error.is_none());
+    let after_generation = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+    assert_ne!(after_generation, before_generation);
+    assert!(session.inner.tasks.lock().unwrap().contains_key(&id));
+
+    // 新任务确实再次执行并失败（重试生效）。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = session.status(id) {
+                if status.state == TorrentState::Failed && status.error.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restarted task should fail again without trackers");
+
+    // 其他状态（Completed）保持空操作：不产生新代际任务。
+    {
+        let mut statuses = session.inner.statuses.lock().unwrap();
+        let status = statuses.get_mut(&id).unwrap();
+        status.state = TorrentState::Completed;
+        status.error = None;
+    }
+    let generation_before_noop = *session.inner.generations.lock().unwrap().get(&id).unwrap();
+    session.resume_torrent(id).unwrap();
+    assert_eq!(session.status(id).unwrap().state, TorrentState::Completed);
+    assert_eq!(
+        *session.inner.generations.lock().unwrap().get(&id).unwrap(),
+        generation_before_noop
+    );
+
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
