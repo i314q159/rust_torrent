@@ -122,8 +122,18 @@ impl MetadataMessage {
             .and_then(|value| u32::try_from(value).ok())
             .ok_or(ExtError::Invalid("missing piece"))?;
         match msg_type {
-            0 => Ok(MetadataMessage::Request { piece }),
-            2 => Ok(MetadataMessage::Reject { piece }),
+            0 => {
+                if consumed != payload.len() {
+                    return Err(ExtError::Invalid("unexpected trailing data"));
+                }
+                Ok(MetadataMessage::Request { piece })
+            }
+            2 => {
+                if consumed != payload.len() {
+                    return Err(ExtError::Invalid("unexpected trailing data"));
+                }
+                Ok(MetadataMessage::Reject { piece })
+            }
             1 => {
                 let total_size = dict
                     .get(b"total_size".as_slice())
@@ -155,13 +165,24 @@ pub struct PexMessage {
 }
 
 impl PexMessage {
+    /// 编码 PEX 消息。M3 的 PEX 仅支持 IPv4 紧凑格式，IPv6 peer 不会被编码；
+    /// `added.f` 的长度与实际编码的 IPv4 `added` 条目数保持一致。
     pub fn encode(&self) -> Vec<u8> {
+        let added_v4: Vec<SocketAddr> = self
+            .added
+            .iter()
+            .filter(|peer| peer.is_ipv4())
+            .copied()
+            .collect();
         let mut dict = BTreeMap::new();
-        dict.insert(b"added".to_vec(), Value::Bytes(compact_peers(&self.added)));
-        dict.insert(b"dropped".to_vec(), Value::Bytes(compact_peers(&self.dropped)));
+        dict.insert(b"added".to_vec(), Value::Bytes(compact_peers(&added_v4)));
+        dict.insert(
+            b"dropped".to_vec(),
+            Value::Bytes(compact_peers(&self.dropped)),
+        );
         dict.insert(
             b"added.f".to_vec(),
-            Value::Bytes(vec![0u8; self.added.len()]),
+            Value::Bytes(vec![0u8; added_v4.len()]),
         );
         encode(&Value::Dict(dict))
     }
@@ -171,14 +192,29 @@ impl PexMessage {
         let dict = value
             .as_dict()
             .ok_or(ExtError::Invalid("pex message is not a dictionary"))?;
-        let added = match dict.get(b"added".as_slice()).and_then(Value::as_bytes) {
-            Some(bytes) => parse_compact(bytes)?,
+        let added = match dict.get(b"added".as_slice()) {
+            Some(value) => {
+                let bytes = value
+                    .as_bytes()
+                    .ok_or(ExtError::Invalid("added is not a byte string"))?;
+                parse_compact(bytes)?
+            }
             None => Vec::new(),
         };
-        let dropped = match dict.get(b"dropped".as_slice()).and_then(Value::as_bytes) {
-            Some(bytes) => parse_compact(bytes)?,
+        let dropped = match dict.get(b"dropped".as_slice()) {
+            Some(value) => {
+                let bytes = value
+                    .as_bytes()
+                    .ok_or(ExtError::Invalid("dropped is not a byte string"))?;
+                parse_compact(bytes)?
+            }
             None => Vec::new(),
         };
+        if let Some(value) = dict.get(b"added.f".as_slice()) {
+            if value.as_bytes().is_none() {
+                return Err(ExtError::Invalid("added.f is not a byte string"));
+            }
+        }
         Ok(Self { added, dropped })
     }
 }
@@ -287,5 +323,84 @@ mod tests {
             Err(ExtError::Invalid(_))
         ));
         assert!(matches!(PexMessage::decode(b"i1e"), Err(ExtError::Invalid(_))));
+    }
+
+    #[test]
+    fn metadata_request_and_reject_reject_trailing_data() {
+        let mut request = MetadataMessage::Request { piece: 0 }.encode();
+        request.extend_from_slice(b"x");
+        assert!(matches!(
+            MetadataMessage::decode(&request),
+            Err(ExtError::Invalid(_))
+        ));
+        let mut reject = MetadataMessage::Reject { piece: 3 }.encode();
+        reject.extend_from_slice(b"x");
+        assert!(matches!(
+            MetadataMessage::decode(&reject),
+            Err(ExtError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn pex_encode_counts_only_ipv4_added_in_flags() {
+        let message = PexMessage {
+            added: vec![
+                "127.0.0.1:6881".parse().unwrap(),
+                "[::1]:6881".parse().unwrap(),
+                "10.0.0.2:80".parse().unwrap(),
+            ],
+            dropped: vec![
+                "192.168.1.9:51413".parse().unwrap(),
+                "[2001:db8::1]:6881".parse().unwrap(),
+            ],
+        };
+        let encoded = message.encode();
+        let value = crate::bencode::decode(&encoded).unwrap();
+        let dict = value.as_dict().unwrap();
+        let added = dict
+            .get(b"added".as_slice())
+            .and_then(crate::bencode::Value::as_bytes)
+            .unwrap();
+        let added_f = dict
+            .get(b"added.f".as_slice())
+            .and_then(crate::bencode::Value::as_bytes)
+            .unwrap();
+        let dropped = dict
+            .get(b"dropped".as_slice())
+            .and_then(crate::bencode::Value::as_bytes)
+            .unwrap();
+        assert_eq!(added.len(), 12);
+        assert_eq!(added_f.len(), 2);
+        assert_eq!(dropped.len(), 6);
+
+        let decoded = PexMessage::decode(&encoded).unwrap();
+        assert_eq!(
+            decoded.added,
+            vec![
+                "127.0.0.1:6881".parse().unwrap(),
+                "10.0.0.2:80".parse().unwrap(),
+            ]
+        );
+        assert_eq!(
+            decoded.dropped,
+            vec!["192.168.1.9:51413".parse().unwrap()]
+        );
+    }
+
+    #[test]
+    fn pex_decode_rejects_wrong_field_types() {
+        assert!(matches!(
+            PexMessage::decode(b"d5:addedi1ee"),
+            Err(ExtError::Invalid(_))
+        ));
+        assert!(matches!(
+            PexMessage::decode(b"d7:droppedi1ee"),
+            Err(ExtError::Invalid(_))
+        ));
+        assert!(matches!(
+            PexMessage::decode(b"d5:added0:7:added.fi1ee"),
+            Err(ExtError::Invalid(_))
+        ));
+        assert_eq!(PexMessage::decode(b"de").unwrap(), PexMessage::default());
     }
 }
