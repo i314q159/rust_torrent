@@ -572,6 +572,7 @@ mod tests {
                 is_seed: false,
                 is_choked: false,
                 am_choking: true,
+                ..Default::default()
             }],
             pieces_owned: vec![true, false, true, true],
         }
@@ -595,6 +596,7 @@ mod tests {
             selected_length: 3072,
             selected_downloaded: 2560,
             save_path: PathBuf::from(r"C:\downloads"),
+            ..Default::default()
         }
     }
 
@@ -995,6 +997,7 @@ mod tests {
                 is_seed: index % 2 == 0,
                 is_choked: false,
                 am_choking: true,
+                ..Default::default()
             })
             .collect();
         large.trackers = (0..300)

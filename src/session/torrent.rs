@@ -97,6 +97,7 @@ fn publish_status(
         selected_length: progress.selected_length,
         selected_downloaded: progress.selected_downloaded,
         save_path: save_path.to_path_buf(),
+        ..Default::default()
     });
 }
 
@@ -1138,6 +1139,7 @@ impl Downloader<'_> {
                 is_seed: state.is_seed,
                 is_choked: state.choked,
                 am_choking: state.am_choking,
+                ..Default::default()
             })
             .collect();
         peer_details.sort_by_key(|peer| peer.addr);

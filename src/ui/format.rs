@@ -136,6 +136,7 @@ mod tests {
             selected_length,
             selected_downloaded,
             save_path: PathBuf::new(),
+            ..Default::default()
         }
     }
 

@@ -124,6 +124,7 @@ async fn client_drives_add_pause_resume_remove_and_details() {
         save_path: save_dir.path.clone(),
         file_priorities: vec![],
         start_paused: false,
+        ..Default::default()
     };
     let id1 = reply(client.add_torrent_file(first_path, options.clone()).unwrap())
         .await
@@ -345,6 +346,7 @@ async fn client_adds_torrent_from_http_url_and_rejects_invalid_responses() {
         save_path: save_dir.path.clone(),
         file_priorities: vec![],
         start_paused: false,
+        ..Default::default()
     };
 
     let id = reply(

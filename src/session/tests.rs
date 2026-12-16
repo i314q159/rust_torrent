@@ -658,6 +658,7 @@ fn add_torrent_with_options_validates_and_honors_start_paused() {
                 save_path: save_dir.clone(),
                 file_priorities: vec![crate::picker::FilePriority::Normal; 2],
                 start_paused: false,
+                ..Default::default()
             },
         ),
         Err(SessionError::InvalidOptions(_))
@@ -670,6 +671,7 @@ fn add_torrent_with_options_validates_and_honors_start_paused() {
                 save_path: save_dir.clone(),
                 file_priorities: vec![crate::picker::FilePriority::Skip],
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -720,6 +722,7 @@ fn save_progress_if_current_skips_stale_or_removed_generation() {
                 save_path: save_dir.clone(),
                 file_priorities: vec![crate::picker::FilePriority::Normal],
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -944,6 +947,7 @@ async fn duplicate_failed_status_writes_emit_single_error_event() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -996,6 +1000,7 @@ async fn completed_event_only_emitted_on_downloading_to_completed() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1063,6 +1068,7 @@ fn status_and_snapshot_overlay_latest_sampled_rates() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1285,6 +1291,7 @@ async fn client_add_magnet_honors_options_and_leaves_paused_task_idle() {
         save_path: PathBuf::from("unused-save-dir"),
         file_priorities: Vec::new(),
         start_paused: true,
+        ..Default::default()
     };
 
     // 磁力尚无元数据：非空文件优先级被拒绝且不创建任务。
@@ -1409,6 +1416,7 @@ async fn add_magnet_with_options_rejects_priorities_and_honors_start_paused() {
                 save_path: save_dir.clone(),
                 file_priorities: vec![crate::picker::FilePriority::Normal],
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1422,6 +1430,7 @@ async fn add_magnet_with_options_rejects_priorities_and_honors_start_paused() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1474,6 +1483,7 @@ fn set_metadata_is_gated_by_task_generation() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1580,6 +1590,7 @@ fn add_torrent_with_options_rejects_duplicates_and_keeps_single_entry() {
         save_path: save_dir.clone(),
         file_priorities: Vec::new(),
         start_paused: true,
+        ..Default::default()
     };
     let first = session
         .add_torrent_with_options(meta.clone(), options.clone())
@@ -1612,6 +1623,7 @@ fn add_torrent_with_options_rejects_duplicates_and_keeps_single_entry() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1629,6 +1641,7 @@ fn add_torrent_with_options_rejects_duplicates_and_keeps_single_entry() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1684,6 +1697,7 @@ fn add_torrent_with_options_rejects_duplicates_and_keeps_single_entry() {
                 save_path: blocked_file,
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1712,6 +1726,7 @@ fn concurrent_add_torrent_with_options_yields_one_success_and_one_duplicate() {
             save_path: save_dir.clone(),
             file_priorities: Vec::new(),
             start_paused: true,
+            ..Default::default()
         };
         let barrier = std::sync::Barrier::new(2);
         let results: Vec<Result<TorrentId, SessionError>> = std::thread::scope(|scope| {
@@ -1802,6 +1817,7 @@ async fn set_file_priorities_save_failure_restores_live_task() {
                 save_path: paused_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1839,6 +1855,7 @@ fn remove_torrent_deletes_files_even_when_persistence_removal_fails() {
                 save_path: save_dir.clone(),
                 file_priorities: Vec::new(),
                 start_paused: true,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -250,6 +250,7 @@ async fn details_reflect_skipped_file_with_selected_metrics() {
                 save_path: dir.path.clone(),
                 file_priorities: vec![Normal, Skip, Normal],
                 start_paused: false,
+                ..Default::default()
             },
         )
         .unwrap();

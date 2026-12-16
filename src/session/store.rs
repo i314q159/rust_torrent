@@ -1,12 +1,13 @@
 //! 配置与任务持久化：config.toml、torrents/<infohash>.torrent 与 .resume.json。
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::SessionConfig;
+use super::{EncryptionPolicy, SessionConfig, portmap, proxy};
 use crate::metainfo::{InfoHash, TorrentMeta};
 use crate::storage::StorageError;
 
@@ -31,6 +32,9 @@ pub enum StoreError {
 }
 
 /// 持久化到 config.toml 的字段（0 表示不限制）。
+///
+/// 所有 M5 新增字段均带 `#[serde(default)]`，旧版 config.toml 缺少这些键时
+/// 按 [`SessionConfig::default`] 的值加载，保证向后兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct StoredConfig {
@@ -46,6 +50,39 @@ struct StoredConfig {
     minimize_to_tray: bool,
     close_to_tray: bool,
     start_minimized: bool,
+    /// MSE/PE 加密策略（默认 `allowed`）。
+    #[serde(default)]
+    encryption_policy: EncryptionPolicy,
+    /// uTP 开关（默认 true）。
+    #[serde(default)]
+    utp_enabled: bool,
+    /// 仅 uTP（默认 false）。
+    #[serde(default)]
+    utp_only: bool,
+    /// LSD 开关（默认 true）。
+    #[serde(default)]
+    lsd_enabled: bool,
+    /// web seed 开关（默认 true）。
+    #[serde(default)]
+    web_seeds_enabled: bool,
+    /// 允许 web seed 访问私有地址（默认 false）。
+    #[serde(default)]
+    web_seed_allow_private: bool,
+    /// IP 过滤开关（默认 false）。
+    #[serde(default)]
+    ip_filter_enabled: bool,
+    /// ipfilter.dat 路径（默认 None）。
+    #[serde(default)]
+    ip_filter_path: Option<PathBuf>,
+    /// 代理配置（默认直连）。
+    #[serde(default)]
+    proxy: proxy::ProxyConfig,
+    /// 端口映射模式（默认 disabled）。
+    #[serde(default)]
+    port_mapping: portmap::PortMappingMode,
+    /// DHT 引导节点（默认空）。
+    #[serde(default)]
+    dht_bootstrap: Vec<SocketAddr>,
 }
 
 impl Default for StoredConfig {
@@ -69,6 +106,17 @@ impl StoredConfig {
             minimize_to_tray: config.minimize_to_tray,
             close_to_tray: config.close_to_tray,
             start_minimized: config.start_minimized,
+            encryption_policy: config.encryption_policy,
+            utp_enabled: config.utp_enabled,
+            utp_only: config.utp_only,
+            lsd_enabled: config.lsd_enabled,
+            web_seeds_enabled: config.web_seeds_enabled,
+            web_seed_allow_private: config.web_seed_allow_private,
+            ip_filter_enabled: config.ip_filter_enabled,
+            ip_filter_path: config.ip_filter_path.clone(),
+            proxy: config.proxy.clone(),
+            port_mapping: config.port_mapping,
+            dht_bootstrap: config.dht_bootstrap.clone(),
         }
     }
 
@@ -94,6 +142,17 @@ impl StoredConfig {
             minimize_to_tray: self.minimize_to_tray,
             close_to_tray: self.close_to_tray,
             start_minimized: self.start_minimized,
+            encryption_policy: self.encryption_policy,
+            utp_enabled: self.utp_enabled,
+            utp_only: self.utp_only,
+            lsd_enabled: self.lsd_enabled,
+            web_seeds_enabled: self.web_seeds_enabled,
+            web_seed_allow_private: self.web_seed_allow_private,
+            ip_filter_enabled: self.ip_filter_enabled,
+            ip_filter_path: self.ip_filter_path.clone(),
+            proxy: self.proxy.clone(),
+            port_mapping: self.port_mapping,
+            dht_bootstrap: self.dht_bootstrap.clone(),
         }
     }
 }
@@ -723,6 +782,7 @@ mod tests {
             minimize_to_tray: false,
             close_to_tray: true,
             start_minimized: true,
+            ..SessionConfig::default()
         };
         store.save_config(&config).unwrap();
         assert_eq!(store.load_config().unwrap(), Some(config));

@@ -71,6 +71,7 @@ async fn max_connections_one_caps_peers_and_still_completes_download() {
                 save_path: dir.path.clone(),
                 file_priorities: Vec::new(),
                 start_paused: false,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -22,10 +22,15 @@ pub use client::{
     TorrentInspection, fetch_torrent_url, inspect_torrent_bytes, parse_add_source,
 };
 pub use details::{
-    FileDetails, PeerDetails, SessionEvent, TorrentDetails, TrackerDetails, compute_rate,
+    FileDetails, PeerDetails, PeerSource, SessionEvent, TorrentDetails, TrackerDetails, Transport,
+    compute_rate,
 };
+// M5 Task 12/13 接缝：把私有子模块中的配置类型再导出到 session 根，供 UI 与后续任务命名。
+pub use portmap::{MappingResult, PortMappingMode};
+pub use proxy::{ProxyConfig, ProxyKind};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +55,23 @@ pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
 /// 每任务默认最大连接数（硬上限 200）。
 pub const DEFAULT_MAX_CONNECTIONS: usize = 50;
 
+/// MSE/PE 协议加密策略（M5 Task 4 接入实际握手；此处仅为配置接缝）。
+///
+/// - [`EncryptionPolicy::Disabled`]：只允许明文；
+/// - [`EncryptionPolicy::Allowed`]：优先加密，对端不支持时回退明文（默认）；
+/// - [`EncryptionPolicy::Forced`]：强制加密，不接受明文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncryptionPolicy {
+    /// 禁用加密，仅明文。
+    Disabled,
+    /// 允许加密，失败可回退明文（默认）。
+    #[default]
+    Allowed,
+    /// 强制加密。
+    Forced,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     pub listen_port: u16,
@@ -64,6 +86,28 @@ pub struct SessionConfig {
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub start_minimized: bool,
+    /// MSE/PE 加密策略（默认允许）。
+    pub encryption_policy: EncryptionPolicy,
+    /// 是否启用 uTP（BEP 29，默认启用）。
+    pub utp_enabled: bool,
+    /// 是否仅使用 uTP（默认 false，即 uTP 不可用时回退 TCP）。
+    pub utp_only: bool,
+    /// 是否启用 LSD 本地发现（BEP 14，默认启用）。
+    pub lsd_enabled: bool,
+    /// 是否启用 web seed（BEP 19/17，默认启用）。
+    pub web_seeds_enabled: bool,
+    /// 是否允许 web seed 访问私有地址（SSRF 防护，默认拒绝）。
+    pub web_seed_allow_private: bool,
+    /// 是否启用 IP 过滤（默认关闭；Task 11 接入）。
+    pub ip_filter_enabled: bool,
+    /// ipfilter.dat 路径（默认 None）。
+    pub ip_filter_path: Option<PathBuf>,
+    /// 代理配置（默认直连 [`ProxyKind::None`]；Task 12 接入）。
+    pub proxy: proxy::ProxyConfig,
+    /// 端口映射模式（默认 [`PortMappingMode::Disabled`]；Task 13 接入）。
+    pub port_mapping: portmap::PortMappingMode,
+    /// DHT 引导节点列表（默认空 = 使用内置公共引导节点；测试可注入本地节点）。
+    pub dht_bootstrap: Vec<SocketAddr>,
 }
 
 impl Default for SessionConfig {
@@ -81,16 +125,29 @@ impl Default for SessionConfig {
             minimize_to_tray: true,
             close_to_tray: false,
             start_minimized: false,
+            encryption_policy: EncryptionPolicy::Allowed,
+            utp_enabled: true,
+            utp_only: false,
+            lsd_enabled: true,
+            web_seeds_enabled: true,
+            web_seed_allow_private: false,
+            ip_filter_enabled: false,
+            ip_filter_path: None,
+            proxy: proxy::ProxyConfig::default(),
+            port_mapping: portmap::PortMappingMode::Disabled,
+            dht_bootstrap: Vec::new(),
         }
     }
 }
 
 /// 添加任务时的选项：保存目录、文件优先级（空表示全 Normal）与是否暂停启动。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddTorrentOptions {
     pub save_path: PathBuf,
     pub file_priorities: Vec<FilePriority>,
     pub start_paused: bool,
+    /// 是否以 super seeding（BEP 16）模式启动（默认 false；Task 10 接入行为）。
+    pub super_seeding: bool,
 }
 
 impl AddTorrentOptions {
@@ -99,15 +156,18 @@ impl AddTorrentOptions {
             save_path: save_path.into(),
             file_priorities: Vec::new(),
             start_paused: false,
+            super_seeding: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TorrentId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TorrentState {
+    /// 排队等待下载槽位（默认初始状态）。
+    #[default]
     Queued,
     Downloading,
     Completed,
@@ -115,7 +175,7 @@ pub enum TorrentState {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TorrentStatus {
     pub id: TorrentId,
     pub state: TorrentState,
@@ -133,11 +193,19 @@ pub struct TorrentStatus {
     pub selected_length: u64,
     pub selected_downloaded: u64,
     pub save_path: PathBuf,
+    /// BitTorrent v2（BEP 52）info hash 的 hex 表示；v1 任务为 `None`（Task 9 填充）。
+    pub info_hash_v2: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionSnapshot {
     pub torrents: Vec<TorrentStatus>,
+    /// 当前 DHT 路由表节点数（未启用/未启动时为 0；Task 2 填充）。
+    pub dht_nodes: usize,
+    /// DHT 状态描述（未启用或启动失败原因；`None` 表示无状态信息；Task 2 填充）。
+    pub dht_status: Option<String>,
+    /// 端口映射结果（NAT-PMP/UPnP；Task 13 填充）。
+    pub port_mappings: Vec<portmap::MappingResult>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -324,6 +392,18 @@ impl SessionInner {
             0 => DEFAULT_LISTEN_PORT,
             port => port,
         }
+    }
+
+    /// IP 过滤统一入口：出站拨号（tracker/DHT/PEX/LSD 提供的地址）、入站 accept
+    /// 与 DHT 查询目标都必须经过这里。
+    ///
+    /// M5 Task 11 接入 `ipfilter::IpFilter` 前的占位实现：当前恒返回 `true`（放行），
+    /// 不改变任何既有连接行为；Task 11 将在此读取 `config.ip_filter_enabled`
+    /// 与热重载后的过滤表并返回 `allows(addr)`。
+    #[allow(dead_code)]
+    pub(super) fn peer_allowed(&self, addr: std::net::IpAddr) -> bool {
+        let _ = addr;
+        true
     }
 
     /// 启动入站监听（Session 构造时在 tokio 上下文中调用）。
@@ -648,7 +728,10 @@ impl SessionInner {
             .map(|statuses| statuses.values().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         let Ok(mut tracker) = self.rate_tracker.lock() else {
-            return SessionSnapshot { torrents };
+            return SessionSnapshot {
+                torrents,
+                ..Default::default()
+            };
         };
         for status in &mut torrents {
             match tracker.get_mut(&status.id) {
@@ -685,7 +768,10 @@ impl SessionInner {
         }
         let alive: HashSet<TorrentId> = torrents.iter().map(|status| status.id).collect();
         tracker.retain(|id, _| alive.contains(id));
-        SessionSnapshot { torrents }
+        SessionSnapshot {
+            torrents,
+            ..Default::default()
+        }
     }
 
     /// 启动 250 ms 快照发布任务（需要 tokio runtime；已运行时为空操作）。
@@ -813,6 +899,7 @@ impl Session {
                 save_path,
                 file_priorities: priorities,
                 start_paused: false,
+                ..Default::default()
             };
             if let Err(err) = session.add_torrent_with_options(meta, options) {
                 session.record_load_error(format!(
@@ -1027,6 +1114,7 @@ impl Session {
             selected_length,
             selected_downloaded: 0,
             save_path: options.save_path,
+            ..Default::default()
         });
         self.ensure_publisher();
         self.inner.emit_event(SessionEvent::TorrentAdded {
@@ -1140,6 +1228,7 @@ impl Session {
             selected_length: 0,
             selected_downloaded: 0,
             save_path,
+            ..Default::default()
         });
         self.ensure_publisher();
         self.inner.emit_event(SessionEvent::TorrentAdded { id, name });
@@ -1625,7 +1714,10 @@ impl Session {
                 }
             }
         }
-        SessionSnapshot { torrents }
+        SessionSnapshot {
+            torrents,
+            ..Default::default()
+        }
     }
 
     /// 订阅快照发布（250 ms 周期）；若当前处于 tokio runtime 且 publisher 尚未运行则启动它。

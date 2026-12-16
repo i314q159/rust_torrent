@@ -293,6 +293,7 @@ mod tests {
             selected_length: 1024 * 1024,
             selected_downloaded: 512 * 1024,
             save_path: PathBuf::from(r"C:\downloads"),
+            ..Default::default()
         }
     }
 

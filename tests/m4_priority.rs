@@ -54,6 +54,7 @@ async fn skipped_file_is_not_downloaded_and_absent() {
                 save_path: dir.path.clone(),
                 file_priorities: vec![Normal, Skip, Normal],
                 start_paused: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -126,6 +127,7 @@ async fn high_priority_file_is_requested_before_low_priority() {
                 save_path: dir.path.clone(),
                 file_priorities: vec![Low, High],
                 start_paused: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -213,6 +215,7 @@ async fn set_file_priorities_persists_and_applies_on_restart() {
                 save_path: save_dir.path.clone(),
                 file_priorities: Vec::new(),
                 start_paused: false,
+                ..Default::default()
             },
         )
         .unwrap();

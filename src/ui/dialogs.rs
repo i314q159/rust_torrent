@@ -416,6 +416,7 @@ pub fn build_add_request(state: &AddDialogState) -> Result<AddRequest, String> {
         save_path: PathBuf::from(save_text),
         file_priorities,
         start_paused: !state.start_now,
+        ..Default::default()
     };
     if let Some(path) = state.inspected_file().cloned() {
         let priorities = priorities_from_checks(&state.file_checks);
@@ -1346,6 +1347,7 @@ mod tests {
             minimize_to_tray: false,
             close_to_tray: true,
             start_minimized: true,
+            ..SessionConfig::default()
         }
     }
 
@@ -1706,6 +1708,7 @@ mod tests {
                 save_path: PathBuf::from(r"C:\downloads\out"),
                 file_priorities: vec![FilePriority::Skip, FilePriority::Normal],
                 start_paused: true,
+                ..Default::default()
             }
         );
 

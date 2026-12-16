@@ -202,6 +202,7 @@ async fn m4_acceptance_flow_through_client() {
                     save_path: save_dir.path.clone(),
                     file_priorities: vec![],
                     start_paused: false,
+                    ..Default::default()
                 },
             )
             .expect("enqueue add_torrent_file"),
@@ -314,6 +315,7 @@ async fn m4_acceptance_flow_through_client() {
         minimize_to_tray: false,
         close_to_tray: true,
         start_minimized: true,
+        ..SessionConfig::default()
     };
     let applied = reply(
         client

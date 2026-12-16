@@ -82,7 +82,10 @@ const MAX_XML_FIELD_BYTES: usize = 8192;
 // ---------- 公开类型 ----------
 
 /// 端口映射模式（`SessionConfig.port_mapping` 的取值，默认 [`Self::Disabled`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum PortMappingMode {
     /// 不做任何端口映射。
     #[default]

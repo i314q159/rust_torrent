@@ -163,6 +163,7 @@ async fn apply_config_clamps_and_persists() {
             minimize_to_tray: false,
             close_to_tray: true,
             start_minimized: true,
+            ..SessionConfig::default()
         })
         .unwrap();
     assert_eq!(applied.listen_port, DEFAULT_LISTEN_PORT);

@@ -1140,6 +1140,7 @@ mod tests {
                 is_seed: false,
                 is_choked: false,
                 am_choking: true,
+                ..Default::default()
             }],
             pieces_owned: vec![true, false, true, true],
         }
@@ -1245,6 +1246,7 @@ mod tests {
             selected_length: 1024,
             selected_downloaded: 0,
             save_path: std::path::PathBuf::new(),
+            ..Default::default()
         }
     }
 
@@ -1252,7 +1254,10 @@ mod tests {
         let session = Session::new(SessionConfig::default());
         let client = SessionClient::spawn(session);
         let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
-        app.replace_snapshot_for_test(SessionSnapshot { torrents });
+        app.replace_snapshot_for_test(SessionSnapshot {
+            torrents,
+            ..Default::default()
+        });
         app
     }
 
@@ -1296,6 +1301,7 @@ mod tests {
             selected_length,
             selected_downloaded: selected_downloaded.min(selected_length),
             save_path: std::path::PathBuf::from(r"C:\downloads"),
+            ..Default::default()
         }
     }
 
@@ -1349,7 +1355,10 @@ mod tests {
         // replace_snapshot_for_test 会置测试专用 freeze 标志，后台发布器后续 tick 不会覆盖注入的快照。
         let torrents: Vec<TorrentStatus> = (0..2000).map(make_torrent).collect();
         let ids: Vec<TorrentId> = torrents.iter().map(|status| status.id).collect();
-        app.replace_snapshot_for_test(SessionSnapshot { torrents });
+        app.replace_snapshot_for_test(SessionSnapshot {
+            torrents,
+            ..Default::default()
+        });
         assert_eq!(app.snapshot.torrents.len(), 2000);
 
         let ctx = egui::Context::default();
@@ -1690,6 +1699,7 @@ mod tests {
                 status(1, TorrentState::Completed, "moving"),
                 status(2, TorrentState::Downloading, "staying"),
             ],
+            ..Default::default()
         }));
         assert_eq!(
             app.selection.iter().copied().collect::<Vec<_>>(),
@@ -1702,6 +1712,7 @@ mod tests {
         // 快照中移除任务同样裁剪选择集与焦点。
         app.apply_snapshot(Arc::new(SessionSnapshot {
             torrents: vec![status(1, TorrentState::Completed, "moving")],
+            ..Default::default()
         }));
         assert!(app.selection.is_empty());
         assert_eq!(app.selection.anchor(), None);
@@ -1715,6 +1726,7 @@ mod tests {
                 status(1, TorrentState::Completed, "moving"),
                 status(3, TorrentState::Failed, "broken"),
             ],
+            ..Default::default()
         }));
         assert_eq!(
             app.selection.iter().copied().collect::<Vec<_>>(),

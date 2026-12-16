@@ -39,6 +39,34 @@ pub struct TrackerDetails {
     pub message: String,
 }
 
+/// peer 传输层类型（M5 Task 5 接入 uTP；此处仅为详情接缝）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transport {
+    /// 传统 TCP 传输（默认）。
+    #[default]
+    Tcp,
+    /// uTP（BEP 29）传输。
+    Utp,
+}
+
+/// peer 来源（M5 Task 2/6/11 等接入；此处仅为详情接缝）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeerSource {
+    /// tracker 通告（默认）。
+    #[default]
+    Tracker,
+    /// DHT 发现。
+    Dht,
+    /// PEX 对等交换。
+    Pex,
+    /// LSD 本地发现（BEP 14）。
+    Lsd,
+    /// 入站连接。
+    Inbound,
+    /// web seed（BEP 19/17）。
+    WebSeed,
+}
+
 /// 单个已连接 peer 的详情。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerDetails {
@@ -48,6 +76,30 @@ pub struct PeerDetails {
     pub is_seed: bool,
     pub is_choked: bool,
     pub am_choking: bool,
+    /// peer 来源（默认 [`PeerSource::Tracker`]；后续任务填充）。
+    pub source: PeerSource,
+    /// 传输层（默认 [`Transport::Tcp`]；Task 5 填充 uTP）。
+    pub transport: Transport,
+    /// 是否经过 MSE/PE 加密（默认 false；Task 4 填充）。
+    pub encrypted: bool,
+}
+
+impl Default for PeerDetails {
+    /// 零值语义：地址 `0.0.0.0:0`、计数为 0、布尔为 false，
+    /// 来源/传输取各自枚举默认值（Tracker/Tcp）。
+    fn default() -> Self {
+        Self {
+            addr: SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+            pieces_have: 0,
+            total_pieces: 0,
+            is_seed: false,
+            is_choked: false,
+            am_choking: false,
+            source: PeerSource::default(),
+            transport: Transport::default(),
+            encrypted: false,
+        }
+    }
 }
 
 /// 会话事件（状态跃迁时广播）。

@@ -346,11 +346,15 @@ mod tests {
             selected_length: 1000,
             selected_downloaded: 0,
             save_path: PathBuf::new(),
+            ..Default::default()
         }
     }
 
     fn snapshot(statuses: Vec<TorrentStatus>) -> SessionSnapshot {
-        SessionSnapshot { torrents: statuses }
+        SessionSnapshot {
+            torrents: statuses,
+            ..Default::default()
+        }
     }
 
     fn ids(rows: &[&TorrentStatus]) -> Vec<u64> {
