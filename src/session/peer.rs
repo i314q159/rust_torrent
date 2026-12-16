@@ -1,21 +1,29 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::picker::BlockId;
 use crate::wire::ext::MAX_EXTENDED_PAYLOAD;
-use crate::wire::{Handshake, MAX_MESSAGE_LEN, Message};
+use crate::wire::{Handshake, HandshakeFlags, MAX_MESSAGE_LEN, Message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_QUEUE: usize = 64;
+
+/// 握手角色：主动拨号方（Initiator）或入站接受方（Acceptor）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandshakeRole {
+    /// 主动连接：先写本端握手，再读对端握手。
+    Initiator,
+    /// 接受连接：先读对端握手并校验，再写本端握手。
+    Acceptor,
+}
 
 /// 编排器发给 peer writer 的命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +36,18 @@ pub(super) enum PeerCommand {
     Bitfield(Vec<u8>),
     Piece { index: u32, begin: u32, data: Vec<u8> },
     Extended { id: u8, payload: Vec<u8> },
+    // BEP 6 fast extension（仅在双方协商一致时发送/接受）。
+    // Task 1 仅落地协议地基与接收解析，主动调度在后续任务接入，故这些命令暂未构造。
+    #[allow(dead_code)]
+    AllowedFast(u32),
+    #[allow(dead_code)]
+    Suggest(u32),
+    #[allow(dead_code)]
+    Reject { index: u32, begin: u32, length: u32 },
+    #[allow(dead_code)]
+    HaveAll,
+    #[allow(dead_code)]
+    HaveNone,
 }
 
 /// peer 任务上报给 torrent 编排器的事件。
@@ -43,6 +63,29 @@ pub(super) enum PeerEvent {
     Block { peer: u64, block: BlockId, data: Vec<u8> },
     Disconnected { peer: u64, reason: String },
     Extended { peer: u64, id: u8, payload: Vec<u8> },
+    // BEP 6 fast extension 事件。
+    HaveAll { peer: u64 },
+    HaveNone { peer: u64 },
+    // 以下事件在 Task 1 仅接收/记录，payload 字段待后续 fast 调度任务读取。
+    Suggest {
+        peer: u64,
+        #[allow(dead_code)]
+        piece: u32,
+    },
+    AllowedFast {
+        peer: u64,
+        #[allow(dead_code)]
+        piece: u32,
+    },
+    Rejected {
+        peer: u64,
+        #[allow(dead_code)]
+        index: u32,
+        #[allow(dead_code)]
+        begin: u32,
+        #[allow(dead_code)]
+        length: u32,
+    },
 }
 
 impl PeerEvent {
@@ -58,7 +101,12 @@ impl PeerEvent {
             | PeerEvent::Request { peer, .. }
             | PeerEvent::Block { peer, .. }
             | PeerEvent::Disconnected { peer, .. }
-            | PeerEvent::Extended { peer, .. } => *peer,
+            | PeerEvent::Extended { peer, .. }
+            | PeerEvent::HaveAll { peer }
+            | PeerEvent::HaveNone { peer }
+            | PeerEvent::Suggest { peer, .. }
+            | PeerEvent::AllowedFast { peer, .. }
+            | PeerEvent::Rejected { peer, .. } => *peer,
         }
     }
 }
@@ -73,6 +121,57 @@ pub(super) struct PeerHandle {
     pub(super) task: JoinHandle<()>,
 }
 
+/// 用任意异步字节流（TCP、MSE 包装流、uTP 流、代理流等）启动一个 peer 任务。
+///
+/// `role` 决定握手顺序；`expected_info_hash` 用于校验对端握手；`our_flags` 是本端在
+/// 保留位中宣告的能力（BEP 5/6/10）。握手完成后进入共用帧循环。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_peer_stream<S>(
+    peer: u64,
+    remote: SocketAddr,
+    stream: S,
+    role: HandshakeRole,
+    expected_info_hash: [u8; 20],
+    our_peer_id: [u8; 20],
+    our_flags: HandshakeFlags,
+    piece_count: u32,
+    events_tx: mpsc::Sender<PeerEvent>,
+) -> PeerHandle
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PeerCommand>(WRITE_QUEUE);
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<PeerCommand>();
+    let task = tokio::spawn(async move {
+        let reason = run_peer_stream(
+            peer,
+            remote,
+            stream,
+            role,
+            expected_info_hash,
+            our_peer_id,
+            our_flags,
+            piece_count,
+            events_tx.clone(),
+            cmd_rx,
+            ctrl_rx,
+        )
+        .await;
+        let _ = events_tx
+            .send(PeerEvent::Disconnected { peer, reason })
+            .await;
+    });
+    PeerHandle {
+        cmd_tx,
+        ctrl_tx,
+        task,
+    }
+}
+
+/// 保留的 TCP 拨号 + Initiator 薄封装：拨号成功后交给共用的 [`run_peer_stream`] 逻辑。
+///
+/// 生产出站连接统一通过本函数（或直接 [`spawn_peer_stream`]）以 `with_flags` 宣告能力，
+/// 不再发送全 0 保留位握手。
 pub(super) fn spawn_peer(
     peer: u64,
     addr: SocketAddr,
@@ -84,11 +183,36 @@ pub(super) fn spawn_peer(
     let (cmd_tx, cmd_rx) = mpsc::channel::<PeerCommand>(WRITE_QUEUE);
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<PeerCommand>();
     let task = tokio::spawn(async move {
-        let reason = run_peer(
+        let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                let _ = events_tx
+                    .send(PeerEvent::Disconnected {
+                        peer,
+                        reason: format!("connect failed: {err}"),
+                    })
+                    .await;
+                return;
+            }
+            Err(_) => {
+                let _ = events_tx
+                    .send(PeerEvent::Disconnected {
+                        peer,
+                        reason: "connect timed out".to_owned(),
+                    })
+                    .await;
+                return;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let reason = run_peer_stream(
             peer,
             addr,
+            stream,
+            HandshakeRole::Initiator,
             info_hash,
             our_peer_id,
+            HandshakeFlags::all(),
             piece_count,
             events_tx.clone(),
             cmd_rx,
@@ -99,50 +223,77 @@ pub(super) fn spawn_peer(
             .send(PeerEvent::Disconnected { peer, reason })
             .await;
     });
-    PeerHandle { cmd_tx, ctrl_tx, task }
+    PeerHandle {
+        cmd_tx,
+        ctrl_tx,
+        task,
+    }
 }
 
-async fn run_peer(
+#[allow(clippy::too_many_arguments)]
+async fn run_peer_stream<S>(
     peer: u64,
-    addr: SocketAddr,
-    info_hash: [u8; 20],
+    remote_addr: SocketAddr,
+    mut stream: S,
+    role: HandshakeRole,
+    expected_info_hash: [u8; 20],
     our_peer_id: [u8; 20],
+    our_flags: HandshakeFlags,
     piece_count: u32,
     events_tx: mpsc::Sender<PeerEvent>,
     mut cmd_rx: mpsc::Receiver<PeerCommand>,
     mut ctrl_rx: mpsc::UnboundedReceiver<PeerCommand>,
-) -> String {
-    let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => return format!("connect failed: {err}"),
-        Err(_) => return "connect timed out".to_owned(),
-    };
-    let _ = stream.set_nodelay(true);
+) -> String
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let our_handshake =
+        Handshake::with_flags(expected_info_hash, our_peer_id, our_flags).encode();
 
-    let our_handshake = Handshake::new(info_hash, our_peer_id).encode();
-    match timeout(HANDSHAKE_TIMEOUT, stream.write_all(&our_handshake)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return format!("handshake write failed: {err}"),
-        Err(_) => return "handshake write timed out".to_owned(),
-    }
-    let mut remote_handshake = [0u8; 68];
-    match timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut remote_handshake)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => return format!("handshake read failed: {err}"),
-        Err(_) => return "handshake read timed out".to_owned(),
-    }
+    // 握手顺序按角色区分：Initiator 先写后读；Acceptor 先读（校验 info hash）后写。
+    let remote_handshake = match role {
+        HandshakeRole::Initiator => {
+            if let Err(reason) = write_handshake(&mut stream, &our_handshake).await {
+                return reason;
+            }
+            match read_handshake(&mut stream).await {
+                Ok(bytes) => bytes,
+                Err(reason) => return reason,
+            }
+        }
+        HandshakeRole::Acceptor => {
+            let bytes = match read_handshake(&mut stream).await {
+                Ok(bytes) => bytes,
+                Err(reason) => return reason,
+            };
+            // 入站：先校验 info hash，不匹配则不写本端握手直接关闭。
+            match Handshake::decode(&bytes) {
+                Ok(handshake) if handshake.info_hash == expected_info_hash => {}
+                Ok(_) => return format!("info hash mismatch from {remote_addr}"),
+                Err(err) => return format!("invalid handshake: {err}"),
+            }
+            if let Err(reason) = write_handshake(&mut stream, &our_handshake).await {
+                return reason;
+            }
+            bytes
+        }
+    };
+
     let remote = match Handshake::decode(&remote_handshake) {
         Ok(handshake) => handshake,
         Err(err) => return format!("invalid handshake: {err}"),
     };
-    if remote.info_hash != info_hash {
-        return "info hash mismatch".to_owned();
+    if remote.info_hash != expected_info_hash {
+        return format!("info hash mismatch from {remote_addr}");
     }
     if remote.peer_id == our_peer_id {
         return "connected to self".to_owned();
     }
 
-    let (mut reader, mut writer) = stream.into_split();
+    // BEP 6 fast extension 仅在双方保留位都置位时协商成功。
+    let fast_negotiated = our_flags.fast && remote.supports_fast();
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let writer_task = tokio::spawn(async move {
         let mut ctrl_open = true;
         let mut cmd_open = true;
@@ -179,6 +330,19 @@ async fn run_peer(
                 PeerCommand::Bitfield(bytes) => Message::Bitfield(bytes),
                 PeerCommand::Piece { index, begin, data } => Message::Piece { index, begin, data },
                 PeerCommand::Extended { id, payload } => Message::Extended { id, payload },
+                PeerCommand::AllowedFast(piece) => Message::AllowedFast(piece),
+                PeerCommand::Suggest(piece) => Message::Suggest(piece),
+                PeerCommand::Reject {
+                    index,
+                    begin,
+                    length,
+                } => Message::Reject {
+                    index,
+                    begin,
+                    length,
+                },
+                PeerCommand::HaveAll => Message::HaveAll,
+                PeerCommand::HaveNone => Message::HaveNone,
             };
             if writer.write_all(&message.encode()).await.is_err() {
                 break;
@@ -186,13 +350,24 @@ async fn run_peer(
         }
     });
 
+    // 握手后状态消息（Bitfield/HaveAll/HaveNone）的唯一性与顺序校验。
+    let mut state_message: Option<StateKind> = None;
+    let mut data_seen = false;
     let reason = loop {
         match timeout(READ_IDLE_TIMEOUT, read_frame(&mut reader)).await {
             Ok(Ok(None)) => break "connection closed".to_owned(),
             Ok(Err(err)) => break err,
             Ok(Ok(Some(message))) => {
-                if let Err(reason) =
-                    handle_message(peer, piece_count, message, &events_tx).await
+                if let Err(reason) = handle_message(
+                    peer,
+                    piece_count,
+                    message,
+                    fast_negotiated,
+                    &mut state_message,
+                    &mut data_seen,
+                    &events_tx,
+                )
+                .await
                 {
                     break reason;
                 }
@@ -204,7 +379,27 @@ async fn run_peer(
     reason
 }
 
-async fn read_frame(reader: &mut OwnedReadHalf) -> Result<Option<Message>, String> {
+async fn write_handshake<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    handshake: &[u8; 68],
+) -> Result<(), String> {
+    match timeout(HANDSHAKE_TIMEOUT, stream.write_all(handshake)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("handshake write failed: {err}")),
+        Err(_) => Err("handshake write timed out".to_owned()),
+    }
+}
+
+async fn read_handshake<S: AsyncRead + Unpin>(stream: &mut S) -> Result<[u8; 68], String> {
+    let mut buf = [0u8; 68];
+    match timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut buf)).await {
+        Ok(Ok(_)) => Ok(buf),
+        Ok(Err(err)) => Err(format!("handshake read failed: {err}")),
+        Err(_) => Err("handshake read timed out".to_owned()),
+    }
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Message>, String> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -238,24 +433,119 @@ async fn send_event(
         .map_err(|_| "event channel closed".to_owned())
 }
 
+/// 握手后首个状态消息的种类（Bitfield / HaveAll / HaveNone 三选一）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateKind {
+    Bitfield,
+    HaveAll,
+    HaveNone,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_message(
     peer: u64,
     piece_count: u32,
     message: Message,
+    fast_negotiated: bool,
+    state_message: &mut Option<StateKind>,
+    data_seen: &mut bool,
     events_tx: &mpsc::Sender<PeerEvent>,
 ) -> Result<(), String> {
     match message {
         Message::KeepAlive => {}
+        Message::Extended { id, payload } => {
+            if payload.len() > MAX_EXTENDED_PAYLOAD {
+                return Err("extended message too large".to_owned());
+            }
+            send_event(events_tx, PeerEvent::Extended { peer, id, payload }).await?;
+        }
+        // ---- 握手后状态消息：必须恰好出现一次，重复或混用即断开 ----
+        Message::Bitfield(bytes) => {
+            if state_message.is_some() {
+                return Err(
+                    "duplicate or mixed bitfield/have-all/have-none state message".to_owned(),
+                );
+            }
+            if *data_seen {
+                return Err("bitfield arrived after data messages".to_owned());
+            }
+            *state_message = Some(StateKind::Bitfield);
+            let pieces = decode_bitfield(&bytes, piece_count);
+            send_event(events_tx, PeerEvent::Bitfield { peer, pieces }).await?;
+        }
+        Message::HaveAll => {
+            if state_message.is_some() {
+                return Err(
+                    "duplicate or mixed bitfield/have-all/have-none state message".to_owned(),
+                );
+            }
+            if *data_seen {
+                return Err("have-all arrived after data messages".to_owned());
+            }
+            *state_message = Some(StateKind::HaveAll);
+            send_event(events_tx, PeerEvent::HaveAll { peer }).await?;
+        }
+        Message::HaveNone => {
+            if state_message.is_some() {
+                return Err(
+                    "duplicate or mixed bitfield/have-all/have-none state message".to_owned(),
+                );
+            }
+            if *data_seen {
+                return Err("have-none arrived after data messages".to_owned());
+            }
+            *state_message = Some(StateKind::HaveNone);
+            send_event(events_tx, PeerEvent::HaveNone { peer }).await?;
+        }
+        // ---- BEP 6 fast extension：未协商却收到则断开 ----
+        Message::Suggest(piece) => {
+            if !fast_negotiated {
+                return Err("fast extension not negotiated: unexpected suggest".to_owned());
+            }
+            send_event(events_tx, PeerEvent::Suggest { peer, piece }).await?;
+        }
+        Message::AllowedFast(piece) => {
+            if !fast_negotiated {
+                return Err(
+                    "fast extension not negotiated: unexpected allowed-fast".to_owned(),
+                );
+            }
+            send_event(events_tx, PeerEvent::AllowedFast { peer, piece }).await?;
+        }
+        Message::Reject {
+            index,
+            begin,
+            length,
+        } => {
+            if !fast_negotiated {
+                return Err("fast extension not negotiated: unexpected reject".to_owned());
+            }
+            send_event(
+                events_tx,
+                PeerEvent::Rejected {
+                    peer,
+                    index,
+                    begin,
+                    length,
+                },
+            )
+            .await?;
+        }
+        // ---- 常规数据/控制消息 ----
         Message::Choke => {
+            *data_seen = true;
             send_event(events_tx, PeerEvent::Choked { peer }).await?;
         }
         Message::Unchoke => {
+            *data_seen = true;
             send_event(events_tx, PeerEvent::Unchoked { peer }).await?;
         }
         Message::Interested => {
+            *data_seen = true;
             send_event(events_tx, PeerEvent::Interested { peer }).await?;
         }
         Message::NotInterested => {
+            *data_seen = true;
             send_event(events_tx, PeerEvent::NotInterested { peer }).await?;
         }
         Message::Request {
@@ -263,6 +553,7 @@ async fn handle_message(
             begin,
             length,
         } => {
+            *data_seen = true;
             send_event(
                 events_tx,
                 PeerEvent::Request {
@@ -274,25 +565,19 @@ async fn handle_message(
             )
             .await?;
         }
-        Message::Extended { id, payload } => {
-            if payload.len() > MAX_EXTENDED_PAYLOAD {
-                return Err("extended message too large".to_owned());
-            }
-            send_event(events_tx, PeerEvent::Extended { peer, id, payload }).await?;
+        Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {
+            *data_seen = true;
         }
-        Message::Cancel { .. } | Message::Port(_) | Message::Unknown { .. } => {}
         Message::Have(piece) => {
+            *data_seen = true;
             send_event(events_tx, PeerEvent::Have { peer, piece }).await?;
-        }
-        Message::Bitfield(bytes) => {
-            let pieces = decode_bitfield(&bytes, piece_count);
-            send_event(events_tx, PeerEvent::Bitfield { peer, pieces }).await?;
         }
         Message::Piece {
             index,
             begin,
             data,
         } => {
+            *data_seen = true;
             if data.is_empty() {
                 return Err("empty piece message".to_owned());
             }

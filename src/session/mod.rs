@@ -27,22 +27,23 @@ pub use details::{
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::metainfo::{MagnetLink, TorrentMeta};
 pub use crate::picker::FilePriority;
 use crate::storage::{StorageError, TorrentStorage};
 
+use self::inbound::{InboundPeer, INBOUND_CHANNEL_CAPACITY, bind_listener, spawn_tcp_listener};
 use self::rate::RateLimiter;
 use self::store::{Persistence, ResumeData, StoreError, RESUME_VERSION, pack_bitfield};
 
-/// 默认对外通告端口（M2 仍不监听入站连接）。
+/// 默认监听/通告端口（M5 Task 1 起真正监听入站 TCP 连接）。
 pub const DEFAULT_LISTEN_PORT: u16 = 6881;
 pub const DEFAULT_MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
@@ -214,6 +215,12 @@ struct SessionInner {
     events_tx: broadcast::Sender<SessionEvent>,
     rate_tracker: Mutex<HashMap<TorrentId, RateState>>,
     publisher: Mutex<Option<JoinHandle<()>>>,
+    /// 每个 torrent 任务的入站 peer 投递通道（容量 32，满则关闭新连接）。
+    inbound: Mutex<HashMap<TorrentId, mpsc::Sender<InboundPeer>>>,
+    /// 实际监听端口；0 表示当前未监听（绑定失败或尚未启动）。
+    bound_port: AtomicU16,
+    /// 入站 TCP accept 循环任务句柄；端口变更时先绑新监听再 abort 旧任务。
+    listener: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
@@ -305,6 +312,101 @@ impl SessionInner {
             .lock()
             .map(|config| config.clone())
             .unwrap_or_default()
+    }
+
+    /// 对外通告端口：实际监听端口优先；未监听时退回配置值（配置为 0 再退默认端口）。
+    pub(super) fn announce_port(&self) -> u16 {
+        let bound = self.bound_port.load(Ordering::Relaxed);
+        if bound != 0 {
+            return bound;
+        }
+        match self.config().listen_port {
+            0 => DEFAULT_LISTEN_PORT,
+            port => port,
+        }
+    }
+
+    /// 启动入站监听（Session 构造时在 tokio 上下文中调用）。
+    fn start_listener(self: &Arc<Self>, configured_port: u16) {
+        let port = if configured_port == 0 {
+            DEFAULT_LISTEN_PORT
+        } else {
+            configured_port
+        };
+        match bind_listener(port) {
+            Ok((listener, actual)) => {
+                let task = spawn_tcp_listener(Arc::clone(self), listener);
+                if let Ok(mut guard) = self.listener.lock() {
+                    *guard = Some(task);
+                }
+                self.bound_port.store(actual, Ordering::Relaxed);
+            }
+            Err(message) => {
+                self.record_listener_error(&format!("listen on {port} failed: {message}"));
+                self.bound_port.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 端口变更时先绑定新监听，成功后再关闭旧监听；新端口全部失败则保留旧监听并记录错误。
+    fn rebind_listener(self: &Arc<Self>, configured_port: u16) {
+        let port = if configured_port == 0 {
+            DEFAULT_LISTEN_PORT
+        } else {
+            configured_port
+        };
+        match bind_listener(port) {
+            Ok((listener, actual)) => {
+                let new_task = spawn_tcp_listener(Arc::clone(self), listener);
+                let old_task = {
+                    let Ok(mut guard) = self.listener.lock() else {
+                        return;
+                    };
+                    std::mem::replace(&mut *guard, Some(new_task))
+                };
+                if let Some(old_task) = old_task {
+                    old_task.abort();
+                }
+                self.bound_port.store(actual, Ordering::Relaxed);
+            }
+            Err(message) => {
+                self.record_listener_error(&format!(
+                    "rebind listen on {port} failed: {message}"
+                ));
+            }
+        }
+    }
+
+    fn record_listener_error(&self, message: &str) {
+        if let Ok(mut errors) = self.load_errors.lock() {
+            errors.push(message.to_owned());
+        }
+    }
+
+    /// 注册某 torrent 任务的入站通道，返回接收端供任务消费。
+    pub(super) fn register_inbound(&self, id: TorrentId) -> mpsc::Receiver<InboundPeer> {
+        let (tx, rx) = mpsc::channel(INBOUND_CHANNEL_CAPACITY);
+        if let Ok(mut inbound) = self.inbound.lock() {
+            inbound.insert(id, tx);
+        }
+        rx
+    }
+
+    /// 注销某 torrent 任务的入站通道（任务结束 / 暂停 / 移除时调用）。
+    pub(super) fn unregister_inbound(&self, id: TorrentId) {
+        if let Ok(mut inbound) = self.inbound.lock() {
+            inbound.remove(&id);
+        }
+    }
+
+    /// 关闭当前监听任务（Session Drop 时调用）。
+    pub(super) fn shutdown_listener(&self) {
+        if let Ok(mut guard) = self.listener.lock() {
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
+        self.bound_port.store(0, Ordering::Relaxed);
     }
 
     pub(super) fn peer_id(&self) -> [u8; 20] {
@@ -641,6 +743,11 @@ impl Drop for SessionInner {
                 task.abort();
             }
         }
+        if let Ok(mut listener) = self.listener.lock() {
+            if let Some(task) = listener.take() {
+                task.abort();
+            }
+        }
     }
 }
 
@@ -651,6 +758,8 @@ impl Drop for Session {
                 task.abort();
             }
         }
+        // 关闭入站监听，释放实际端口。
+        self.inner.shutdown_listener();
         self.inner.stop_publisher();
     }
 }
@@ -730,6 +839,7 @@ impl Session {
     }
 
     fn with_persistence(config: SessionConfig, persistence: Option<Arc<Persistence>>) -> Self {
+        let initial_listen_port = config.listen_port;
         let download_slots = Arc::new(Semaphore::new(config.max_active_downloads.max(1)));
         let seed_slots = Arc::new(Semaphore::new(config.max_active_seeds.max(1)));
         let download_limiter = Arc::new(RateLimiter::new(config.download_limit));
@@ -754,13 +864,26 @@ impl Session {
             events_tx,
             rate_tracker: Mutex::new(HashMap::new()),
             publisher: Mutex::new(None),
+            inbound: Mutex::new(HashMap::new()),
+            bound_port: AtomicU16::new(0),
+            listener: Mutex::new(None),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             inner.ensure_publisher();
+            // 在 tokio 上下文中启动入站监听；绑定失败只记录 load_errors，不阻断 Session 构造。
+            inner.start_listener(initial_listen_port);
         }
         Self {
             inner,
             next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// 实际监听端口；未监听（绑定失败或无 tokio 运行时）时返回 `None`。
+    pub fn listen_port(&self) -> Option<u16> {
+        match self.inner.bound_port.load(Ordering::Relaxed) {
+            0 => None,
+            port => Some(port),
         }
     }
 
@@ -1067,14 +1190,41 @@ impl Session {
             };
             generations.insert(id, generation);
         }
+        // 注册该任务的入站 peer 通道（容量 32）；任务结束/暂停/移除时注销。
+        let inbound_rx = self.inner.register_inbound(id);
         let inner = Arc::clone(&self.inner);
         let handle = match task_data {
             TaskKind::Torrent(meta, storage, priorities, details) => tokio::spawn(async move {
-                torrent::run_torrent(id, meta, storage, priorities, inner, generation, details)
-                    .await;
+                torrent::run_torrent(
+                    id,
+                    meta,
+                    storage,
+                    priorities,
+                    inner.clone(),
+                    generation,
+                    details,
+                    inbound_rx,
+                )
+                .await;
+                // 仅当仍是当前代际时注销，避免旧任务结束时误删新任务的通道。
+                if inner.is_current_generation(id, generation) {
+                    inner.unregister_inbound(id);
+                }
             }),
             TaskKind::Magnet(magnet, save_path, details) => tokio::spawn(async move {
-                torrent::run_magnet(id, magnet, save_path, inner, generation, details).await;
+                torrent::run_magnet(
+                    id,
+                    magnet,
+                    save_path,
+                    inner.clone(),
+                    generation,
+                    details,
+                    inbound_rx,
+                )
+                .await;
+                if inner.is_current_generation(id, generation) {
+                    inner.unregister_inbound(id);
+                }
             }),
         };
         if let Ok(mut tasks) = self.inner.tasks.lock() {
@@ -1091,6 +1241,8 @@ impl Session {
                 handle.abort();
             }
         }
+        // 任务已中止，注销入站通道（后续入站连接将被监听器关闭）。
+        self.inner.unregister_inbound(id);
         // 固定锁序 generations -> statuses（与 set_status_for 一致）：移除代际与置为 Paused
         // 在同一临界区内完成，旧任务无法在两者之间写入，同时原地修改最新状态避免进度回退。
         let Ok(mut generations) = self.inner.generations.lock() else {
@@ -1306,6 +1458,8 @@ impl Session {
             }
             Err(_) => return Err(SessionError::Internal("tasks lock poisoned".to_owned())),
         }
+        // 任务已中止，注销入站通道。
+        self.inner.unregister_inbound(id);
         let (meta, storage, removed_name) = {
             let mut generations = match self.inner.generations.lock() {
                 Ok(generations) => generations,
@@ -1389,6 +1543,7 @@ impl Session {
     /// 配置已立即持久化，UI 应提示用户重启。
     pub fn apply_config(&self, config: SessionConfig) -> Result<SessionConfig, SessionError> {
         let normalized = normalize_config(config);
+        let old_listen_port = self.inner.config().listen_port;
         {
             let mut current = match self.inner.config.lock() {
                 Ok(current) => current,
@@ -1401,6 +1556,10 @@ impl Session {
             .set_limit(normalized.download_limit);
         self.inner.upload_limiter.set_limit(normalized.upload_limit);
         self.inner.save_config()?;
+        // 端口变化：先绑定新监听成功，再关闭旧监听（失败则保留旧监听并记录 load_error）。
+        if normalized.listen_port != old_listen_port {
+            self.inner.rebind_listener(normalized.listen_port);
+        }
         Ok(normalized)
     }
 

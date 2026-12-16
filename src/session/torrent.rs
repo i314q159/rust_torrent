@@ -10,7 +10,10 @@ use tokio::time::timeout;
 
 use super::choke::{ChokeAction, ChokeAlgorithm};
 use super::details::{compute_file_downloaded, files_for_piece};
-use super::peer::{PeerCommand, PeerEvent, encode_bitfield, spawn_peer};
+use super::inbound::{InboundPeer, PrefixedStream};
+use super::peer::{
+    HandshakeRole, PeerCommand, PeerEvent, encode_bitfield, spawn_peer, spawn_peer_stream,
+};
 use super::{
     PeerDetails, SessionInner, TorrentDetails, TorrentId, TorrentState, TorrentStatus,
 };
@@ -19,6 +22,7 @@ use crate::picker::{BlockId, FilePriority, Picker, piece_priority_map};
 use crate::storage::TorrentStorage;
 use crate::tracker::{self, AnnounceEvent, AnnounceRequest};
 use crate::bencode::raw_dict_value;
+use crate::wire::HandshakeFlags;
 use crate::wire::ext::{
     EXT_HANDSHAKE_ID, ExtendedHandshake, MAX_METADATA_SIZE, METADATA_PIECE_SIZE, MetadataMessage,
     PexMessage, UT_METADATA_ID, UT_PEX_ID,
@@ -45,6 +49,14 @@ struct PeerState {
     remote_ut_pex: Option<u8>,
     metadata_responses_sent: u32,
     pex_announced: bool,
+    /// 对端握手保留位宣告的能力（BEP 5/6/10），入站连接在 add_inbound_peer 时记录。
+    /// Task 1 仅记录，能力驱动的协商/调度在后续任务接入，故暂未读取。
+    #[allow(dead_code)]
+    remote_extended: bool,
+    #[allow(dead_code)]
+    remote_fast: bool,
+    #[allow(dead_code)]
+    remote_dht: bool,
 }
 
 struct Progress {
@@ -96,6 +108,7 @@ pub(super) async fn run_torrent(
     shared: Arc<SessionInner>,
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
+    inbound_rx: mpsc::Receiver<InboundPeer>,
 ) {
     let _ = run_torrent_inner(
         id,
@@ -105,6 +118,7 @@ pub(super) async fn run_torrent(
         &shared,
         generation,
         details,
+        inbound_rx,
     )
     .await;
 }
@@ -116,6 +130,7 @@ pub(super) async fn run_magnet(
     shared: Arc<SessionInner>,
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
+    inbound_rx: mpsc::Receiver<InboundPeer>,
 ) {
     let setup = match prepare_magnet(id, &magnet, &save_path, &shared, generation, &details).await {
         Ok(setup) => setup,
@@ -135,6 +150,7 @@ pub(super) async fn run_magnet(
         &shared,
         generation,
         details,
+        inbound_rx,
     )
     .await;
 }
@@ -193,7 +209,7 @@ async fn prepare_magnet(
     let info_bytes = fetch_metadata(
         magnet.info_hash.0,
         shared.peer_id(),
-        config.listen_port,
+        shared.announce_port(),
         &peer_addresses,
         max_peers,
     )
@@ -230,7 +246,7 @@ async fn discover_magnet_peers(
     let request = AnnounceRequest {
         info_hash: magnet.info_hash.0,
         peer_id: shared.peer_id(),
-        port: shared.config().listen_port,
+        port: shared.announce_port(),
         uploaded: 0,
         downloaded: 0,
         // 元数据阶段未知总大小，使用非零占位值避免 tracker 将任务视为已完成。
@@ -673,6 +689,7 @@ async fn run_torrent_inner(
     shared: &Arc<SessionInner>,
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
+    inbound_rx: mpsc::Receiver<InboundPeer>,
 ) -> Result<(), String> {
     let piece_count = storage.piece_count() as usize;
     let claimed = shared.load_resume_owned(meta, piece_count);
@@ -844,6 +861,7 @@ async fn run_torrent_inner(
         progress,
         download_permit,
         seed_permit,
+        inbound_rx,
     )
     .await
 }
@@ -862,7 +880,7 @@ async fn discover_peers(
     let request = AnnounceRequest {
         info_hash: meta.info_hash.0,
         peer_id: shared.peer_id(),
-        port: shared.config().listen_port,
+        port: shared.announce_port(),
         uploaded: progress.uploaded,
         downloaded: progress.downloaded,
         left: meta.total_length.saturating_sub(progress.downloaded),
@@ -918,6 +936,7 @@ async fn download(
     mut progress: Progress,
     download_permit: Option<OwnedSemaphorePermit>,
     seed_permit: Option<OwnedSemaphorePermit>,
+    inbound_rx: mpsc::Receiver<InboundPeer>,
 ) -> Result<(), String> {
     let seeding_only = picker.is_complete();
     let peer_addresses =
@@ -925,6 +944,8 @@ async fn download(
         Ok(addresses) => addresses,
         Err(message) => {
             if seeding_only {
+                // 做种任务即使 tracker 无 peer / 通告失败也保持运行：入站通道已注册，
+                // 等待对端主动连入（add_inbound_peer），不能在此提前结束任务。
                 publish_status(
                     shared,
                     id,
@@ -935,19 +956,20 @@ async fn download(
                     generation,
                     storage.save_path(),
                 );
-                return Ok(());
+                Vec::new()
+            } else {
+                publish_status(
+                    shared,
+                    id,
+                    meta,
+                    TorrentState::Failed,
+                    &progress,
+                    Some(message.clone()),
+                    generation,
+                    storage.save_path(),
+                );
+                return Err(message);
             }
-            publish_status(
-                shared,
-                id,
-                meta,
-                TorrentState::Failed,
-                &progress,
-                Some(message.clone()),
-                generation,
-                storage.save_path(),
-            );
-            return Err(message);
         }
     };
 
@@ -959,7 +981,8 @@ async fn download(
         } else {
             None
         },
-        listen_port: Some(config.listen_port),
+        // 通告实际监听端口（未监听时退回配置值）。
+        listen_port: Some(shared.announce_port()),
     }
     .encode();
     let max_peers = config.max_connections.clamp(1, ABSOLUTE_MAX_PEERS);
@@ -1013,6 +1036,11 @@ async fn download(
                 remote_ut_pex: None,
                 metadata_responses_sent: 0,
                 pex_announced: false,
+                // 出站连接的对端能力位由 peer 任务持有，这里默认 false；
+                // 入站连接在 add_inbound_peer 中从握手保留位记录。
+                remote_extended: false,
+                remote_fast: false,
+                remote_dht: false,
             },
         );
     }
@@ -1033,6 +1061,7 @@ async fn download(
             .collect(),
         events_rx,
         events_tx,
+        inbound_rx,
         next_peer,
         seen_peers: seen,
         ext_handshake,
@@ -1060,6 +1089,8 @@ struct Downloader<'a> {
     received_blocks: Vec<HashSet<u32>>,
     events_rx: mpsc::Receiver<PeerEvent>,
     events_tx: mpsc::Sender<PeerEvent>,
+    /// 入站 TCP 连接投递通道（由 SessionInner::inbound 路由而来）。
+    inbound_rx: mpsc::Receiver<InboundPeer>,
     next_peer: u64,
     seen_peers: HashSet<SocketAddr>,
     ext_handshake: Vec<u8>,
@@ -1141,8 +1172,34 @@ impl Downloader<'_> {
     }
 
     async fn run_loop(&mut self) -> Result<(), String> {
+        // 把两个接收端移出 self，避免 select 分支内调用 &mut self 方法时的借用冲突。
+        let mut events_rx = std::mem::replace(&mut self.events_rx, mpsc::channel(1).1);
+        let mut inbound_rx = std::mem::replace(&mut self.inbound_rx, mpsc::channel(1).1);
+        let mut inbound_open = true;
         loop {
-            let Some(event) = self.events_rx.recv().await else {
+            let event = tokio::select! {
+                biased;
+                maybe = events_rx.recv() => maybe,
+                maybe = async {
+                    if inbound_open {
+                        inbound_rx.recv().await
+                    } else {
+                        std::future::pending::<Option<InboundPeer>>().await
+                    }
+                } => {
+                    match maybe {
+                        Some(inbound) => {
+                            self.add_inbound_peer(inbound);
+                            continue;
+                        }
+                        None => {
+                            inbound_open = false;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let Some(event) = event else {
                 if self.picker.is_complete() {
                     return Ok(());
                 }
@@ -1259,7 +1316,9 @@ impl Downloader<'_> {
                     );
                     if self.peers.is_empty() {
                         if self.picker.is_complete() {
-                            return Ok(());
+                            // 已完成/做种任务保持运行，继续等待入站连接（inbound 通道），
+                            // 不随最后一个 peer 断开而结束；任务在暂停/移除/Session Drop 时中止。
+                            continue;
                         }
                         return Err(format!("all peers disconnected before completion: {reason}"));
                     }
@@ -1270,8 +1329,109 @@ impl Downloader<'_> {
                 PeerEvent::Extended { peer, id, payload } => {
                     self.handle_extended(peer, id, payload).await?;
                 }
+                // ---- BEP 6 fast extension 事件（Task 1 仅接收/记录，不主动调度）----
+                PeerEvent::HaveAll { peer } => {
+                    if self.peers.contains_key(&peer) {
+                        let total = self.storage.piece_count();
+                        if let Some(state) = self.peers.get_mut(&peer) {
+                            state.pieces_have = total;
+                            state.is_seed = true;
+                        }
+                        let all = vec![true; total as usize];
+                        self.picker.add_peer(peer, &all);
+                        self.sync_peer_details();
+                        self.fill_pipeline(peer).await;
+                    }
+                }
+                PeerEvent::HaveNone { peer } => {
+                    if self.peers.contains_key(&peer) {
+                        if let Some(state) = self.peers.get_mut(&peer) {
+                            state.pieces_have = 0;
+                            state.is_seed = false;
+                        }
+                        let none = vec![false; self.storage.piece_count() as usize];
+                        self.picker.add_peer(peer, &none);
+                        self.sync_peer_details();
+                    }
+                }
+                PeerEvent::Suggest { .. } => {}
+                PeerEvent::AllowedFast { .. } => {}
+                PeerEvent::Rejected { .. } => {}
             }
         }
+    }
+
+    /// 处理监听器路由来的入站连接：按 `max_connections` 截断、生成 peer id、
+    /// 以 Acceptor 角色启动 peer 流，并把对端握手能力位记入 [`PeerState`]。
+    fn add_inbound_peer(&mut self, inbound: InboundPeer) {
+        let max_peers = self
+            .shared
+            .config()
+            .max_connections
+            .clamp(1, ABSOLUTE_MAX_PEERS);
+        // 同一地址已连接：关闭新连接。
+        if self.seen_peers.contains(&inbound.addr) {
+            return;
+        }
+        // 达到连接上限：直接丢弃 InboundPeer（drop 其 stream 即关闭连接）。
+        if self.peers.len() >= max_peers {
+            return;
+        }
+        let peer = self.next_peer;
+        self.next_peer += 1;
+        self.seen_peers.insert(inbound.addr);
+
+        // 监听器已读走 68 字节握手；用前缀重放让 Acceptor 走统一的校验/握手流程。
+        let replay = PrefixedStream::new(inbound.stream, inbound.remote.encode().to_vec());
+        let handle = spawn_peer_stream(
+            peer,
+            inbound.addr,
+            replay,
+            HandshakeRole::Acceptor,
+            self.meta.info_hash.0,
+            self.shared.peer_id(),
+            HandshakeFlags::all(),
+            self.storage.piece_count(),
+            self.events_tx.clone(),
+        );
+        self.choke.add_peer(peer);
+        let _ = handle.ctrl_tx.send(PeerCommand::Extended {
+            id: EXT_HANDSHAKE_ID,
+            payload: self.ext_handshake.clone(),
+        });
+        let _ = handle.ctrl_tx.send(PeerCommand::Bitfield(encode_bitfield(
+            &self.picker.owned_bits(),
+        )));
+        let _ = handle.ctrl_tx.send(PeerCommand::Interested);
+        self.peers.insert(
+            peer,
+            PeerState {
+                addr: inbound.addr,
+                cmd_tx: handle.cmd_tx,
+                ctrl_tx: handle.ctrl_tx,
+                task: handle.task,
+                choked: true,
+                am_choking: true,
+                pieces_have: 0,
+                is_seed: false,
+                remote_ut_metadata: None,
+                remote_ut_pex: None,
+                metadata_responses_sent: 0,
+                pex_announced: false,
+                remote_extended: inbound.remote.supports_extended(),
+                remote_fast: inbound.remote.supports_fast(),
+                remote_dht: inbound.remote.supports_dht(),
+            },
+        );
+        self.sync_peer_details();
+        self.publish_state(
+            if self.picker.is_complete() {
+                TorrentState::Completed
+            } else {
+                TorrentState::Downloading
+            },
+            None,
+        );
     }
 
     async fn handle_extended(&mut self, peer: u64, id: u8, payload: Vec<u8>) -> Result<(), String> {
@@ -1394,6 +1554,9 @@ impl Downloader<'_> {
                 remote_ut_pex: None,
                 metadata_responses_sent: 0,
                 pex_announced: false,
+                remote_extended: false,
+                remote_fast: false,
+                remote_dht: false,
             },
         );
         self.sync_peer_details();
