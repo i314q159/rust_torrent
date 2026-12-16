@@ -7,10 +7,21 @@ pub mod ext;
 pub mod mse;
 
 pub const PROTOCOL_NAME: &[u8; 19] = b"BitTorrent protocol";
+/// BEP 3 v1 握手总长：`pstr_len(1) + pstr(19) + reserved(8) + info_hash(20) + peer_id(20)` = 68。
 pub const HANDSHAKE_LEN: usize = 68;
+/// BEP 52 v2 握手总长：`pstr_len(1) + pstr(19) + reserved(8) + info_hash(32) + peer_id(20)` = 80。
+pub const HANDSHAKE_LEN_V2: usize = 80;
+/// v1 info hash 长度（BEP 3，SHA-1）。
+pub const INFO_HASH_LEN_V1: usize = 20;
+/// v2 info hash 长度（BEP 52，SHA-256）。
+pub const INFO_HASH_LEN_V2: usize = 32;
 pub const MAX_MESSAGE_LEN: usize = 4 * 1024 * 1024;
-/// 保留位在 68 字节握手中的起始偏移：1 字节长度 + 19 字节协议名 = 20。
+/// 保留位在握手中的起始偏移：1 字节长度 + 19 字节协议名 = 20（68/80 两种形态相同）。
 pub const RESERVED_OFFSET: usize = 20;
+/// 80 字节 v2 握手中 32 字节 info hash 的起始偏移：20（前缀）+ 8（reserved）= 28。
+pub const V2_INFO_HASH_OFFSET: usize = RESERVED_OFFSET + 8;
+/// 80 字节 v2 握手中 peer id 的起始偏移：28 + 32 = 60。
+pub const V2_PEER_ID_OFFSET: usize = V2_INFO_HASH_OFFSET + INFO_HASH_LEN_V2;
 
 // 握手保留位（reserved[8]）能力位索引与掩码。
 // BEP 10（Extension Protocol）：第 6 字节（索引 5）的 bit 4（0x10）。
@@ -22,6 +33,14 @@ pub const RESERVED_FAST_BIT: u8 = 0x04;
 // BEP 5（DHT Protocol）：第 8 字节（索引 7）的 bit 0（0x01）。
 pub const RESERVED_DHT_INDEX: usize = 7;
 pub const RESERVED_DHT_BIT: u8 = 0x01;
+// BEP 52（BitTorrent v2 / hybrid）：hybrid 任务发起方在 68 字节 v1 握手中置位
+// reserved[7] 的第 4 高位（0x10），宣告本端支持 v2；对端可在响应中改用 32 字节
+// v2 info hash（80 字节握手）完成升级。原文（BEP 52 "Upgrade Path"）：
+// "set the 4th most significant bit in the last byte of the reserved bitfield ...
+//  The remote peer may then respond with the new infohash to upgrade the connect"。
+// libtorrent 2.x 同样使用 `*(ptr + 7) |= 0x10`（src/bt_peer_connection.cpp）。
+pub const RESERVED_V2_INDEX: usize = 7;
+pub const RESERVED_V2_BIT: u8 = 0x10;
 
 const MSG_CHOKE: u8 = 0;
 const MSG_UNCHOKE: u8 = 1;
@@ -67,8 +86,13 @@ impl HandshakeFlags {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
     pub reserved: [u8; 8],
+    /// 68 字节 v1 形态的 20 字节 SHA-1 info hash（BEP 3）。
+    /// 80 字节 v2 形态不携带 v1 哈希，该字段以全 0 占位；v2 哈希见 [`Self::info_hash_v2`]。
     pub info_hash: [u8; 20],
     pub peer_id: [u8; 20],
+    /// BEP 52 的 32 字节 SHA-256 v2 info hash；仅 80 字节形态（v2-only 或 hybrid
+    /// 升级响应）为 `Some`，68 字节 v1 形态恒为 `None`。
+    pub info_hash_v2: Option<[u8; 32]>,
 }
 
 impl Handshake {
@@ -78,7 +102,7 @@ impl Handshake {
         Self::with_flags(info_hash, peer_id, HandshakeFlags::default())
     }
 
-    /// 按能力标志构造握手保留位。
+    /// 按能力标志构造握手保留位（68 字节 v1 形态，`info_hash_v2` 为 `None`）。
     pub fn with_flags(
         info_hash: [u8; 20],
         peer_id: [u8; 20],
@@ -98,7 +122,32 @@ impl Handshake {
             reserved,
             info_hash,
             peer_id,
+            info_hash_v2: None,
         }
+    }
+
+    /// 构造 BEP 52 的 80 字节 v2 形态握手（32 字节 SHA-256 info hash）。
+    ///
+    /// 用于 v2-only 任务，或 hybrid 连接升级后对端返回的新 info hash 响应。
+    /// 该形态不携带 v1 SHA-1 哈希，[`Handshake::info_hash`] 以全 0 占位；
+    /// 编码必须使用 [`Handshake::encode_v2`]（[`Handshake::encode`] 仅编码 68 字节 v1 形态）。
+    pub fn with_info_hash_v2(
+        info_hash_v2: [u8; INFO_HASH_LEN_V2],
+        peer_id: [u8; 20],
+        flags: HandshakeFlags,
+    ) -> Self {
+        let mut handshake =
+            Self::with_flags([0u8; INFO_HASH_LEN_V1], peer_id, flags);
+        handshake.info_hash_v2 = Some(info_hash_v2);
+        handshake
+    }
+
+    /// 置位 BEP 52 hybrid 升级保留位 `reserved[7] |= 0x10`（builder 风格）。
+    ///
+    /// 用于 hybrid 任务在 68 字节 v1 握手中宣告"本端也支持 v2"。
+    pub fn with_v2_upgrade_bit(mut self) -> Self {
+        self.reserved[RESERVED_V2_INDEX] |= RESERVED_V2_BIT;
+        self
     }
 
     /// 对端是否宣告 BEP 10 扩展协议。
@@ -116,6 +165,15 @@ impl Handshake {
         self.reserved[RESERVED_DHT_INDEX] & RESERVED_DHT_BIT != 0
     }
 
+    /// 对端是否在保留位中宣告 BEP 52 v2/hybrid 升级能力（`reserved[7] & 0x10`）。
+    pub fn supports_v2(&self) -> bool {
+        self.reserved[RESERVED_V2_INDEX] & RESERVED_V2_BIT != 0
+    }
+
+    /// 编码为 68 字节 BEP 3 v1 握手（固定长度数组，保持既有调用点不变）。
+    ///
+    /// 仅适用于 [`Handshake::info_hash_v2`] 为 `None` 的 v1 形态；v2 形态请用
+    /// [`Handshake::encode_v2`]。
     pub fn encode(&self) -> [u8; HANDSHAKE_LEN] {
         let mut out = [0u8; HANDSHAKE_LEN];
         out[0] = 19;
@@ -126,24 +184,84 @@ impl Handshake {
         out
     }
 
+    /// 编码为 80 字节 BEP 52 v2 握手；仅当 [`Handshake::info_hash_v2`] 为 `Some` 时成功。
+    ///
+    /// 布局：`pstr_len(1) + pstr(19) + reserved(8) + info_hash(32) + peer_id(20)`。
+    pub fn encode_v2(&self) -> Option<[u8; HANDSHAKE_LEN_V2]> {
+        let info_hash = self.info_hash_v2?;
+        let mut out = [0u8; HANDSHAKE_LEN_V2];
+        out[0] = 19;
+        out[1..RESERVED_OFFSET].copy_from_slice(PROTOCOL_NAME);
+        out[RESERVED_OFFSET..RESERVED_OFFSET + 8].copy_from_slice(&self.reserved);
+        out[V2_INFO_HASH_OFFSET..V2_INFO_HASH_OFFSET + INFO_HASH_LEN_V2]
+            .copy_from_slice(&info_hash);
+        out[V2_PEER_ID_OFFSET..HANDSHAKE_LEN_V2].copy_from_slice(&self.peer_id);
+        Some(out)
+    }
+
+    /// 解码握手，依据首字节 `pstr_len` 与总长度判定 68 字节 v1 / 80 字节 v2 形态。
+    ///
+    /// 任何长度误判（空输入、`pstr_len` 非 19、总长度既非 68 也非 80、协议名不匹配）
+    /// 都返回 [`WireError::InvalidHandshake`]，且在读取切片前先校验长度，绝不 panic。
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
-        if bytes.len() != HANDSHAKE_LEN {
-            return Err(WireError::InvalidHandshake("handshake must be 68 bytes"));
+        if bytes.is_empty() {
+            return Err(WireError::InvalidHandshake("empty handshake"));
         }
-        if bytes[0] != 19 || &bytes[1..20] != PROTOCOL_NAME {
+        let pstr_len = bytes[0] as usize;
+        // BEP 3/BEP 52：pstr 固定为 19 字节 "BitTorrent protocol"。
+        if pstr_len != PROTOCOL_NAME.len() {
             return Err(WireError::InvalidHandshake("unsupported protocol header"));
         }
+        // 由 pstr_len 推导两种合法总长度：1 + pstr_len + 8 + hash_len + 20。
+        let expected_v1 = 1 + pstr_len + 8 + INFO_HASH_LEN_V1 + 20;
+        let expected_v2 = 1 + pstr_len + 8 + INFO_HASH_LEN_V2 + 20;
+        let (info_hash_len, total_len) = if bytes.len() == expected_v1 {
+            (INFO_HASH_LEN_V1, HANDSHAKE_LEN)
+        } else if bytes.len() == expected_v2 {
+            (INFO_HASH_LEN_V2, HANDSHAKE_LEN_V2)
+        } else {
+            return Err(WireError::InvalidHandshake(
+                "handshake length must be 68 (v1) or 80 (v2)",
+            ));
+        };
+        // 长度已保证切片在界内；校验协议名。
+        if &bytes[1..1 + pstr_len] != PROTOCOL_NAME {
+            return Err(WireError::InvalidHandshake("unsupported protocol header"));
+        }
+
+        let reserved_start = 1 + pstr_len; // 20
+        let info_hash_start = reserved_start + 8; // 28
+        let peer_id_start = info_hash_start + info_hash_len;
+
         let mut reserved = [0u8; 8];
-        reserved.copy_from_slice(&bytes[RESERVED_OFFSET..RESERVED_OFFSET + 8]);
-        let mut info_hash = [0u8; 20];
-        info_hash.copy_from_slice(&bytes[RESERVED_OFFSET + 8..RESERVED_OFFSET + 28]);
+        reserved.copy_from_slice(&bytes[reserved_start..reserved_start + 8]);
         let mut peer_id = [0u8; 20];
-        peer_id.copy_from_slice(&bytes[RESERVED_OFFSET + 28..HANDSHAKE_LEN]);
-        Ok(Self {
-            reserved,
-            info_hash,
-            peer_id,
-        })
+        peer_id.copy_from_slice(&bytes[peer_id_start..peer_id_start + 20]);
+
+        if total_len == HANDSHAKE_LEN {
+            let mut info_hash = [0u8; INFO_HASH_LEN_V1];
+            info_hash
+                .copy_from_slice(&bytes[info_hash_start..info_hash_start + INFO_HASH_LEN_V1]);
+            Ok(Self {
+                reserved,
+                info_hash,
+                peer_id,
+                info_hash_v2: None,
+            })
+        } else {
+            let mut info_hash_v2 = [0u8; INFO_HASH_LEN_V2];
+            info_hash_v2.copy_from_slice(
+                &bytes[info_hash_start..info_hash_start + INFO_HASH_LEN_V2],
+            );
+            // 80 字节形态不携带 v1 SHA-1 哈希：info_hash 以全 0 占位，
+            // 真实 v2 哈希通过 info_hash_v2 访问。
+            Ok(Self {
+                reserved,
+                info_hash: [0u8; INFO_HASH_LEN_V1],
+                peer_id,
+                info_hash_v2: Some(info_hash_v2),
+            })
+        }
     }
 }
 

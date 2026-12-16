@@ -229,3 +229,144 @@ fn fast_extension_messages_roundtrip_and_reject_bad_length() {
         }
     );
 }
+
+#[test]
+fn handshake_v2_roundtrip_uses_80_byte_layout() {
+    let v2_hash = [0xCCu8; 32];
+    let peer_id = [0x33u8; 20];
+    let handshake = Handshake::with_info_hash_v2(v2_hash, peer_id, HandshakeFlags::all())
+        .with_v2_upgrade_bit();
+
+    let encoded = handshake.encode_v2().expect("v2 handshake must encode");
+    assert_eq!(encoded.len(), HANDSHAKE_LEN_V2);
+    assert_eq!(encoded[0], 19);
+    assert_eq!(&encoded[1..20], PROTOCOL_NAME);
+    // reserved 位于 20..28，且 v2 升级位 reserved[7] 0x10 被置位。
+    assert_eq!(&encoded[RESERVED_OFFSET..RESERVED_OFFSET + 8], &handshake.reserved);
+    assert_ne!(
+        encoded[RESERVED_OFFSET + RESERVED_V2_INDEX] & RESERVED_V2_BIT,
+        0,
+        "BEP 52 v2 upgrade bit must be set at reserved[7] 0x10"
+    );
+    // 32 字节 info hash 位于 28..60，20 字节 peer id 位于 60..80。
+    assert_eq!(
+        &encoded[V2_INFO_HASH_OFFSET..V2_INFO_HASH_OFFSET + INFO_HASH_LEN_V2],
+        &v2_hash
+    );
+    assert_eq!(&encoded[V2_PEER_ID_OFFSET..HANDSHAKE_LEN_V2], &peer_id);
+
+    let decoded = Handshake::decode(&encoded).unwrap();
+    assert_eq!(decoded, handshake);
+    assert_eq!(decoded.info_hash_v2, Some(v2_hash));
+    assert_eq!(decoded.peer_id, peer_id);
+    assert!(decoded.supports_v2());
+    // 80 字节形态不携带 v1 SHA-1 哈希，info_hash 占位为全 0。
+    assert_eq!(decoded.info_hash, [0u8; 20]);
+}
+
+#[test]
+fn handshake_decode_distinguishes_68_and_80_forms() {
+    // 68 字节 v1 形态：info_hash_v2 为 None，info_hash 为 20 字节。
+    let v1 = Handshake::new([0x11; 20], [0x22; 20]);
+    let v1_bytes = v1.encode();
+    assert_eq!(v1_bytes.len(), HANDSHAKE_LEN);
+    let decoded_v1 = Handshake::decode(&v1_bytes).unwrap();
+    assert_eq!(decoded_v1.info_hash, [0x11; 20]);
+    assert_eq!(decoded_v1.info_hash_v2, None);
+    assert!(!decoded_v1.supports_v2());
+
+    // 80 字节 v2 形态：info_hash_v2 为 Some，且不会被误判为 v1。
+    let v2 = Handshake::with_info_hash_v2([0xDD; 32], [0xEE; 20], HandshakeFlags::default());
+    let v2_bytes = v2.encode_v2().unwrap();
+    assert_eq!(v2_bytes.len(), HANDSHAKE_LEN_V2);
+    let decoded_v2 = Handshake::decode(&v2_bytes).unwrap();
+    assert_eq!(decoded_v2.info_hash_v2, Some([0xDD; 32]));
+    assert_eq!(decoded_v2.info_hash, [0u8; 20]);
+    assert_eq!(decoded_v2.peer_id, [0xEE; 20]);
+
+    // v1 握手不能用 encode_v2 编码（缺少 32 字节哈希）。
+    assert!(Handshake::new([0; 20], [0; 20]).encode_v2().is_none());
+}
+
+#[test]
+fn handshake_hybrid_v1_with_v2_bit_roundtrips() {
+    // hybrid 发起方：68 字节 v1 哈希 + reserved[7] 0x10 升级位（BEP 52 Upgrade Path）。
+    let handshake = Handshake::with_flags([0xAB; 20], [0xCD; 20], HandshakeFlags::all())
+        .with_v2_upgrade_bit();
+    let encoded = handshake.encode();
+    assert_eq!(encoded.len(), HANDSHAKE_LEN);
+    assert_ne!(
+        encoded[RESERVED_OFFSET + RESERVED_V2_INDEX] & RESERVED_V2_BIT,
+        0
+    );
+    let decoded = Handshake::decode(&encoded).unwrap();
+    assert_eq!(decoded, handshake);
+    assert_eq!(decoded.info_hash_v2, None);
+    assert!(decoded.supports_v2());
+}
+
+#[test]
+fn handshake_decode_rejects_length_mismatches_without_panic() {
+    let v1 = Handshake::new([1; 20], [2; 20]).encode();
+    let v2 = Handshake::with_info_hash_v2([3; 32], [4; 20], HandshakeFlags::default())
+        .encode_v2()
+        .unwrap();
+
+    // 空输入。
+    assert!(matches!(
+        Handshake::decode(&[]),
+        Err(WireError::InvalidHandshake(_))
+    ));
+
+    // 截断的 80 字节（79）与截断的 68 字节（67）。
+    assert!(matches!(
+        Handshake::decode(&v2[..HANDSHAKE_LEN_V2 - 1]),
+        Err(WireError::InvalidHandshake(_))
+    ));
+    assert!(matches!(
+        Handshake::decode(&v1[..HANDSHAKE_LEN - 1]),
+        Err(WireError::InvalidHandshake(_))
+    ));
+
+    // 多余字节：69 / 81 均不是合法形态。
+    let mut too_long_v1 = v1.to_vec();
+    too_long_v1.push(0);
+    assert!(matches!(
+        Handshake::decode(&too_long_v1),
+        Err(WireError::InvalidHandshake(_))
+    ));
+    let mut too_long_v2 = v2.to_vec();
+    too_long_v2.push(0);
+    assert!(matches!(
+        Handshake::decode(&too_long_v2),
+        Err(WireError::InvalidHandshake(_))
+    ));
+
+    // pstr_len 与总长度不一致：68 字节却声明 pstr_len=20（期望 69/81）。
+    let mut bad_pstr_v1 = v1;
+    bad_pstr_v1[0] = 20;
+    assert!(matches!(
+        Handshake::decode(&bad_pstr_v1),
+        Err(WireError::InvalidHandshake(_))
+    ));
+
+    // 80 字节却声明 pstr_len=18（期望 67/79）。
+    let mut bad_pstr_v2 = v2;
+    bad_pstr_v2[0] = 18;
+    assert!(matches!(
+        Handshake::decode(&bad_pstr_v2),
+        Err(WireError::InvalidHandshake(_))
+    ));
+
+    // 80 字节形态协议名损坏。
+    let mut bad_name_v2 = v2;
+    bad_name_v2[1] = b'X';
+    assert!(matches!(
+        Handshake::decode(&bad_name_v2),
+        Err(WireError::InvalidHandshake(_))
+    ));
+
+    // 合法形态仍可解码（防止上面的变异影响正常路径）。
+    assert!(Handshake::decode(&v1).is_ok());
+    assert!(Handshake::decode(&v2).is_ok());
+}
