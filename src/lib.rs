@@ -4,10 +4,12 @@
 
 pub mod bencode;
 pub mod dht;
+pub mod lsd;
 pub mod metainfo;
 pub mod picker;
 pub mod session;
 pub mod storage;
 pub mod tracker;
 pub mod ui;
+pub mod utp;
 pub mod wire;

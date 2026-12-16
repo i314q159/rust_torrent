@@ -4,6 +4,7 @@
 mod tests;
 
 pub mod ext;
+pub mod mse;
 
 pub const PROTOCOL_NAME: &[u8; 19] = b"BitTorrent protocol";
 pub const HANDSHAKE_LEN: usize = 68;

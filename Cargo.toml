@@ -21,9 +21,18 @@ dirs = "7"
 anyhow = "1.0.105"
 tray-icon = { version = "0.28", default-features = false }
 single-instance = "0.3.3"
+# M5 协议补齐新增的基础库（全部 MIT/Apache-2.0，不引入任何 BT 引擎）
+rand = "0.9"
+sha2 = "0.10"
+num-bigint = "0.4"
+num-traits = "0.2"
+rc4 = "0.1"
+socket2 = "0.5"
+quick-xml = "0.37"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 proptest = "1.12.0"

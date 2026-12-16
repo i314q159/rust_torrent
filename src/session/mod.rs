@@ -3,10 +3,16 @@
 mod choke;
 mod client;
 mod details;
+mod dht_service;
+mod inbound;
+mod ipfilter;
 mod peer;
+mod portmap;
+mod proxy;
 mod rate;
 pub mod store;
 mod torrent;
+mod webseed;
 
 #[cfg(test)]
 mod tests;
