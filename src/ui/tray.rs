@@ -1,4 +1,5 @@
-//! 系统托盘：菜单（显示主窗口/退出）与托盘图标点击事件，经通道送往 UI 线程轮询。
+//! 系统托盘：分组右键菜单（显示主窗口 / 添加任务 / 全部开始 / 全部暂停 / 退出）
+//! 与托盘图标点击事件，经通道送往 UI 线程轮询。
 //!
 //! 托盘图标必须在运行中的 winit 事件循环线程创建；`TorrentApp::new` 由 eframe
 //! 在主线程创建窗口后调用，满足该要求。无头测试不调用 `create_tray`。
@@ -15,6 +16,12 @@ use super::strings;
 
 /// 托盘菜单项 id：显示主窗口。
 pub(crate) const MENU_ID_SHOW: &str = "show";
+/// 托盘菜单项 id：添加任务…。
+pub(crate) const MENU_ID_ADD: &str = "add";
+/// 托盘菜单项 id：全部开始。
+pub(crate) const MENU_ID_START_ALL: &str = "start_all";
+/// 托盘菜单项 id：全部暂停。
+pub(crate) const MENU_ID_PAUSE_ALL: &str = "pause_all";
 /// 托盘菜单项 id：退出。
 pub(crate) const MENU_ID_QUIT: &str = "quit";
 
@@ -22,6 +29,9 @@ pub(crate) const MENU_ID_QUIT: &str = "quit";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
+    Add,
+    StartAll,
+    PauseAll,
     Quit,
 }
 
@@ -46,9 +56,42 @@ impl TrayManager {
 pub(crate) fn menu_action(id: &str) -> Option<TrayAction> {
     match id {
         MENU_ID_SHOW => Some(TrayAction::Show),
+        MENU_ID_ADD => Some(TrayAction::Add),
+        MENU_ID_START_ALL => Some(TrayAction::StartAll),
+        MENU_ID_PAUSE_ALL => Some(TrayAction::PauseAll),
         MENU_ID_QUIT => Some(TrayAction::Quit),
         _ => None,
     }
+}
+
+/// 构建分组托盘菜单：窗口操作 / 任务批量操作 / 退出。
+///
+/// 菜单 id 与 [`TrayAction`] 的对应关系由 [`menu_action`] 统一维护。
+fn build_menu() -> Result<Menu, tray_icon::menu::Error> {
+    let menu = Menu::new();
+
+    let show_item = MenuItem::with_id(MENU_ID_SHOW, strings::TRAY_SHOW, true, None);
+    let add_item = MenuItem::with_id(MENU_ID_ADD, strings::TRAY_ADD, true, None);
+    let task_separator = PredefinedMenuItem::separator();
+
+    let start_all_item =
+        MenuItem::with_id(MENU_ID_START_ALL, strings::TRAY_START_ALL, true, None);
+    let pause_all_item =
+        MenuItem::with_id(MENU_ID_PAUSE_ALL, strings::TRAY_PAUSE_ALL, true, None);
+    let quit_separator = PredefinedMenuItem::separator();
+
+    let quit_item = MenuItem::with_id(MENU_ID_QUIT, strings::TRAY_QUIT, true, None);
+
+    menu.append_items(&[
+        &show_item,
+        &add_item,
+        &task_separator,
+        &start_all_item,
+        &pause_all_item,
+        &quit_separator,
+        &quit_item,
+    ])?;
+    Ok(menu)
 }
 
 /// 在已运行的事件循环线程上创建系统托盘图标与菜单。
@@ -97,12 +140,7 @@ pub fn create_tray(ctx: &egui::Context) -> Result<TrayManager, String> {
         tray_ctx.request_repaint();
     }));
 
-    let show_item = MenuItem::with_id(MENU_ID_SHOW, strings::TRAY_SHOW, true, None);
-    let separator = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::with_id(MENU_ID_QUIT, strings::TRAY_QUIT, true, None);
-    let menu = Menu::new();
-    menu.append_items(&[&show_item, &separator, &quit_item])
-        .map_err(|err| format!("attach tray menu items: {err}"))?;
+    let menu = build_menu().map_err(|err| format!("attach tray menu items: {err}"))?;
 
     let (rgba, width, height) = icon::tray_icon_data();
     let tray_icon =
@@ -126,10 +164,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_ids_map_to_show_and_quit_only() {
+    fn menu_ids_map_to_all_tray_actions() {
         assert_eq!(menu_action("show"), Some(TrayAction::Show));
+        assert_eq!(menu_action("add"), Some(TrayAction::Add));
+        assert_eq!(menu_action("start_all"), Some(TrayAction::StartAll));
+        assert_eq!(menu_action("pause_all"), Some(TrayAction::PauseAll));
         assert_eq!(menu_action("quit"), Some(TrayAction::Quit));
         assert_eq!(menu_action("other"), None);
         assert_eq!(menu_action(""), None);
+    }
+
+    #[test]
+    fn menu_id_constants_are_unique_and_map_to_actions() {
+        let pairs = [
+            (MENU_ID_SHOW, TrayAction::Show),
+            (MENU_ID_ADD, TrayAction::Add),
+            (MENU_ID_START_ALL, TrayAction::StartAll),
+            (MENU_ID_PAUSE_ALL, TrayAction::PauseAll),
+            (MENU_ID_QUIT, TrayAction::Quit),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (id, action) in pairs {
+            assert!(!id.is_empty());
+            assert_eq!(menu_action(id), Some(action));
+            assert!(seen.insert(id), "菜单 id 重复: {id}");
+        }
     }
 }

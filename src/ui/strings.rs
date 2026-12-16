@@ -440,3 +440,154 @@ pub fn registry_magnet_target_lines(command: &str) -> Vec<String> {
         format!("HKCU\\Software\\Classes\\magnet\\shell\\open\\command = {command}"),
     ]
 }
+
+// ===========================================================================
+// UI 打磨新增文案（按负责模块分区）。
+// 约定：每个分区只在本分区锚点注释之后追加常量/函数，不得改动其他分区与上方既有内容；
+// 并行修改时若发现本分区内容丢失，重新读取本文件后再补写。
+// ===========================================================================
+
+// ---- [UI-POLISH: app/window/tray] ----
+
+// 托盘菜单扩展：添加任务 / 全部开始 / 全部暂停（显示主窗口、退出沿用既有常量）。
+pub const TRAY_ADD: &str = "添加任务…";
+pub const TRAY_START_ALL: &str = "全部开始";
+pub const TRAY_PAUSE_ALL: &str = "全部暂停";
+
+// P1-08：托盘创建失败时的恢复指引（作为启动横幅的独立提示行追加）。
+pub const TRAY_CREATE_FAILED_RECOVERY_HINT: &str =
+    "提示：托盘不可用时，点关闭按钮将直接退出程序；若窗口意外消失，重新启动本程序即可唤起窗口。";
+
+// P1-06：详情面板标题、关闭按钮与其悬停说明（关闭后保留选择集，切换选中任务自动展开）。
+pub const DETAILS_PANEL_TITLE: &str = "任务详情";
+pub const DETAILS_PANEL_CLOSE: &str = "关闭";
+pub const DETAILS_PANEL_CLOSE_HINT: &str = "关闭详情面板，保留当前选择；切换选中任务后自动重新展开";
+
+// P1-01 建议 3：工具栏按钮的快捷键提示后缀（与既有按钮说明拼接，不改既有文案）。
+pub const SHORTCUT_HINT_SPACE: &str = "快捷键：Space（开始/暂停）";
+pub const SHORTCUT_HINT_DELETE: &str = "快捷键：Delete";
+pub const SHORTCUT_HINT_ADD: &str = "快捷键：Ctrl+N";
+pub const SHORTCUT_HINT_SETTINGS: &str = "快捷键：Ctrl+,";
+
+// P2-03：工具栏按钮悬停时展示当前选中数量。
+pub fn selected_count_hint(count: usize) -> String {
+    format!("已选 {count} 项")
+}
+
+// P2-02：库中有任务但当前筛选无匹配时的空态文案（传给 table 代理的空态渲染函数）。
+pub const EMPTY_FILTERED_TORRENT_LIST: &str = "当前筛选下没有任务";
+
+// P2-06：toast 悬停暂停自动消失的提示。
+pub const TOAST_HOVER_PAUSE_HINT: &str = "悬停可暂停自动消失";
+
+// ---- [UI-POLISH: dialogs] ----
+
+// 添加任务对话框：来源输入框的“粘贴 / 清空”与即时校验提示（不阻塞提交）。
+pub const ADD_PASTE: &str = "粘贴";
+pub const ADD_CLEAR: &str = "清空";
+pub const ADD_CLEAR_FILE: &str = "清除已选文件";
+pub const ADD_SOURCE_HINT_VALID_MAGNET: &str = "已识别为磁力链接";
+pub const ADD_SOURCE_HINT_VALID_URL: &str = "已识别为 HTTP(S) 下载地址";
+pub const ADD_SOURCE_HINT_INVALID: &str =
+    "当前内容不是有效的磁力链接或 HTTP(S) URL，提交时会再次校验";
+
+// 对话框底部的键盘操作提示（仅提示，不改变任何快捷键语义）。
+pub const DIALOG_KEYBOARD_HINT: &str = "Enter 提交 · Esc 关闭";
+
+// 设置对话框：关键字段悬停说明（单位 / 取值范围 / 生效时机）。
+pub const SETTINGS_TIP_LISTEN_PORT: &str = "监听端口，取值范围 1–65535";
+pub const SETTINGS_TIP_MAX_CONNECTIONS: &str = "每个任务的最大连接数，取值范围 1–200";
+pub const SETTINGS_TIP_MAX_ACTIVE_DOWNLOADS: &str =
+    "同时下载的任务数上限，取值范围 1–1024；修改后重启程序生效";
+pub const SETTINGS_TIP_MAX_ACTIVE_SEEDS: &str =
+    "同时做种的任务数上限，取值范围 1–1024；修改后重启程序生效";
+pub const SETTINGS_TIP_DOWNLOAD_LIMIT: &str = "下载限速，单位 KiB/s；填 0 表示不限速";
+pub const SETTINGS_TIP_UPLOAD_LIMIT: &str = "上传限速，单位 KiB/s；填 0 表示不限速";
+pub const SETTINGS_TIP_DOWNLOAD_DIR: &str = "新添加任务的默认保存目录";
+
+// 删除确认：多选数量与“同时删除下载的文件”的风险说明（仅文案，不改删除行为）。
+pub fn delete_confirm_count_line(count: usize) -> String {
+    format!("将删除选中的 {count} 个任务。")
+}
+pub const DELETE_CONFIRM_FILES_KEEP_NOTE: &str =
+    "未勾选：仅移除任务记录，保留已下载到磁盘的文件。";
+pub const DELETE_CONFIRM_FILES_DELETE_WARNING: &str =
+    "已勾选：将同时永久删除这些任务已下载到磁盘的文件，且不可恢复，请谨慎操作。";
+
+// ---- [UI-POLISH: details] ----
+
+// 常规页签：信息哈希/保存路径一键复制与页内短暂反馈。
+pub const DETAILS_COPY_BUTTON: &str = "复制";
+pub const DETAILS_COPY_HASH_HINT: &str = "复制信息哈希到剪贴板";
+pub const DETAILS_COPY_PATH_HINT: &str = "复制保存路径到剪贴板";
+pub const DETAILS_COPIED: &str = "已复制";
+
+// 文件页签：批量设置全部文件优先级的快捷按钮。
+pub const FILES_BATCH_TITLE: &str = "批量设置：";
+pub const FILES_BATCH_SKIP: &str = "全部跳过";
+pub const FILES_BATCH_LOW: &str = "全部低";
+pub const FILES_BATCH_NORMAL: &str = "全部正常";
+pub const FILES_BATCH_HIGH: &str = "全部高";
+
+/// 批量优先级按钮的悬停说明。
+pub fn files_batch_hint(priority_label: &str) -> String {
+    format!("将所有文件的优先级统一设为“{priority_label}”")
+}
+
+/// 文件“已下载”列悬停提示：精确字节数与完成百分比。
+pub fn file_downloaded_tooltip(downloaded: u64, total: u64) -> String {
+    let percent = if total == 0 {
+        0.0
+    } else {
+        (downloaded.min(total) as f64 / total as f64) * 100.0
+    };
+    format!("已下载 {downloaded} / {total} 字节（{percent:.1}%）")
+}
+
+// 分片页签：颜色图例与单元格悬停提示。
+pub const PIECE_LEGEND_TITLE: &str = "图例：";
+pub const PIECE_LEGEND_EMPTY: &str = "未完成";
+pub const PIECE_LEGEND_PARTIAL: &str = "部分完成";
+pub const PIECE_LEGEND_FULL: &str = "已完成";
+pub const PIECE_STATUS_DONE: &str = "已完成";
+pub const PIECE_STATUS_MISSING: &str = "未完成";
+
+/// 单个分片单元格提示（序号使用从 1 开始的人类编号）。
+pub fn piece_tooltip_single(index: usize, owned: bool) -> String {
+    let status = if owned {
+        PIECE_STATUS_DONE
+    } else {
+        PIECE_STATUS_MISSING
+    };
+    format!("分片 #{index}：{status}")
+}
+
+/// 聚合分片区间单元格提示：序号区间、片数与完成情况。
+pub fn piece_tooltip_range(start: usize, end: usize, owned: usize, total: usize) -> String {
+    let percent = if total == 0 {
+        0.0
+    } else {
+        owned as f64 / total as f64 * 100.0
+    };
+    format!(
+        "分片 #{start}–#{end}（共 {total} 片）\n已完成 {owned}/{total}（{percent:.1}%）"
+    )
+}
+
+// ---- [UI-POLISH: table/state] ----
+
+// 表头悬停提示：说明点击排序与再次点击切换方向。
+pub const TABLE_HEADER_SORT_HINT: &str = "点击按此列排序，再次点击切换升序/降序";
+
+// 右键菜单：全选当前可见行、复制右键行名称。
+pub const TABLE_MENU_SELECT_ALL: &str = "全选";
+pub const TABLE_MENU_COPY_NAME: &str = "复制名称";
+
+/// 进度列悬停提示：百分比 + 已下载 / 总大小（字节文本由调用方用 `format_size` 格式化）。
+pub fn table_progress_tooltip(percent: f32, downloaded: &str, total: &str) -> String {
+    format!("{percent:.1}%  已下载 {downloaded} / 总大小 {total}")
+}
+
+/// 失败任务状态列前缀符号（与错误色配合，避免仅靠颜色编码区分失败状态）。
+pub const TABLE_STATE_FAILED_PREFIX: &str = "●";
+

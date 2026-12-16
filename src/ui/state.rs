@@ -215,6 +215,9 @@ pub struct SelectionState {
     selected: BTreeSet<TorrentId>,
     anchor: Option<TorrentId>,
     focus: Option<TorrentId>,
+    /// 表格区域是否持有键盘导航焦点：由 table.rs 在指针按下位于表格内/外时维护。
+    /// 仅用于决定是否响应方向键，不参与选择集合语义。
+    keyboard_active: bool,
 }
 
 impl SelectionState {
@@ -315,12 +318,65 @@ impl SelectionState {
         self.anchor
     }
 
+    /// 表格键盘导航是否处于激活状态（最近一次指针按下位于表格区域内）。
+    pub fn keyboard_active(&self) -> bool {
+        self.keyboard_active
+    }
+
+    /// 设置表格键盘导航激活状态（由表格 UI 在指针按下时维护）。
+    pub fn set_keyboard_active(&mut self, active: bool) {
+        self.keyboard_active = active;
+    }
+
     fn select_only(&mut self, id: TorrentId) {
         self.selected.clear();
         self.selected.insert(id);
         self.anchor = Some(id);
         self.focus = Some(id);
     }
+}
+
+/// 表格键盘导航方向（与 egui 按键解耦，便于纯逻辑单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDirection {
+    /// 上一行（无焦点时落到末行）。
+    Up,
+    /// 下一行（无焦点时落到首行）。
+    Down,
+    /// 首行。
+    Home,
+    /// 末行。
+    End,
+}
+
+/// 计算键盘导航后的目标行在 `visible_order` 中的下标。
+///
+/// - `Home`/`End` 始终跳到首行/末行；
+/// - `Up`/`Down` 以当前焦点行为基准移动一格并钳制在首尾；无焦点时
+///   `Down` 落到首行、`Up` 落到末行（与常见列表控件一致）；
+/// - 空列表返回 `None`。
+pub fn keyboard_target_index(
+    visible_order: &[TorrentId],
+    focus: Option<TorrentId>,
+    direction: NavDirection,
+) -> Option<usize> {
+    let len = visible_order.len();
+    if len == 0 {
+        return None;
+    }
+    let focus_index = focus.and_then(|id| visible_order.iter().position(|row| *row == id));
+    Some(match direction {
+        NavDirection::Home => 0,
+        NavDirection::End => len - 1,
+        NavDirection::Up => match focus_index {
+            Some(index) => index.saturating_sub(1),
+            None => len - 1,
+        },
+        NavDirection::Down => match focus_index {
+            Some(index) => (index + 1).min(len - 1),
+            None => 0,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -766,5 +822,78 @@ mod tests {
         assert!(selection.contains(TorrentId(2)));
         assert_eq!(selection.anchor(), Some(TorrentId(2)));
         assert_eq!(selection.focus(), Some(TorrentId(2)));
+    }
+
+    #[test]
+    fn keyboard_target_index_moves_and_clamps_with_focus() {
+        let order = order();
+        // 焦点在第 2 行（下标 1）：上/下各移动一格并钳制。
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(2)), NavDirection::Up),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(2)), NavDirection::Down),
+            Some(2)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(1)), NavDirection::Up),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(4)), NavDirection::Down),
+            Some(3)
+        );
+        // Home/End 始终跳到首/末行。
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(3)), NavDirection::Home),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(2)), NavDirection::End),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn keyboard_target_index_without_focus_uses_list_convention() {
+        let order = order();
+        // 无焦点：Down 落首行，Up 落末行（与常见列表控件一致）。
+        assert_eq!(
+            keyboard_target_index(&order, None, NavDirection::Down),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, None, NavDirection::Up),
+            Some(3)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, None, NavDirection::Home),
+            Some(0)
+        );
+        assert_eq!(
+            keyboard_target_index(&order, None, NavDirection::End),
+            Some(3)
+        );
+        // 焦点 id 已不在可见列表（被过滤）时按无焦点处理。
+        assert_eq!(
+            keyboard_target_index(&order, Some(TorrentId(99)), NavDirection::Down),
+            Some(0)
+        );
+        // 空列表返回 None。
+        assert_eq!(
+            keyboard_target_index(&[], Some(TorrentId(1)), NavDirection::Down),
+            None
+        );
+    }
+
+    #[test]
+    fn keyboard_active_flag_defaults_off_and_can_be_toggled() {
+        let mut selection = SelectionState::new();
+        assert!(!selection.keyboard_active());
+        selection.set_keyboard_active(true);
+        assert!(selection.keyboard_active());
+        selection.set_keyboard_active(false);
+        assert!(!selection.keyboard_active());
     }
 }

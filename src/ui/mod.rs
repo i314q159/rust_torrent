@@ -14,6 +14,7 @@ pub mod state;
 pub mod strings;
 pub mod table;
 pub mod tray;
+mod window_geometry;
 
 use std::sync::Arc;
 
@@ -59,11 +60,30 @@ pub fn run() -> anyhow::Result<()> {
         (client, settings, startup_errors, handle)
     };
 
+    // 恢复上次窗口几何（位置/尺寸/最大化）；文件缺失或非法时返回 None，回退默认值。
+    // 仅真实 GUI 启动路径读盘；无头测试不经过 `run()`。
+    let restored_geometry = window_geometry::load(&data_dir);
+    let mut viewport_builder = egui::ViewportBuilder::default()
+        .with_inner_size([
+            window_geometry::DEFAULT_WIDTH,
+            window_geometry::DEFAULT_HEIGHT,
+        ])
+        .with_min_inner_size([
+            window_geometry::MIN_WIDTH,
+            window_geometry::MIN_HEIGHT,
+        ])
+        .with_icon(Arc::new(icon::app_icon()));
+    if let Some(geometry) = restored_geometry {
+        viewport_builder = viewport_builder
+            .with_inner_size([geometry.width, geometry.height])
+            .with_position([geometry.x as f32, geometry.y as f32]);
+        if geometry.maximized {
+            viewport_builder = viewport_builder.with_maximized(true);
+        }
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([800.0, 500.0])
-            .with_icon(Arc::new(icon::app_icon())),
+        viewport: viewport_builder,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -72,14 +92,17 @@ pub fn run() -> anyhow::Result<()> {
         strings::WINDOW_TITLE,
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(app::TorrentApp::new(
+            let mut app = app::TorrentApp::new(
                 client,
                 settings,
                 startup_errors,
                 Some((cc.egui_ctx.clone(), handle)),
                 startup_inputs,
                 Some(receiver),
-            )))
+            );
+            // 挂载窗口几何持久化：首帧做屏幕可见性校验，之后防抖落盘。
+            app.attach_window_store(data_dir.clone(), restored_geometry);
+            Ok(Box::new(app))
         }),
     )
     .map_err(|err| anyhow!("{err}"))?;
