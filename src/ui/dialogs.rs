@@ -58,6 +58,32 @@ impl AddPrefill {
     }
 }
 
+/// 添加对话框校验失败时关联的出错字段（用于内联高亮与一次性聚焦）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddErrorField {
+    /// 磁力/URL 来源输入框。
+    Source,
+    /// 保存路径输入框。
+    SavePath,
+    /// 检视仍在进行（无对应文本输入框，仅展示全局错误）。
+    Inspect,
+}
+
+/// 带字段归属的添加对话框校验错误；`message` 与旧版 `build_add_request` 完全一致。
+struct AddValidationError {
+    field: AddErrorField,
+    message: String,
+}
+
+impl AddValidationError {
+    fn new(field: AddErrorField, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
 /// 添加任务对话框状态。
 pub struct AddDialogState {
     pub open: bool,
@@ -84,6 +110,12 @@ pub struct AddDialogState {
     pending_inspect_path: Option<PathBuf>,
     /// 预填文件时待下一帧发起的检视请求（避免在 open_with_prefill 中直接发命令）。
     pending_inspect_request: Option<PathBuf>,
+    /// 提交校验失败时关联的出错字段（驱动内联高亮与字段级错误文案）。
+    error_field: Option<AddErrorField>,
+    /// 一次性焦点请求：提交失败后的下一帧把焦点放到出错字段，消费后即清空。
+    focus_field: Option<AddErrorField>,
+    /// “粘贴”按钮已请求读取剪贴板，等待下一帧集成层注入 `Event::Paste`。
+    paste_requested: bool,
 }
 
 fn new_torrent_file_dialog() -> FileDialog {
@@ -112,6 +144,9 @@ impl Default for AddDialogState {
             dir_dialog: FileDialog::new(),
             pending_inspect_path: None,
             pending_inspect_request: None,
+            error_field: None,
+            focus_field: None,
+            paste_requested: false,
         }
     }
 }
@@ -129,6 +164,9 @@ impl AddDialogState {
         self.start_now = true;
         self.error = None;
         self.pending_inspect_request = None;
+        self.error_field = None;
+        self.focus_field = None;
+        self.paste_requested = false;
     }
 
     /// 关闭并重置表单；重建内部文件对话框以关闭可能仍显示的文件/目录选择窗口。
@@ -334,18 +372,24 @@ fn poll_add(state: &mut AddDialogState, notices: &mut Vec<UiNotice>) {
         Ok(Err(err)) => {
             let message = strings::add_failed(&err.to_string());
             state.error = Some(message.clone());
-            notices.push(UiNotice {
-                text: message,
-                is_error: true,
-            });
+            // 对话框仍打开时只显示内联错误，避免与右下角 toast 双显；
+            // 仅在窗口已关闭（内联不可见）时推 toast。
+            if !state.open {
+                notices.push(UiNotice {
+                    text: message,
+                    is_error: true,
+                });
+            }
         }
         Err(TryRecvError::Closed) => {
             let message = strings::command_failed(&SessionError::ChannelClosed.to_string());
             state.error = Some(message.clone());
-            notices.push(UiNotice {
-                text: message,
-                is_error: true,
-            });
+            if !state.open {
+                notices.push(UiNotice {
+                    text: message,
+                    is_error: true,
+                });
+            }
         }
     }
 }
@@ -408,9 +452,18 @@ pub struct AddRequest {
 /// - `start_paused = !start_now`；
 /// - 检视仍在进行时阻止提交。
 pub fn build_add_request(state: &AddDialogState) -> Result<AddRequest, String> {
+    validate_add_request(state).map_err(|err| err.message)
+}
+
+/// 带字段归属的添加校验：错误文案与 [`build_add_request`] 完全一致，
+/// 额外标记出错字段，供界面内联高亮与一次性聚焦。
+fn validate_add_request(state: &AddDialogState) -> Result<AddRequest, AddValidationError> {
     let save_text = state.save_path.trim();
     if save_text.is_empty() {
-        return Err(strings::ADD_SAVE_PATH_REQUIRED.to_owned());
+        return Err(AddValidationError::new(
+            AddErrorField::SavePath,
+            strings::ADD_SAVE_PATH_REQUIRED,
+        ));
     }
     let options = |file_priorities: Vec<FilePriority>| AddTorrentOptions {
         save_path: PathBuf::from(save_text),
@@ -426,11 +479,17 @@ pub fn build_add_request(state: &AddDialogState) -> Result<AddRequest, String> {
         });
     }
     if state.pending_inspect.is_some() {
-        return Err(strings::ADD_INSPECT_IN_PROGRESS.to_owned());
+        return Err(AddValidationError::new(
+            AddErrorField::Inspect,
+            strings::ADD_INSPECT_IN_PROGRESS,
+        ));
     }
     let trimmed = state.text_source.trim();
     if trimmed.is_empty() {
-        return Err(strings::ADD_SOURCE_REQUIRED.to_owned());
+        return Err(AddValidationError::new(
+            AddErrorField::Source,
+            strings::ADD_SOURCE_REQUIRED,
+        ));
     }
     match parse_add_source(trimmed) {
         Ok(source) => Ok(AddRequest {
@@ -438,23 +497,26 @@ pub fn build_add_request(state: &AddDialogState) -> Result<AddRequest, String> {
             options: options(Vec::new()),
         }),
         Err(detail) => {
-            if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+            let message = if trimmed.to_ascii_lowercase().starts_with("magnet:") {
                 // 磁力链接保留解析器给出的具体原因（已带中文前缀）。
-                Err(strings::add_source_invalid(&detail))
+                strings::add_source_invalid(&detail)
             } else {
                 // 非磁力/HTTP(S) 输入：session 的解析提示为英文，这里使用本地化固定文案。
-                Err(strings::ADD_SOURCE_INVALID.to_owned())
-            }
+                strings::ADD_SOURCE_INVALID.to_owned()
+            };
+            Err(AddValidationError::new(AddErrorField::Source, message))
         }
     }
 }
 
 fn submit_add(state: &mut AddDialogState, client: &SessionClient) {
     state.error = None;
+    state.error_field = None;
+    state.focus_field = None;
     if state.pending_add.is_some() {
         return;
     }
-    match build_add_request(state) {
+    match validate_add_request(state) {
         Ok(request) => {
             let result = match request.source {
                 AddTorrentSource::Magnet(magnet) => client.add_magnet(magnet, request.options),
@@ -465,16 +527,130 @@ fn submit_add(state: &mut AddDialogState, client: &SessionClient) {
                 Ok(receiver) => {
                     state.pending_add = Some(receiver);
                     state.error = None;
+                    state.error_field = None;
+                    state.focus_field = None;
                 }
                 Err(err) => {
+                    // 命令发送失败不属于某个输入字段，仅展示全局错误。
                     state.error = Some(strings::command_failed(&err.to_string()));
                 }
             }
         }
-        Err(message) => {
-            state.error = Some(message);
+        Err(err) => {
+            state.error = Some(err.message.clone());
+            state.error_field = Some(err.field);
+            state.focus_field = Some(err.field);
         }
     }
+}
+
+/// 出错输入框的淡红底色（仅用于内联高亮，不改变文本/边框语义）。
+fn field_error_background() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(220, 80, 80, 42)
+}
+
+/// 计算对话框主体滚动区的最大高度：优先跟随窗口可用高度（为底部按钮栏预留 `reserve`），
+/// 窗口高度未知（自动尺寸首帧）时回退到 `max`，并限制在 `min..=max`。
+fn dialog_scroll_max_height(ui: &egui::Ui, reserve: f32, min: f32, max: f32) -> f32 {
+    let available = ui.available_height();
+    if available.is_finite() {
+        (available - reserve).clamp(min, max)
+    } else {
+        max
+    }
+}
+
+/// 单行输入框在本帧因 Enter 失去焦点时返回 true（egui 单行 TextEdit 会在 Enter 时
+/// 主动交出焦点）。若本帧存在输入法组合/上屏事件，则视为用户正在用 Enter 确认候选词，
+/// 不触发提交，避免与中文输入法冲突。
+fn field_enter_submit(ctx: &egui::Context, response: &egui::Response) -> bool {
+    if !response.lost_focus() {
+        return false;
+    }
+    let ime_composing = ctx.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Ime(
+                    egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)
+                )
+            )
+        })
+    });
+    if ime_composing {
+        return false;
+    }
+    ctx.input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+/// 消费本帧集成层注入的第一个 `Event::Paste`（“粘贴”按钮经 `RequestPaste` 异步触发）。
+/// 仅在点击“粘贴”后的下一帧调用，避免抢走输入框原生 Ctrl+V 的粘贴事件。
+fn take_pending_paste(ctx: &egui::Context) -> Option<String> {
+    ctx.input_mut(|input| {
+        let mut pasted = None;
+        input.events.retain(|event| {
+            if let egui::Event::Paste(text) = event {
+                if pasted.is_none() {
+                    pasted = Some(text.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        pasted
+    })
+}
+
+/// 来源输入框的即时校验提示（不阻塞提交）：返回 `(是否有效, 提示文案)`；
+/// 空内容或已选定并检视 `.torrent` 文件（文件模式优先）时不显示提示。
+fn source_live_hint(text: &str, has_inspection: bool) -> Option<(bool, String)> {
+    if has_inspection {
+        return None;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match parse_add_source(trimmed) {
+        Ok(AddTorrentSource::Magnet(_)) => Some((
+            true,
+            strings::ADD_SOURCE_HINT_VALID_MAGNET.to_owned(),
+        )),
+        Ok(AddTorrentSource::Url(_)) => Some((
+            true,
+            strings::ADD_SOURCE_HINT_VALID_URL.to_owned(),
+        )),
+        // 文本解析不会产生 File 变体；此处仅为穷尽匹配。
+        Ok(AddTorrentSource::File(_)) => None,
+        Err(_) => Some((false, strings::ADD_SOURCE_HINT_INVALID.to_owned())),
+    }
+}
+
+/// 模态框主体滚动区的最大高度：仅依据恒定的屏幕内容高度计算（不读取
+/// `ui.available_height()`，避免与自尺寸 Modal Area 形成逐帧尺寸反馈而抖动），
+/// 为固定的标题与底部按钮栏预留 `reserve`，并限制在 `min..=max`。
+fn modal_scroll_max_height(ui: &egui::Ui, reserve: f32, min: f32, max: f32) -> f32 {
+    let screen_h = ui.ctx().content_rect().height();
+    (screen_h - reserve).clamp(min, max)
+}
+
+/// 模态框打开后的首帧把焦点放到指定按钮（删除/注册表确认默认焦点放在“取消”，
+/// 防止误触确认）。用 ctx 临时数据记录是否已聚焦，避免后续帧反复抢焦点；
+/// 模态框关闭时调用 [`clear_modal_focus_marker`] 清除标记，使下次打开重新聚焦。
+fn focus_button_on_open(ctx: &egui::Context, marker: egui::Id, response: &egui::Response) {
+    let already = ctx.data(|data| data.get_temp::<bool>(marker).unwrap_or(false));
+    if !already {
+        response.request_focus();
+        ctx.data_mut(|data| data.insert_temp(marker, true));
+    }
+}
+
+/// 清除 [`focus_button_on_open`] 写入的一次性焦点标记。
+fn clear_modal_focus_marker(ctx: &egui::Context, marker: egui::Id) {
+    ctx.data_mut(|data| {
+        data.remove_temp::<bool>(marker);
+    });
 }
 
 /// 渲染添加任务对话框并推进其异步检视/添加命令；每帧调用。
@@ -501,9 +677,22 @@ pub fn show_add_dialog(
         return;
     }
 
+    // “粘贴”按钮经 RequestPaste 在下一帧注入 Event::Paste；仅在等待期间消费，
+    // 避免抢走输入框原生 Ctrl+V 的粘贴事件。
+    if state.paste_requested {
+        state.paste_requested = false;
+        if let Some(text) = take_pending_paste(ctx) {
+            state.text_source = text;
+            state.error = None;
+            state.error_field = None;
+            state.focus_field = None;
+        }
+    }
+
     let mut open = true;
     let mut cancel = false;
     let mut submit = false;
+    let mut clear_file = false;
     let _ = egui::Window::new(strings::ADD_DIALOG_TITLE)
         .open(&mut open)
         .collapsible(false)
@@ -522,15 +711,65 @@ pub fn show_add_dialog(
                 pending_inspect,
                 file_dialog,
                 dir_dialog,
+                error_field,
+                focus_field,
+                paste_requested,
                 ..
             } = state;
 
+            // 主体内容整体可滚动；底部按钮栏固定在滚动区之外，小窗口高度下仍可操作。
+            let scroll_max = dialog_scroll_max_height(ui, 58.0, 180.0, 470.0);
+            egui::ScrollArea::vertical()
+                .id_salt("add_dialog_scroll")
+                .auto_shrink([false, true])
+                .max_height(scroll_max)
+                .show(ui, |ui| {
             ui.label(strings::ADD_SOURCE_LABEL);
-            ui.add(
-                egui::TextEdit::singleline(text_source)
-                    .hint_text(strings::ADD_SOURCE_HINT)
-                    .desired_width(f32::INFINITY),
-            );
+            let source_invalid = *error_field == Some(AddErrorField::Source);
+            let live_hint = source_live_hint(text_source, inspection.is_some());
+            let mut source_edit = egui::TextEdit::singleline(text_source)
+                .hint_text(strings::ADD_SOURCE_HINT)
+                .desired_width(f32::INFINITY);
+            if source_invalid {
+                source_edit = source_edit.background_color(field_error_background());
+            }
+            let source_response = ui.add(source_edit);
+            #[cfg(test)]
+            probe::record_source_edit_id(source_response.id);
+            if *focus_field == Some(AddErrorField::Source) {
+                source_response.request_focus();
+            }
+            if field_enter_submit(ctx, &source_response) {
+                submit = true;
+            }
+            ui.horizontal(|ui| {
+                if ui.button(strings::ADD_PASTE).clicked() {
+                    *paste_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                if ui.button(strings::ADD_CLEAR).clicked() {
+                    text_source.clear();
+                    *error = None;
+                    *error_field = None;
+                    *focus_field = None;
+                }
+            });
+            // 即时校验提示（非阻塞）：有效绿色、无效红色；提交校验失败时以内联错误为准，避免重复。
+            if !source_invalid {
+                if let Some((valid, hint)) = live_hint {
+                    let color = if valid {
+                        egui::Color32::from_rgb(90, 160, 110)
+                    } else {
+                        ERROR_TEXT
+                    };
+                    ui.colored_label(color, hint);
+                }
+            }
+            if source_invalid {
+                if let Some(message) = error.as_ref() {
+                    ui.colored_label(ERROR_TEXT, message.as_str());
+                }
+            }
             ui.label(strings::ADD_SOURCE_HELP);
             ui.add_space(8.0);
 
@@ -549,7 +788,12 @@ pub fn show_add_dialog(
                 }
             });
             if let Some(path) = selected_file.as_ref() {
-                ui.label(strings::add_selected_file(&path.display().to_string()));
+                ui.horizontal(|ui| {
+                    ui.label(strings::add_selected_file(&path.display().to_string()));
+                    if ui.button(strings::ADD_CLEAR_FILE).clicked() {
+                        clear_file = true;
+                    }
+                });
             }
             if let Some(inspection) = inspection.as_ref() {
                 ui.add_space(4.0);
@@ -616,17 +860,43 @@ pub fn show_add_dialog(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(strings::ADD_SAVE_PATH_LABEL);
-                ui.add(egui::TextEdit::singleline(save_path).desired_width(360.0));
+                let path_invalid = *error_field == Some(AddErrorField::SavePath);
+                let mut path_edit =
+                    egui::TextEdit::singleline(save_path).desired_width(360.0);
+                if path_invalid {
+                    path_edit = path_edit.background_color(field_error_background());
+                }
+                let path_response = ui.add(path_edit);
+                if *focus_field == Some(AddErrorField::SavePath) {
+                    path_response.request_focus();
+                }
+                if field_enter_submit(ctx, &path_response) {
+                    submit = true;
+                }
                 if ui.button(strings::DIALOG_BROWSE).clicked() {
                     dir_dialog.pick_directory();
                 }
             });
-            ui.checkbox(start_now, strings::ADD_START_NOW);
-            if let Some(message) = error.as_ref() {
-                ui.add_space(4.0);
-                ui.colored_label(ERROR_TEXT, message.as_str());
+            if *error_field == Some(AddErrorField::SavePath) {
+                if let Some(message) = error.as_ref() {
+                    ui.colored_label(ERROR_TEXT, message.as_str());
+                }
             }
-            ui.add_space(4.0);
+            ui.checkbox(start_now, strings::ADD_START_NOW);
+            // 检视进行中错误（无对应文本框）与无字段归属的全局错误在主体内展示；
+            // 来源/路径字段错误已内联到各自字段下方，避免重复。
+            if *error_field == Some(AddErrorField::Inspect) || error_field.is_none() {
+                if let Some(message) = error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.colored_label(ERROR_TEXT, message.as_str());
+                }
+            }
+            // 一次性焦点请求已消费，避免每帧重复抢焦点。
+            *focus_field = None;
+            }); // 结束主体 ScrollArea
+
+            // 固定底部按钮栏（不随主体滚动）。
+            ui.add_space(2.0);
             ui.separator();
             ui.horizontal(|ui| {
                 let busy = pending_add.is_some();
@@ -646,18 +916,25 @@ pub fn show_add_dialog(
                     ui.spinner();
                     ui.label(strings::ADD_SUBMITTING);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(strings::DIALOG_KEYBOARD_HINT)
+                            .weak()
+                            .small(),
+                    );
+                });
             });
         });
 
-    if cancel || !open {
-        state.reset_after_close();
-        return;
-    }
-    if submit {
-        submit_add(state, client);
+    // 清除已选 .torrent（在窗口闭包外执行，避免与闭包内的可变借用冲突）。
+    if clear_file {
+        clear_inspection(state);
+        state.error = None;
+        state.error_field = None;
+        state.focus_field = None;
     }
 
-    // 文件/目录选择窗口在同一帧内驱动并消费选择结果（选择窗口为模态，覆盖在添加窗口之上）。
+    // 先驱动文件/目录选择窗口：其 Esc 快捷键会消费 Esc 事件，避免误关添加对话框。
     state.file_dialog.update(ctx);
     if let Some(path) = state.file_dialog.take_picked() {
         begin_inspect(state, client, path);
@@ -666,6 +943,20 @@ pub fn show_add_dialog(
     if let Some(dir) = state.dir_dialog.take_picked() {
         state.save_path = dir.display().to_string();
         state.error = None;
+        state.error_field = None;
+        state.focus_field = None;
+    }
+
+    // Esc 关闭添加对话框（文件/目录选择器未消费该键时才会到达这里）。
+    let esc_pressed =
+        ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+
+    if cancel || !open || esc_pressed {
+        state.reset_after_close();
+        return;
+    }
+    if submit {
+        submit_add(state, client);
     }
 }
 
@@ -732,47 +1023,118 @@ impl SettingsDraft {
 
     /// 校验草稿并以 `base` 为底生成完整配置（保留未来新增字段）。
     pub fn to_config(&self, base: &SessionConfig) -> Result<SessionConfig, String> {
-        let listen_port = parse_u16_in_range(&self.listen_port, 1, 65535)
-            .map_err(|err| strings::settings_field_error(strings::SETTINGS_LISTEN_PORT, &err))?;
-        let max_connections =
-            parse_usize_in_range(&self.max_connections, 1, 200).map_err(|err| {
-                strings::settings_field_error(strings::SETTINGS_MAX_CONNECTIONS, &err)
-            })?;
-        let max_active_downloads = parse_usize_in_range(&self.max_active_downloads, 1, 1024)
-            .map_err(|err| {
-                strings::settings_field_error(strings::SETTINGS_MAX_ACTIVE_DOWNLOADS, &err)
-            })?;
-        let max_active_seeds =
-            parse_usize_in_range(&self.max_active_seeds, 1, 1024).map_err(|err| {
-                strings::settings_field_error(strings::SETTINGS_MAX_ACTIVE_SEEDS, &err)
-            })?;
+        self.validate(base).map_err(|err| err.message)
+    }
+
+    /// 聚合校验：一次性收集全部字段错误（按固定字段顺序），全部合法时才构造完整配置。
+    /// 错误文案与 [`SettingsDraft::to_config`] 完全一致，供界面按字段内联展示。
+    fn validate_all(
+        &self,
+        base: &SessionConfig,
+    ) -> Result<SessionConfig, Vec<SettingsValidationError>> {
+        let mut errors = Vec::new();
+        let tagged = |field: SettingsField, label: &'static str, detail: String| {
+            SettingsValidationError {
+                field,
+                message: strings::settings_field_error(label, &detail),
+            }
+        };
+
+        let listen_port = match parse_u16_in_range(&self.listen_port, 1, 65535) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                errors.push(tagged(
+                    SettingsField::ListenPort,
+                    strings::SETTINGS_LISTEN_PORT,
+                    err,
+                ));
+                None
+            }
+        };
+        let max_connections = match parse_usize_in_range(&self.max_connections, 1, 200) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                errors.push(tagged(
+                    SettingsField::MaxConnections,
+                    strings::SETTINGS_MAX_CONNECTIONS,
+                    err,
+                ));
+                None
+            }
+        };
+        let max_active_downloads =
+            match parse_usize_in_range(&self.max_active_downloads, 1, 1024) {
+                Ok(value) => Some(value),
+                Err(err) => {
+                    errors.push(tagged(
+                        SettingsField::MaxActiveDownloads,
+                        strings::SETTINGS_MAX_ACTIVE_DOWNLOADS,
+                        err,
+                    ));
+                    None
+                }
+            };
+        let max_active_seeds = match parse_usize_in_range(&self.max_active_seeds, 1, 1024) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                errors.push(tagged(
+                    SettingsField::MaxActiveSeeds,
+                    strings::SETTINGS_MAX_ACTIVE_SEEDS,
+                    err,
+                ));
+                None
+            }
+        };
         // 文本未修改（忽略首尾空白）时沿用原始精确值，避免非 1024 整数倍限速被 KiB 取整截断。
-        let download_limit = if self.download_limit_kib.trim() == self.original_download_limit_text
-        {
+        let download_limit = if self.download_limit_kib.trim() == self.original_download_limit_text {
             self.original_download_limit
         } else {
-            parse_kib_limit(&self.download_limit_kib).map_err(|err| {
-                strings::settings_field_error(strings::SETTINGS_DOWNLOAD_LIMIT, &err)
-            })?
+            match parse_kib_limit(&self.download_limit_kib) {
+                Ok(value) => value,
+                Err(err) => {
+                    errors.push(tagged(
+                        SettingsField::DownloadLimit,
+                        strings::SETTINGS_DOWNLOAD_LIMIT,
+                        err,
+                    ));
+                    None
+                }
+            }
         };
         let upload_limit = if self.upload_limit_kib.trim() == self.original_upload_limit_text {
             self.original_upload_limit
         } else {
-            parse_kib_limit(&self.upload_limit_kib).map_err(|err| {
-                strings::settings_field_error(strings::SETTINGS_UPLOAD_LIMIT, &err)
-            })?
+            match parse_kib_limit(&self.upload_limit_kib) {
+                Ok(value) => value,
+                Err(err) => {
+                    errors.push(tagged(
+                        SettingsField::UploadLimit,
+                        strings::SETTINGS_UPLOAD_LIMIT,
+                        err,
+                    ));
+                    None
+                }
+            }
         };
         let download_dir = self.download_dir.trim();
         if download_dir.is_empty() {
-            return Err(strings::SETTINGS_ERR_DOWNLOAD_DIR.to_owned());
+            errors.push(SettingsValidationError {
+                field: SettingsField::DownloadDir,
+                message: strings::SETTINGS_ERR_DOWNLOAD_DIR.to_owned(),
+            });
         }
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
         Ok(SessionConfig {
-            listen_port,
+            listen_port: listen_port.expect("all fields validated"),
             download_limit,
             upload_limit,
-            max_active_downloads,
-            max_active_seeds,
-            max_connections,
+            max_active_downloads: max_active_downloads.expect("all fields validated"),
+            max_active_seeds: max_active_seeds.expect("all fields validated"),
+            max_connections: max_connections.expect("all fields validated"),
             download_dir: PathBuf::from(download_dir),
             dht_enabled: self.dht_enabled,
             pex_enabled: self.pex_enabled,
@@ -781,6 +1143,16 @@ impl SettingsDraft {
             start_minimized: self.start_minimized,
             ..base.clone()
         })
+    }
+
+    /// 带字段归属的单错误校验（返回首个出错字段）：错误文案与
+    /// [`SettingsDraft::to_config`] 完全一致，供既有调用与测试使用。
+    fn validate(
+        &self,
+        base: &SessionConfig,
+    ) -> Result<SessionConfig, SettingsValidationError> {
+        self.validate_all(base)
+            .map_err(|mut errors| errors.remove(0))
     }
 }
 
@@ -809,6 +1181,25 @@ impl RegistryAction {
     }
 }
 
+/// 设置对话框校验失败时关联的字段（用于内联高亮、聚焦与 tooltip 定位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsField {
+    ListenPort,
+    MaxConnections,
+    MaxActiveDownloads,
+    MaxActiveSeeds,
+    DownloadLimit,
+    UploadLimit,
+    DownloadDir,
+}
+
+/// 带字段归属的设置校验错误；`message` 与旧版 `SettingsDraft::to_config` 完全一致。
+#[derive(Debug, Clone)]
+struct SettingsValidationError {
+    field: SettingsField,
+    message: String,
+}
+
 /// 设置对话框状态。
 pub struct SettingsDialogState {
     pub open: bool,
@@ -821,6 +1212,12 @@ pub struct SettingsDialogState {
     pub notice: Option<(String, bool)>,
     /// 下载目录选择窗口（Task 8 扩展时可复用）。
     pub(crate) dir_dialog: FileDialog,
+    /// 提交校验失败时关联的首个出错字段（驱动全局错误行门控与一次性聚焦）。
+    error_field: Option<SettingsField>,
+    /// 一次性焦点请求：提交失败后的下一帧把焦点放到首个出错字段，消费后即清空。
+    focus_field: Option<SettingsField>,
+    /// 最近一次提交校验收集到的全部字段错误（按字段内联展示，支持一次报多个）。
+    field_errors: Vec<SettingsValidationError>,
 }
 
 /// 以草稿中的下载目录作为目录选择器的初始目录（空白时不覆盖 crate 默认值）。
@@ -853,6 +1250,9 @@ impl SettingsDialogState {
             registry_confirm: None,
             notice: None,
             dir_dialog,
+            error_field: None,
+            focus_field: None,
+            field_errors: Vec::new(),
         }
     }
 
@@ -865,71 +1265,206 @@ impl SettingsDialogState {
     }
 }
 
+/// 设置分节标题：首节仅留少量上间距，后续分节用分隔线 + 标题层级明确分组。
+fn settings_section_header(ui: &mut egui::Ui, title: &str, first: bool) {
+    if first {
+        ui.add_space(2.0);
+    } else {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+    }
+    ui.heading(title);
+    ui.add_space(2.0);
+}
+
+impl SettingsField {
+    /// 是否为只接受非负整数的数字字段（下载目录是路径，不做数字过滤）。
+    fn is_numeric(self) -> bool {
+        !matches!(self, SettingsField::DownloadDir)
+    }
+}
+
+/// 从聚合校验结果中查找某字段的错误文案（用于紧贴该字段内联展示）。
+fn settings_field_error_for<'a>(
+    errors: &'a [SettingsValidationError],
+    field: SettingsField,
+) -> Option<&'a str> {
+    errors
+        .iter()
+        .find(|error| error.field == field)
+        .map(|error| error.message.as_str())
+}
+
+/// 数字输入框过滤：仅保留 ASCII 数字字符。键入与粘贴都会经 TextEdit 变更绑定字符串，
+/// 在 `ui.add` 之后统一 `retain` 即可同时覆盖键盘输入与剪贴板粘贴两条路径。
+fn filter_numeric_input(value: &mut String) {
+    value.retain(|c| c.is_ascii_digit());
+}
+
+/// 渲染设置网格中的一个字段：第一行为标签 + 输入框（均带悬停说明），出错时红底高亮、
+/// 下一帧聚焦、数字字段即时过滤非数字字符，并支持单行输入框按 Enter 提交；
+/// 若该字段有校验错误，第二行在输入框列内联展示错误文案。本函数自行结束网格行。
+#[allow(clippy::too_many_arguments)]
+fn settings_field_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    value: &mut String,
+    field: SettingsField,
+    field_errors: &[SettingsValidationError],
+    focus_field: &mut Option<SettingsField>,
+    enter_submit: &mut bool,
+) {
+    let error_message = settings_field_error_for(field_errors, field);
+    let invalid = error_message.is_some();
+
+    ui.label(label).on_hover_text(tooltip);
+    let mut edit = egui::TextEdit::singleline(value).desired_width(140.0);
+    if invalid {
+        edit = edit.background_color(field_error_background());
+    }
+    let response = ui.add(edit);
+    #[cfg(test)]
+    probe::record_settings_field_id(field, response.id);
+    if *focus_field == Some(field) {
+        response.request_focus();
+    }
+    if field_enter_submit(ui.ctx(), &response) {
+        *enter_submit = true;
+    }
+    response.on_hover_text(tooltip);
+    if field.is_numeric() {
+        filter_numeric_input(value);
+    }
+    ui.end_row();
+
+    // 错误文案放在第二列（输入框列），紧贴对应字段下方；第一列留空保持对齐。
+    if let Some(message) = error_message {
+        ui.label("");
+        ui.colored_label(ERROR_TEXT, message);
+        ui.end_row();
+    }
+}
+
 fn show_settings_sections(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
     dir_dialog: &mut FileDialog,
     registry_click: &mut Option<RegistryAction>,
+    field_errors: &[SettingsValidationError],
+    focus_field: &mut Option<SettingsField>,
+    enter_submit: &mut bool,
 ) {
-    ui.strong(strings::SETTINGS_SECTION_CONNECTION);
+    settings_section_header(ui, strings::SETTINGS_SECTION_CONNECTION, true);
     egui::Grid::new("settings_connection_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label(strings::SETTINGS_LISTEN_PORT);
-            ui.add(egui::TextEdit::singleline(&mut draft.listen_port).desired_width(140.0));
-            ui.end_row();
-            ui.label(strings::SETTINGS_MAX_CONNECTIONS);
-            ui.add(egui::TextEdit::singleline(&mut draft.max_connections).desired_width(140.0));
-            ui.end_row();
-            ui.label(strings::settings_restart_hint(
-                strings::SETTINGS_MAX_ACTIVE_DOWNLOADS,
-            ));
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.max_active_downloads).desired_width(140.0),
+            settings_field_row(
+                ui,
+                strings::SETTINGS_LISTEN_PORT,
+                strings::SETTINGS_TIP_LISTEN_PORT,
+                &mut draft.listen_port,
+                SettingsField::ListenPort,
+                field_errors,
+                focus_field,
+                enter_submit,
             );
-            ui.end_row();
-            ui.label(strings::settings_restart_hint(
-                strings::SETTINGS_MAX_ACTIVE_SEEDS,
-            ));
-            ui.add(egui::TextEdit::singleline(&mut draft.max_active_seeds).desired_width(140.0));
-            ui.end_row();
+            settings_field_row(
+                ui,
+                strings::SETTINGS_MAX_CONNECTIONS,
+                strings::SETTINGS_TIP_MAX_CONNECTIONS,
+                &mut draft.max_connections,
+                SettingsField::MaxConnections,
+                field_errors,
+                focus_field,
+                enter_submit,
+            );
+            settings_field_row(
+                ui,
+                &strings::settings_restart_hint(strings::SETTINGS_MAX_ACTIVE_DOWNLOADS),
+                strings::SETTINGS_TIP_MAX_ACTIVE_DOWNLOADS,
+                &mut draft.max_active_downloads,
+                SettingsField::MaxActiveDownloads,
+                field_errors,
+                focus_field,
+                enter_submit,
+            );
+            settings_field_row(
+                ui,
+                &strings::settings_restart_hint(strings::SETTINGS_MAX_ACTIVE_SEEDS),
+                strings::SETTINGS_TIP_MAX_ACTIVE_SEEDS,
+                &mut draft.max_active_seeds,
+                SettingsField::MaxActiveSeeds,
+                field_errors,
+                focus_field,
+                enter_submit,
+            );
         });
 
-    ui.add_space(10.0);
-    ui.strong(strings::SETTINGS_SECTION_DIRECTORIES);
-    ui.label(strings::SETTINGS_DOWNLOAD_DIR);
+    settings_section_header(ui, strings::SETTINGS_SECTION_DIRECTORIES, false);
+    let dir_error = settings_field_error_for(field_errors, SettingsField::DownloadDir);
+    let dir_invalid = dir_error.is_some();
+    ui.label(strings::SETTINGS_DOWNLOAD_DIR)
+        .on_hover_text(strings::SETTINGS_TIP_DOWNLOAD_DIR);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut draft.download_dir).desired_width(380.0));
+        let mut dir_edit =
+            egui::TextEdit::singleline(&mut draft.download_dir).desired_width(380.0);
+        if dir_invalid {
+            dir_edit = dir_edit.background_color(field_error_background());
+        }
+        let dir_response = ui.add(dir_edit);
+        if *focus_field == Some(SettingsField::DownloadDir) {
+            dir_response.request_focus();
+        }
+        if field_enter_submit(ui.ctx(), &dir_response) {
+            *enter_submit = true;
+        }
+        dir_response.on_hover_text(strings::SETTINGS_TIP_DOWNLOAD_DIR);
         if ui.button(strings::DIALOG_BROWSE).clicked() {
             seed_dir_dialog(dir_dialog, &draft.download_dir);
             dir_dialog.pick_directory();
         }
     });
+    if let Some(message) = dir_error {
+        ui.colored_label(ERROR_TEXT, message);
+    }
 
-    ui.add_space(10.0);
-    ui.strong(strings::SETTINGS_SECTION_LIMITS);
+    settings_section_header(ui, strings::SETTINGS_SECTION_LIMITS, false);
     egui::Grid::new("settings_limits_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label(strings::SETTINGS_DOWNLOAD_LIMIT);
-            ui.add(egui::TextEdit::singleline(&mut draft.download_limit_kib).desired_width(140.0));
-            ui.end_row();
-            ui.label(strings::SETTINGS_UPLOAD_LIMIT);
-            ui.add(egui::TextEdit::singleline(&mut draft.upload_limit_kib).desired_width(140.0));
-            ui.end_row();
+            settings_field_row(
+                ui,
+                strings::SETTINGS_DOWNLOAD_LIMIT,
+                strings::SETTINGS_TIP_DOWNLOAD_LIMIT,
+                &mut draft.download_limit_kib,
+                SettingsField::DownloadLimit,
+                field_errors,
+                focus_field,
+                enter_submit,
+            );
+            settings_field_row(
+                ui,
+                strings::SETTINGS_UPLOAD_LIMIT,
+                strings::SETTINGS_TIP_UPLOAD_LIMIT,
+                &mut draft.upload_limit_kib,
+                SettingsField::UploadLimit,
+                field_errors,
+                focus_field,
+                enter_submit,
+            );
         });
     ui.label(strings::SETTINGS_LIMIT_HINT);
 
-    ui.add_space(10.0);
-    ui.strong(strings::SETTINGS_SECTION_PROTOCOL);
+    settings_section_header(ui, strings::SETTINGS_SECTION_PROTOCOL, false);
     ui.checkbox(&mut draft.pex_enabled, strings::SETTINGS_ENABLE_PEX);
     ui.checkbox(&mut draft.dht_enabled, strings::SETTINGS_ENABLE_DHT);
     ui.label(strings::SETTINGS_DHT_NOTE);
 
-    ui.add_space(10.0);
-    ui.strong(strings::SETTINGS_SECTION_TRAY);
+    settings_section_header(ui, strings::SETTINGS_SECTION_TRAY, false);
     ui.checkbox(
         &mut draft.start_minimized,
         strings::SETTINGS_START_MINIMIZED,
@@ -940,8 +1475,7 @@ fn show_settings_sections(
     );
     ui.checkbox(&mut draft.close_to_tray, strings::SETTINGS_CLOSE_TO_TRAY);
 
-    ui.add_space(10.0);
-    ui.strong(strings::SETTINGS_SECTION_ASSOCIATION);
+    settings_section_header(ui, strings::SETTINGS_SECTION_ASSOCIATION, false);
     ui.label(strings::SETTINGS_ASSOCIATION_HINT);
     ui.horizontal(|ui| {
         if ui.button(strings::REGISTRY_BUTTON_TORRENT).clicked() {
@@ -953,34 +1487,55 @@ fn show_settings_sections(
     });
 }
 
-/// 校验草稿并提交保存；校验或发送失败同时写入内联错误与通知（toast）。
+/// 校验草稿并提交保存：校验失败时一次收集全部字段错误并按字段内联展示（首个字段高亮聚焦）；
+/// 对话框仍打开时错误只走内联、不推 toast，仅在窗口已关闭（内联不可见）时才补通知。
 fn submit_settings(
     state: &mut SettingsDialogState,
     client: &SessionClient,
     settings: &SessionConfig,
     notices: &mut Vec<UiNotice>,
 ) {
-    match state.draft.to_config(settings) {
+    state.error_field = None;
+    state.focus_field = None;
+    state.field_errors.clear();
+    match state.draft.validate_all(settings) {
         Ok(config) => match client.update_config(config) {
             Ok(receiver) => {
                 state.pending_save = Some(receiver);
                 state.error = None;
+                state.error_field = None;
+                state.focus_field = None;
+                state.field_errors.clear();
             }
             Err(err) => {
+                // 命令发送失败不属于某个输入字段，仅展示全局错误。
                 let message = strings::command_failed(&err.to_string());
                 state.error = Some(message.clone());
+                // 对话框仍打开时只内联，避免与 toast 双显；关闭后才推通知。
+                if !state.open {
+                    notices.push(UiNotice {
+                        text: message,
+                        is_error: true,
+                    });
+                }
+            }
+        },
+        Err(errors) => {
+            // 一次收集全部字段错误：全部按字段内联展示，首个字段红底高亮并聚焦。
+            let first = errors
+                .first()
+                .expect("validation returns at least one error")
+                .clone();
+            state.field_errors = errors;
+            state.error = Some(first.message.clone());
+            state.error_field = Some(first.field);
+            state.focus_field = Some(first.field);
+            if !state.open {
                 notices.push(UiNotice {
-                    text: message,
+                    text: first.message,
                     is_error: true,
                 });
             }
-        },
-        Err(message) => {
-            state.error = Some(message.clone());
-            notices.push(UiNotice {
-                text: message,
-                is_error: true,
-            });
         }
     }
 }
@@ -1015,19 +1570,24 @@ pub fn show_settings_dialog(
             Ok(Err(err)) => {
                 let message = strings::settings_save_failed(&err.to_string());
                 state.error = Some(message.clone());
-                notices.push(UiNotice {
-                    text: message,
-                    is_error: true,
-                });
+                // 对话框仍打开时只内联显示，避免与 toast 双显；关闭后内联不可见才 toast。
+                if !state.open {
+                    notices.push(UiNotice {
+                        text: message,
+                        is_error: true,
+                    });
+                }
             }
             Err(TryRecvError::Closed) => {
                 let message =
                     strings::settings_save_failed(&SessionError::ChannelClosed.to_string());
                 state.error = Some(message.clone());
-                notices.push(UiNotice {
-                    text: message,
-                    is_error: true,
-                });
+                if !state.open {
+                    notices.push(UiNotice {
+                        text: message,
+                        is_error: true,
+                    });
+                }
             }
         }
     }
@@ -1039,6 +1599,7 @@ pub fn show_settings_dialog(
     let mut open = true;
     let mut save_clicked = false;
     let mut cancel_clicked = false;
+    let mut enter_submit = false;
     let mut registry_click: Option<RegistryAction> = None;
     let _ = egui::Window::new(strings::SETTINGS_DIALOG_TITLE)
         .open(&mut open)
@@ -1051,19 +1612,37 @@ pub fn show_settings_dialog(
                 error,
                 pending_save,
                 dir_dialog,
+                error_field,
+                focus_field,
+                field_errors,
                 ..
             } = state;
+            // 主体滚动区高度跟随窗口可用高度，为底部错误行与按钮栏预留空间。
+            let scroll_max = dialog_scroll_max_height(ui, 92.0, 180.0, 480.0);
             egui::ScrollArea::vertical()
                 .id_salt("settings_dialog_scroll")
                 .auto_shrink([false, true])
-                .max_height(460.0)
+                .max_height(scroll_max)
                 .show(ui, |ui| {
-                    show_settings_sections(ui, draft, dir_dialog, &mut registry_click);
+                    show_settings_sections(
+                        ui,
+                        draft,
+                        dir_dialog,
+                        &mut registry_click,
+                        field_errors.as_slice(),
+                        &mut *focus_field,
+                        &mut enter_submit,
+                    );
                 });
-            if let Some(message) = error.as_ref() {
-                ui.add_space(4.0);
-                ui.colored_label(ERROR_TEXT, message.as_str());
+            // 字段级校验错误已内联到对应分组；这里仅展示无字段归属的错误（如保存命令失败）。
+            if error_field.is_none() {
+                if let Some(message) = error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.colored_label(ERROR_TEXT, message.as_str());
+                }
             }
+            // 一次性焦点请求已消费，避免每帧重复抢焦点。
+            *focus_field = None;
             ui.add_space(4.0);
             ui.separator();
             ui.horizontal(|ui| {
@@ -1084,12 +1663,22 @@ pub fn show_settings_dialog(
                     ui.spinner();
                     ui.label(strings::SETTINGS_SAVING);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(strings::DIALOG_KEYBOARD_HINT)
+                            .weak()
+                            .small(),
+                    );
+                });
             });
         });
 
     if cancel_clicked || !open {
         state.open = false;
         state.error = None;
+        state.error_field = None;
+        state.focus_field = None;
+        state.field_errors.clear();
         state.registry_confirm = None;
         state.dir_dialog = FileDialog::new();
         return None;
@@ -1097,7 +1686,8 @@ pub fn show_settings_dialog(
     if let Some(action) = registry_click {
         state.registry_confirm = Some(action);
     }
-    if save_clicked {
+    // 注册表确认弹窗打开时，Enter 不触发设置保存（弹窗优先处理键盘）。
+    if (save_clicked || enter_submit) && state.registry_confirm.is_none() {
         submit_settings(state, client, settings, notices);
     }
 
@@ -1105,8 +1695,27 @@ pub fn show_settings_dialog(
     if let Some(dir) = state.dir_dialog.take_picked() {
         state.draft.download_dir = dir.display().to_string();
         state.error = None;
+        state.error_field = None;
+        state.focus_field = None;
+        state.field_errors.clear();
     }
+    // 注册表确认弹窗在最上层：其 should_close 会先消费 Esc；仅当弹窗未打开时，
+    // Esc 才关闭设置窗口。
     show_registry_confirm(ctx, state);
+    if state.registry_confirm.is_none() {
+        let esc_pressed =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc_pressed {
+            state.open = false;
+            state.error = None;
+            state.error_field = None;
+            state.focus_field = None;
+            state.field_errors.clear();
+            state.registry_confirm = None;
+            state.dir_dialog = FileDialog::new();
+            return None;
+        }
+    }
     saved
 }
 
@@ -1123,6 +1732,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
         Ok(path) => integration::open_command_value(path),
         Err(_) => strings::EMPTY_VALUE.to_owned(),
     };
+    let focus_marker = egui::Id::unique("rust_torrent_registry_confirm_focus");
     let mut confirm = false;
     let mut cancel = false;
     let modal = egui::Modal::new(egui::Id::unique("rust_torrent_registry_confirm")).show(
@@ -1132,17 +1742,25 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
             ui.set_max_width(520.0);
             ui.heading(strings::REGISTRY_CONFIRM_TITLE);
             ui.add_space(4.0);
-            ui.label(strings::REGISTRY_CONFIRM_INTRO);
-            ui.add_space(6.0);
-            ui.strong(action.label());
-            ui.label(strings::REGISTRY_CONFIRM_TARGETS_LABEL);
-            for line in action.target_lines(&command_line) {
-                ui.monospace(line);
-            }
-            if let Err(err) = &exe {
-                ui.add_space(6.0);
-                ui.colored_label(ERROR_TEXT, err.as_str());
-            }
+            // 主体内容超高时在滚动区内查看，底部按钮栏固定可见。
+            let scroll_max = modal_scroll_max_height(ui, 104.0, 120.0, 360.0);
+            egui::ScrollArea::vertical()
+                .id_salt("registry_confirm_scroll")
+                .auto_shrink([false, true])
+                .max_height(scroll_max)
+                .show(ui, |ui| {
+                    ui.label(strings::REGISTRY_CONFIRM_INTRO);
+                    ui.add_space(6.0);
+                    ui.strong(action.label());
+                    ui.label(strings::REGISTRY_CONFIRM_TARGETS_LABEL);
+                    for line in action.target_lines(&command_line) {
+                        ui.monospace(line);
+                    }
+                    if let Err(err) = &exe {
+                        ui.add_space(6.0);
+                        ui.colored_label(ERROR_TEXT, err.as_str());
+                    }
+                });
             ui.add_space(8.0);
             ui.separator();
             ui.horizontal(|ui| {
@@ -1155,6 +1773,9 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
                 let cancel_button = ui.button(strings::DIALOG_CANCEL);
                 #[cfg(test)]
                 probe::record_cancel(cancel_button.rect);
+                // 默认焦点放在“取消”，避免回车/误触直接写入注册表；
+                // 只有点击“确认写入”按钮才会调用注册函数。
+                focus_button_on_open(ctx, focus_marker, &cancel_button);
                 if cancel_button.clicked() {
                     cancel = true;
                 }
@@ -1176,8 +1797,10 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
             Err(err) => (strings::registry_failed(&err), true),
         });
         state.registry_confirm = None;
+        clear_modal_focus_marker(ctx, focus_marker);
     } else if cancel || modal.should_close() {
         state.registry_confirm = None;
+        clear_modal_focus_marker(ctx, focus_marker);
     }
 }
 
@@ -1210,14 +1833,32 @@ pub fn show_delete_confirm(
     if state.ids.is_empty() {
         return Some(DeleteConfirmOutcome::Cancel);
     }
+    let focus_marker = egui::Id::unique("rust_torrent_delete_confirm_focus");
     let mut outcome = None;
     let modal = egui::Modal::new(egui::Id::unique("rust_torrent_delete_confirm")).show(ctx, |ui| {
         ui.set_min_width(320.0);
         ui.heading(strings::DELETE_CONFIRM_TITLE);
         ui.add_space(4.0);
-        ui.label(strings::delete_confirm_message(state.ids.len()));
-        ui.add_space(4.0);
-        ui.checkbox(&mut state.delete_files, strings::DELETE_CONFIRM_FILES);
+        // 主体（数量说明 / 删除文件选项 / 风险提示）超高时在滚动区内查看，底部按钮栏固定。
+        let scroll_max = modal_scroll_max_height(ui, 118.0, 120.0, 360.0);
+        egui::ScrollArea::vertical()
+            .id_salt("delete_confirm_scroll")
+            .auto_shrink([false, true])
+            .max_height(scroll_max)
+            .show(ui, |ui| {
+                ui.label(strings::delete_confirm_count_line(state.ids.len()));
+                ui.add_space(4.0);
+                ui.checkbox(&mut state.delete_files, strings::DELETE_CONFIRM_FILES);
+                ui.add_space(4.0);
+                if state.delete_files {
+                    ui.colored_label(
+                        ERROR_TEXT,
+                        strings::DELETE_CONFIRM_FILES_DELETE_WARNING,
+                    );
+                } else {
+                    ui.label(strings::DELETE_CONFIRM_FILES_KEEP_NOTE);
+                }
+            });
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
@@ -1233,6 +1874,8 @@ pub fn show_delete_confirm(
             let cancel = ui.button(strings::DIALOG_CANCEL);
             #[cfg(test)]
             probe::record_cancel(cancel.rect);
+            // 删除为不可逆操作：默认焦点放在“取消”，防止回车误删。
+            focus_button_on_open(ctx, focus_marker, &cancel);
             if cancel.clicked() {
                 outcome = Some(DeleteConfirmOutcome::Cancel);
             }
@@ -1240,6 +1883,9 @@ pub fn show_delete_confirm(
     });
     if outcome.is_none() && modal.should_close() {
         outcome = Some(DeleteConfirmOutcome::Cancel);
+    }
+    if outcome.is_some() {
+        clear_modal_focus_marker(ctx, focus_marker);
     }
     outcome
 }
@@ -1254,6 +1900,12 @@ pub(crate) mod probe {
 
     thread_local! {
         static RECTS: RefCell<(Option<Rect>, Option<Rect>)> = const { RefCell::new((None, None)) };
+        /// 添加对话框“来源”单行输入框的 Id，供键盘提交测试注入焦点。
+        static SOURCE_EDIT_ID: RefCell<Option<eframe::egui::Id>> =
+            const { RefCell::new(None) };
+        /// 设置对话框各字段输入框的 Id，供键盘提交测试注入焦点。
+        static SETTINGS_FIELD_IDS: RefCell<Vec<(super::SettingsField, eframe::egui::Id)>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     /// 添加对话框文件列表每帧实际实例化的行数（用于验证虚拟化只绘制可见行）。
@@ -1273,6 +1925,35 @@ pub(crate) mod probe {
 
     pub(crate) fn reset() {
         RECTS.with(|rects| *rects.borrow_mut() = (None, None));
+        SOURCE_EDIT_ID.with(|id| *id.borrow_mut() = None);
+        SETTINGS_FIELD_IDS.with(|ids| ids.borrow_mut().clear());
+    }
+
+    pub(crate) fn record_source_edit_id(id: eframe::egui::Id) {
+        SOURCE_EDIT_ID.with(|cell| *cell.borrow_mut() = Some(id));
+    }
+
+    pub(crate) fn take_source_edit_id() -> Option<eframe::egui::Id> {
+        SOURCE_EDIT_ID.with(|cell| cell.borrow_mut().take())
+    }
+
+    pub(crate) fn record_settings_field_id(
+        field: super::SettingsField,
+        id: eframe::egui::Id,
+    ) {
+        SETTINGS_FIELD_IDS.with(|ids| ids.borrow_mut().push((field, id)));
+    }
+
+    pub(crate) fn take_settings_field_id(
+        field: super::SettingsField,
+    ) -> Option<eframe::egui::Id> {
+        SETTINGS_FIELD_IDS.with(|ids| {
+            let mut guard = ids.borrow_mut();
+            guard
+                .iter()
+                .position(|(candidate, _)| *candidate == field)
+                .map(|index| guard.remove(index).1)
+        })
     }
 
     pub(crate) fn record_confirm(rect: Rect) {
@@ -1670,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_settings_validation_error_is_inline_and_noticed() {
+    fn submit_settings_validation_error_is_inline_without_toast_while_open() {
         let (_runtime, client) = test_client();
         let config = sample_config();
         let mut state = SettingsDialogState::from_config(&config);
@@ -1680,9 +2361,13 @@ mod tests {
         assert!(state.pending_save.is_none());
         let error = state.error.as_ref().expect("inline error");
         assert!(error.contains("监听端口"));
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].is_error);
-        assert_eq!(&notices[0].text, error);
+        // P2-24：对话框仍打开时只保留内联错误，不再同时推送 toast（避免双显）。
+        assert!(notices.is_empty());
+        // 字段级错误已收集，首个出错字段为监听端口并被高亮/聚焦。
+        assert_eq!(state.field_errors.len(), 1);
+        assert_eq!(state.field_errors[0].field, SettingsField::ListenPort);
+        assert_eq!(state.error_field, Some(SettingsField::ListenPort));
+        assert_eq!(state.focus_field, Some(SettingsField::ListenPort));
     }
 
     #[test]
@@ -2069,11 +2754,17 @@ mod tests {
         state: &mut DeleteConfirmState,
         events: Vec<egui::Event>,
     ) -> Option<DeleteConfirmOutcome> {
+        run_modal_frame_sized(ctx, state, events, egui::vec2(800.0, 600.0))
+    }
+
+    fn run_modal_frame_sized(
+        ctx: &egui::Context,
+        state: &mut DeleteConfirmState,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> Option<DeleteConfirmOutcome> {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 600.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
@@ -2242,11 +2933,26 @@ mod tests {
         settings: &SessionConfig,
         events: Vec<egui::Event>,
     ) -> (Option<SessionConfig>, Vec<UiNotice>) {
+        run_settings_frame_sized(
+            ctx,
+            state,
+            client,
+            settings,
+            events,
+            egui::vec2(800.0, 600.0),
+        )
+    }
+
+    fn run_settings_frame_sized(
+        ctx: &egui::Context,
+        state: &mut SettingsDialogState,
+        client: &SessionClient,
+        settings: &SessionConfig,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> (Option<SessionConfig>, Vec<UiNotice>) {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 600.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
@@ -2258,6 +2964,50 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         (saved, notices)
+    }
+
+    /// 以指定窗口尺寸驱动一帧添加对话框，返回本帧产生的通知。
+    fn run_add_dialog_frame(
+        ctx: &egui::Context,
+        state: &mut AddDialogState,
+        client: &SessionClient,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> Vec<UiNotice> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut notices = Vec::new();
+        let output = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            show_add_dialog(&ctx, state, client, &mut notices);
+        });
+        output.drop_without_applying_deltas();
+        notices
+    }
+
+    /// 构造一个无修饰的 Esc 按下事件。
+    fn escape_key_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// 构造一个无修饰的 Enter 按下事件。
+    fn enter_key_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
     }
 
     fn click_settings_at(
@@ -2345,5 +3095,606 @@ mod tests {
         state.reopen(&SessionConfig::default());
         assert!(state.registry_confirm.is_none());
         assert!(state.notice.is_none());
+    }
+
+    // ---- [UI-POLISH: dialogs] 交互打磨新增测试 ----
+
+    /// 断言按钮矩形完整落在给定屏幕尺寸内（小窗口下固定按钮栏仍可见）。
+    fn assert_rect_within(rect: egui::Rect, width: f32, height: f32, label: &str) {
+        assert!(
+            rect.min.x >= 0.0
+                && rect.min.y >= 0.0
+                && rect.max.x <= width
+                && rect.max.y <= height,
+            "{label} rect {rect:?} outside {width}x{height}"
+        );
+    }
+
+    #[test]
+    fn source_live_hint_covers_empty_valid_and_invalid_states() {
+        // 空内容不提示。
+        assert!(source_live_hint("", false).is_none());
+        assert!(source_live_hint("   ", false).is_none());
+        // 已选定并检视 .torrent 文件（文件模式）时不显示文本来源提示。
+        assert!(source_live_hint(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            true
+        )
+        .is_none());
+
+        let (valid, message) = source_live_hint(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            false,
+        )
+        .expect("magnet hint");
+        assert!(valid);
+        assert_eq!(message, strings::ADD_SOURCE_HINT_VALID_MAGNET);
+
+        let (valid, message) =
+            source_live_hint("https://example.com/a.torrent", false).expect("url hint");
+        assert!(valid);
+        assert_eq!(message, strings::ADD_SOURCE_HINT_VALID_URL);
+
+        // 无效内容仅即时提示、不阻塞提交。
+        let (valid, message) = source_live_hint("not-a-source", false).expect("invalid hint");
+        assert!(!valid);
+        assert_eq!(message, strings::ADD_SOURCE_HINT_INVALID);
+    }
+
+    #[test]
+    fn validate_add_request_attributes_error_to_field() {
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+
+        // 保存路径为空 -> SavePath。
+        state.save_path = "   ".to_owned();
+        state.text_source = "https://example.com/a.torrent".to_owned();
+        let err = validate_add_request(&state).expect_err("empty save path");
+        assert_eq!(err.field, AddErrorField::SavePath);
+        assert_eq!(err.message, strings::ADD_SAVE_PATH_REQUIRED);
+
+        // 来源为空 -> Source。
+        state.save_path = r"C:\downloads".to_owned();
+        state.text_source = "   ".to_owned();
+        let err = validate_add_request(&state).expect_err("empty source");
+        assert_eq!(err.field, AddErrorField::Source);
+        assert_eq!(err.message, strings::ADD_SOURCE_REQUIRED);
+
+        // 检视进行中 -> Inspect（无对应文本框）。
+        state.text_source = "https://example.com/a.torrent".to_owned();
+        let (_tx, rx) = oneshot::channel();
+        state.pending_inspect = Some(rx);
+        let err = validate_add_request(&state).expect_err("inspect in progress");
+        assert_eq!(err.field, AddErrorField::Inspect);
+        assert_eq!(err.message, strings::ADD_INSPECT_IN_PROGRESS);
+        state.pending_inspect = None;
+
+        // 非法来源 -> Source。
+        state.text_source = "ftp://example.com/a.torrent".to_owned();
+        let err = validate_add_request(&state).expect_err("invalid source");
+        assert_eq!(err.field, AddErrorField::Source);
+        assert_eq!(err.message, strings::ADD_SOURCE_INVALID);
+
+        // 合法输入通过。
+        state.text_source = "https://example.com/a.torrent".to_owned();
+        assert!(validate_add_request(&state).is_ok());
+    }
+
+    #[test]
+    fn settings_draft_validate_attributes_error_to_field() {
+        let config = SessionConfig::default();
+        let base = SettingsDraft::from_config(&config);
+
+        let mut draft = base.clone();
+        draft.listen_port = "0".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("port").field,
+            SettingsField::ListenPort
+        );
+
+        let mut draft = base.clone();
+        draft.max_connections = "0".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("connections").field,
+            SettingsField::MaxConnections
+        );
+
+        let mut draft = base.clone();
+        draft.max_active_downloads = "0".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("downloads").field,
+            SettingsField::MaxActiveDownloads
+        );
+
+        let mut draft = base.clone();
+        draft.max_active_seeds = "0".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("seeds").field,
+            SettingsField::MaxActiveSeeds
+        );
+
+        let mut draft = base.clone();
+        draft.download_limit_kib = "abc".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("dl limit").field,
+            SettingsField::DownloadLimit
+        );
+
+        let mut draft = base.clone();
+        draft.upload_limit_kib = "-5".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("ul limit").field,
+            SettingsField::UploadLimit
+        );
+
+        let mut draft = base.clone();
+        draft.download_dir = "   ".to_owned();
+        assert_eq!(
+            draft.validate(&config).expect_err("dir").field,
+            SettingsField::DownloadDir
+        );
+
+        // 默认草稿合法。
+        assert!(base.validate(&config).is_ok());
+    }
+
+    #[test]
+    fn settings_validate_all_collects_every_field_error() {
+        let config = SessionConfig::default();
+        let mut draft = SettingsDraft::from_config(&config);
+        // 同时把 7 个字段都改成非法值，验证一次收集全部错误而非只报第一个。
+        draft.listen_port = "0".to_owned();
+        draft.max_connections = "0".to_owned();
+        draft.max_active_downloads = "0".to_owned();
+        draft.max_active_seeds = "0".to_owned();
+        draft.download_limit_kib = "-1".to_owned();
+        draft.upload_limit_kib = "abc".to_owned();
+        draft.download_dir = "   ".to_owned();
+
+        let errors = draft
+            .validate_all(&config)
+            .expect_err("all seven fields invalid");
+        let fields: Vec<SettingsField> = errors.iter().map(|error| error.field).collect();
+        assert_eq!(
+            fields,
+            vec![
+                SettingsField::ListenPort,
+                SettingsField::MaxConnections,
+                SettingsField::MaxActiveDownloads,
+                SettingsField::MaxActiveSeeds,
+                SettingsField::DownloadLimit,
+                SettingsField::UploadLimit,
+                SettingsField::DownloadDir,
+            ],
+            "errors must be collected in fixed field order"
+        );
+
+        // 单错误入口仍返回首个错误（监听端口），且文案与聚合结果首项一致，
+        // 保证 to_config 的首错行为不变。
+        let first = draft.validate(&config).expect_err("first error");
+        assert_eq!(first.field, SettingsField::ListenPort);
+        assert_eq!(first.message, errors[0].message);
+
+        // 全部合法时聚合校验通过并构造配置。
+        let valid = SettingsDraft::from_config(&config);
+        assert!(valid.validate_all(&config).is_ok());
+    }
+
+    #[test]
+    fn filter_numeric_input_keeps_digits_only() {
+        let mut empty = String::new();
+        filter_numeric_input(&mut empty);
+        assert_eq!(empty, "");
+
+        let mut mixed = "12a3-4 5".to_owned();
+        filter_numeric_input(&mut mixed);
+        assert_eq!(mixed, "12345");
+
+        let mut zero = "0".to_owned();
+        filter_numeric_input(&mut zero);
+        assert_eq!(zero, "0");
+
+        let mut port = "65535".to_owned();
+        filter_numeric_input(&mut port);
+        assert_eq!(port, "65535");
+    }
+
+    #[test]
+    fn delete_confirm_count_line_includes_selected_count() {
+        assert_eq!(
+            strings::delete_confirm_count_line(1),
+            "将删除选中的 1 个任务。"
+        );
+        assert_eq!(
+            strings::delete_confirm_count_line(12),
+            "将删除选中的 12 个任务。"
+        );
+    }
+
+    #[test]
+    fn delete_confirm_escape_returns_cancel() {
+        let ctx = egui::Context::default();
+        let mut state = DeleteConfirmState {
+            ids: vec![TorrentId(1)],
+            delete_files: false,
+        };
+        // 预热一帧完成布局，再发送 Esc。
+        assert_eq!(run_modal_frame(&ctx, &mut state, Vec::new()), None);
+        let outcome = run_modal_frame(&ctx, &mut state, vec![escape_key_event()]);
+        assert_eq!(outcome, Some(DeleteConfirmOutcome::Cancel));
+    }
+
+    #[test]
+    fn registry_confirm_escape_closes_modal_but_keeps_settings_open() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.registry_confirm = Some(RegistryAction::MagnetProtocol);
+        let ctx = egui::Context::default();
+
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let _ = run_settings_frame(
+            &ctx,
+            &mut state,
+            &client,
+            &config,
+            vec![escape_key_event()],
+        );
+
+        // Esc 仅关闭注册表确认框；设置窗口保持打开，且不产生注册结果通知。
+        assert!(state.registry_confirm.is_none());
+        assert!(state.open);
+        assert!(state.notice.is_none());
+    }
+
+    #[test]
+    fn settings_dialog_escape_closes_window() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        let ctx = egui::Context::default();
+
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let (saved, _) = run_settings_frame(
+            &ctx,
+            &mut state,
+            &client,
+            &config,
+            vec![escape_key_event()],
+        );
+
+        assert!(saved.is_none());
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn add_dialog_escape_closes_window() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+
+        let _ = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            Vec::new(),
+            egui::vec2(800.0, 600.0),
+        );
+        let _ = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            vec![escape_key_event()],
+            egui::vec2(800.0, 600.0),
+        );
+
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn add_dialog_paste_request_fills_source_from_paste_event() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+        state.paste_requested = true;
+        let pasted = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+
+        let _ = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            vec![egui::Event::Paste(pasted.to_owned())],
+            egui::vec2(800.0, 600.0),
+        );
+
+        assert_eq!(state.text_source, pasted);
+        // 一次性粘贴请求已消费，避免后续帧重复覆盖。
+        assert!(!state.paste_requested);
+    }
+
+    #[test]
+    fn add_dialog_enter_in_focused_source_field_submits() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+        state.text_source = "https://example.com/a.torrent".to_owned();
+        probe::reset();
+
+        // 第一帧完成布局并记录来源输入框 Id。
+        let _ = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            Vec::new(),
+            egui::vec2(800.0, 600.0),
+        );
+        let source_id = probe::take_source_edit_id().expect("source edit id");
+
+        // 注入焦点（等价于鼠标点击该单行输入框）。
+        ctx.memory_mut(|memory| memory.request_focus(source_id));
+
+        // 第二帧在聚焦的来源框按 Enter：单行框交出焦点 -> 触发提交 -> 入队添加命令。
+        let _ = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            vec![enter_key_event()],
+            egui::vec2(800.0, 600.0),
+        );
+        assert!(
+            state.pending_add.is_some(),
+            "Enter in a focused single-line source field should submit"
+        );
+    }
+
+    #[test]
+    fn add_dialog_enter_without_focus_does_not_submit() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        state.save_path = r"C:\downloads".to_owned();
+        state.text_source = "https://example.com/a.torrent".to_owned();
+
+        // 无任何输入框聚焦时按 Enter：不应触发提交（pending_add 保持 None）。
+        let _ = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            vec![enter_key_event()],
+            egui::vec2(800.0, 600.0),
+        );
+        assert!(state.pending_add.is_none());
+    }
+
+    #[test]
+    fn settings_dialog_enter_in_focused_field_submits() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        let ctx = egui::Context::default();
+        probe::reset();
+
+        // 第一帧布局并记录“监听端口”输入框 Id（默认值合法，可直接保存）。
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let port_id = probe::take_settings_field_id(SettingsField::ListenPort)
+            .expect("listen port field id");
+
+        // 注入焦点后按 Enter：触发保存提交，进入在途保存回执状态。
+        ctx.memory_mut(|memory| memory.request_focus(port_id));
+        let _ = run_settings_frame(
+            &ctx,
+            &mut state,
+            &client,
+            &config,
+            vec![enter_key_event()],
+        );
+        assert!(
+            state.pending_save.is_some(),
+            "Enter in a focused settings field should submit the settings form"
+        );
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn settings_numeric_field_filters_pasted_text() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.draft.listen_port.clear();
+        let ctx = egui::Context::default();
+        probe::reset();
+
+        // 第一帧记录“监听端口”输入框 Id 并注入焦点。
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let port_id = probe::take_settings_field_id(SettingsField::ListenPort)
+            .expect("listen port field id");
+        ctx.memory_mut(|memory| memory.request_focus(port_id));
+
+        // 粘贴含字母/符号的内容：TextEdit 接收后由数字过滤仅保留数字。
+        let _ = run_settings_frame(
+            &ctx,
+            &mut state,
+            &client,
+            &config,
+            vec![egui::Event::Paste("12abc34".to_owned())],
+        );
+        assert_eq!(state.draft.listen_port, "1234");
+    }
+
+    #[test]
+    fn settings_numeric_field_filters_typed_text() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.draft.listen_port.clear();
+        let ctx = egui::Context::default();
+        probe::reset();
+
+        let _ = run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        let port_id = probe::take_settings_field_id(SettingsField::ListenPort)
+            .expect("listen port field id");
+        ctx.memory_mut(|memory| memory.request_focus(port_id));
+
+        // 键入文本事件同样经过数字过滤。
+        let _ = run_settings_frame(
+            &ctx,
+            &mut state,
+            &client,
+            &config,
+            vec![egui::Event::Text("12a3".to_owned())],
+        );
+        assert_eq!(state.draft.listen_port, "123");
+    }
+
+    #[test]
+    fn add_dialog_open_failure_shows_inline_without_toast() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+        assert!(state.open);
+
+        let (tx, rx) = oneshot::channel();
+        state.pending_add = Some(rx);
+        let _ = tx.send(Err(SessionError::DuplicateTorrent("dup".to_owned())));
+
+        let notices = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            Vec::new(),
+            egui::vec2(800.0, 600.0),
+        );
+        // 对话框仍打开：内联错误可见，且不重复弹 toast，也不关闭对话框。
+        let error = state.error.as_ref().expect("inline error");
+        assert!(error.contains("添加任务失败"));
+        assert!(notices.is_empty());
+        assert!(state.open);
+    }
+
+    #[test]
+    fn add_dialog_closed_failure_still_toasts() {
+        let (_runtime, client) = test_client();
+        let ctx = egui::Context::default();
+        let mut state = AddDialogState::default();
+        state.open_new(&SessionConfig::default());
+
+        let (tx, rx) = oneshot::channel();
+        state.pending_add = Some(rx);
+        // 用户已关闭对话框（在途回执继续轮询）。
+        state.reset_after_close();
+        assert!(!state.open);
+        let _ = tx.send(Err(SessionError::DuplicateTorrent("dup".to_owned())));
+
+        let notices = run_add_dialog_frame(
+            &ctx,
+            &mut state,
+            &client,
+            Vec::new(),
+            egui::vec2(800.0, 600.0),
+        );
+        assert!(state.error.is_some());
+        assert_eq!(notices.len(), 1, "closed dialog failure must still toast");
+        assert!(notices[0].is_error);
+        assert!(notices[0].text.contains("添加任务失败"));
+    }
+
+    #[test]
+    fn settings_save_receipt_failure_while_open_is_inline_without_toast() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        assert!(state.open);
+        let ctx = egui::Context::default();
+
+        let (tx, rx) = oneshot::channel::<Result<SessionConfig, SessionError>>();
+        state.pending_save = Some(rx);
+        let _ = tx.send(Err(SessionError::ChannelClosed));
+
+        let (saved, notices) =
+            run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        assert!(saved.is_none());
+        assert!(state.error.is_some(), "open settings should show inline error");
+        assert!(notices.is_empty(), "open settings must not double-toast");
+        assert!(state.open);
+    }
+
+    #[test]
+    fn settings_save_receipt_failure_after_close_still_toasts() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        let ctx = egui::Context::default();
+
+        let (tx, rx) = oneshot::channel::<Result<SessionConfig, SessionError>>();
+        state.pending_save = Some(rx);
+        // 用户在保存回执到达前关闭设置框：关闭后在途回执失败仍需 toast。
+        state.open = false;
+        let _ = tx.send(Err(SessionError::ChannelClosed));
+
+        let (saved, notices) =
+            run_settings_frame(&ctx, &mut state, &client, &config, Vec::new());
+        assert!(saved.is_none());
+        assert!(state.error.is_some());
+        assert_eq!(notices.len(), 1, "closed settings failure must still toast");
+        assert!(notices[0].is_error);
+    }
+
+    #[test]
+    fn delete_confirm_keeps_buttons_visible_on_short_window() {
+        let ctx = egui::Context::default();
+        let mut state = DeleteConfirmState {
+            ids: vec![TorrentId(1), TorrentId(2), TorrentId(3)],
+            delete_files: true,
+        };
+        probe::reset();
+        let size = egui::vec2(800.0, 320.0);
+        let _ = run_modal_frame_sized(&ctx, &mut state, Vec::new(), size);
+        let _ = run_modal_frame_sized(&ctx, &mut state, Vec::new(), size);
+        let (confirm, cancel) = probe::take().expect("delete button rects");
+        assert_rect_within(confirm, size.x, size.y, "delete confirm");
+        assert_rect_within(cancel, size.x, size.y, "delete cancel");
+    }
+
+    #[test]
+    fn registry_confirm_keeps_buttons_visible_on_short_window() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let mut state = SettingsDialogState::from_config(&config);
+        state.registry_confirm = Some(RegistryAction::MagnetProtocol);
+        let ctx = egui::Context::default();
+        probe::reset();
+        let size = egui::vec2(800.0, 320.0);
+        let _ = run_settings_frame_sized(&ctx, &mut state, &client, &config, Vec::new(), size);
+        let _ = run_settings_frame_sized(&ctx, &mut state, &client, &config, Vec::new(), size);
+        let (confirm, cancel) = probe::take().expect("registry button rects");
+        assert_rect_within(confirm, size.x, size.y, "registry confirm");
+        assert_rect_within(cancel, size.x, size.y, "registry cancel");
+    }
+
+    #[test]
+    fn add_and_settings_dialogs_render_on_short_window_without_panic() {
+        let (_runtime, client) = test_client();
+        let config = SessionConfig::default();
+        let size = egui::vec2(800.0, 320.0);
+
+        let ctx = egui::Context::default();
+        let mut add = AddDialogState::default();
+        add.open_new(&config);
+        add.save_path = r"C:\downloads".to_owned();
+        let _ = run_add_dialog_frame(&ctx, &mut add, &client, Vec::new(), size);
+        assert!(add.open);
+
+        let ctx = egui::Context::default();
+        let mut settings = SettingsDialogState::from_config(&config);
+        let _ = run_settings_frame_sized(&ctx, &mut settings, &client, &config, Vec::new(), size);
+        assert!(settings.open);
     }
 }

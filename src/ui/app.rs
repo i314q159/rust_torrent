@@ -26,15 +26,22 @@ use super::format;
 use super::instance::{StartupInput, parse_startup_args};
 use super::state::{DetailTab, FilterState, SelectionState, SortSpec, filtered_sorted};
 use super::strings;
-use super::table::{TableAction, show_task_table};
+use super::table::{TableAction, show_task_table_with_empty_hint};
 use super::tray::{self, TrayAction, TrayManager};
+use super::window_geometry::{WindowGeometry, WindowStore};
 
-/// toast 存活时长（秒级自动消失由每帧清理完成）。
+/// 普通 toast 存活时长（秒级自动消失由每帧清理完成）。
 const TOAST_TTL: Duration = Duration::from_secs(6);
+/// 错误类 toast 存活时长：错误信息通常更长且需要用户读完，延长到 12s。
+const TOAST_ERROR_TTL: Duration = Duration::from_secs(12);
 /// 同时可见的 toast 上限（显示最近若干条）。
 const TOAST_MAX_VISIBLE: usize = 5;
 /// 队列中保留的 toast 上限，避免事件风暴无限增长。
 const TOAST_MAX_STORED: usize = 32;
+/// toast 外框最大宽度（含内边距）；长文本在文本区内换行，不撑破浮层。
+const TOAST_MAX_WIDTH: f32 = 420.0;
+/// toast 外框内边距（四边相同）；文本区宽度 = [`TOAST_MAX_WIDTH`] - 2 × 该值。
+const TOAST_FRAME_MARGIN: f32 = 8.0;
 /// 兜底重绘间隔：即使没有快照/事件唤醒也定期刷新计时类展示。
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 /// 隐藏/最小化时的轮询唤醒下限：`App::logic` 每次都会请求该间隔后的重绘，
@@ -44,15 +51,14 @@ const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DETAILS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// 发送文件优先级后等待匹配代际详情回包的超时时间（超时即清除 hold）。
 const PRIORITIES_REFRESH_HOLD: Duration = Duration::from_secs(1);
-/// 详情面板默认高度。
+/// 详情面板默认高度（双击分隔条恢复此值）。
 const DETAILS_PANEL_HEIGHT: f32 = 230.0;
-
-const BANNER_BG: egui::Color32 = egui::Color32::from_rgb(255, 243, 196);
-const BANNER_TEXT: egui::Color32 = egui::Color32::from_rgb(66, 48, 0);
-const TOAST_BG: egui::Color32 = egui::Color32::from_rgb(30, 32, 36);
-const TOAST_BORDER: egui::Color32 = egui::Color32::from_gray(90);
-const TOAST_SUCCESS_TEXT: egui::Color32 = egui::Color32::from_rgb(130, 225, 150);
-const TOAST_ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(255, 120, 120);
+/// 详情面板可拖拽高度下限。
+const DETAILS_MIN_HEIGHT: f32 = 120.0;
+/// 详情面板可拖拽高度上限。
+const DETAILS_MAX_HEIGHT: f32 = 520.0;
+/// 详情面板上沿拖拽分隔条的命中高度（egui 点）。
+const DETAILS_HANDLE_HEIGHT: f32 = 7.0;
 
 /// 一条临时通知。
 #[derive(Debug, Clone)]
@@ -60,6 +66,8 @@ pub struct Toast {
     pub text: String,
     pub is_error: bool,
     pub created: Instant,
+    /// 鼠标是否正悬停在该 toast 上：悬停期间暂停过期，移开后按原 TTL 继续计时。
+    pub hovered: bool,
 }
 
 /// 在途详情请求：记录任务 id、请求代际与 oneshot 接收端。
@@ -96,6 +104,8 @@ pub struct TorrentApp {
     remove_succeeded: usize,
     /// 详情面板当前页签。
     detail_tab: DetailTab,
+    /// 详情面板当前高度（上沿分隔条拖拽调整，双击恢复默认）。
+    details_height: f32,
     /// 当前焦点任务的详情快照。
     details: Option<TorrentDetails>,
     /// 已发出但尚未收到回执的详情请求（携带请求代际，用于丢弃过期回包）。
@@ -104,6 +114,9 @@ pub struct TorrentApp {
     details_last_request: Option<Instant>,
     /// 当前详情面板对应的任务 id（来自选择焦点且仍存在于快照）。
     details_id: Option<TorrentId>,
+    /// 用户手动关闭详情面板后置 true；选择焦点变化（切换/清空选中）时自动复位。
+    /// 与 `details_id` 分离，避免 `update_details` 每帧从 focus 重新推导时把关闭状态冲掉。
+    details_hidden: bool,
     /// 详情请求代际：发送文件优先级时递增，旧代际的在途回包一律丢弃。
     details_epoch: u64,
     /// 最近一次发送文件优先级的时间；匹配代际的详情回包到达或 1 秒超时后清除。
@@ -113,6 +126,8 @@ pub struct TorrentApp {
     dismissed_errors: bool,
     /// 系统托盘管理器（仅真实 GUI 创建成功时为 Some；无头测试为 None）。
     tray: Option<TrayManager>,
+    /// 窗口几何持久化（仅真实 GUI 由 `attach_window_store` 挂载；无头测试为 None，绝不触盘）。
+    window_store: Option<WindowStore>,
     /// 单实例转发参数接收端（主实例由 `ui::run` 传入）。
     instance_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     /// 是否正在退出（托盘“退出”置位，此后关闭请求不再被拦截）。
@@ -157,10 +172,17 @@ impl TorrentApp {
         errors.extend(client.load_errors());
         let mut tray = None;
         if let Some((egui_ctx, handle)) = wake {
+            // 界面主题跟随系统（egui 0.38 默认即 System，这里显式声明意图；
+            // eframe/winit 会把系统深浅色注入 RawInput.system_theme）。
+            egui_ctx.set_theme(egui::ThemePreference::System);
             // 托盘必须在运行中的事件循环线程创建：eframe 在创建窗口后于主线程调用本构造函数。
             match tray::create_tray(&egui_ctx) {
                 Ok(manager) => tray = Some(manager),
-                Err(err) => errors.push(strings::tray_create_failed(&err)),
+                Err(err) => {
+                    errors.push(strings::tray_create_failed(&err));
+                    // 补充恢复方式说明，避免用户在“关闭到托盘”开启时误以为程序消失。
+                    errors.push(strings::TRAY_CREATE_FAILED_RECOVERY_HINT.to_owned());
+                }
             }
             spawn_wake_tasks(
                 client.snapshot_receiver(),
@@ -192,15 +214,18 @@ impl TorrentApp {
             pending_remove: Vec::new(),
             remove_succeeded: 0,
             detail_tab: DetailTab::General,
+            details_height: DETAILS_PANEL_HEIGHT,
             details: None,
             details_pending: None,
             details_last_request: None,
             details_id: None,
+            details_hidden: false,
             details_epoch: 0,
             priorities_pending: None,
             details_closed_reported: false,
             dismissed_errors: false,
             tray,
+            window_store: None,
             instance_rx,
             quitting: false,
             hidden_to_tray: false,
@@ -232,6 +257,8 @@ impl TorrentApp {
             self.run_maintenance(&ctx);
         }
         self.drain_events(&ctx);
+        // 快捷键在任何控件渲染前消费按键事件，避免焦点按钮同时响应 Space 等。
+        self.handle_shortcuts(&ctx);
         self.poll_pending_ops();
         self.poll_pending_remove();
         self.refresh_snapshot();
@@ -259,6 +286,30 @@ impl TorrentApp {
         self.poll_tray(ctx);
         self.poll_instance(ctx);
         self.handle_window_state(ctx);
+        self.handle_window_geometry(ctx);
+    }
+
+    /// 窗口几何持久化维护（仅真实 GUI 挂载了 store 时生效；无头测试为 None）。
+    fn handle_window_geometry(&mut self, ctx: &egui::Context) {
+        if let Some(store) = self.window_store.as_mut() {
+            store.update(ctx);
+        }
+    }
+
+    /// 真实 GUI 启动后由 `ui::run` 挂载窗口几何存储；无头测试不调用。
+    pub(crate) fn attach_window_store(
+        &mut self,
+        data_dir: std::path::PathBuf,
+        restored: Option<WindowGeometry>,
+    ) {
+        self.window_store = Some(WindowStore::new(data_dir, restored));
+    }
+
+    /// 立即落盘待保存的窗口几何（退出时调用）。
+    fn flush_window_geometry(&mut self) {
+        if let Some(store) = self.window_store.as_mut() {
+            store.flush();
+        }
     }
 
     /// 逻辑阶段入口：eframe 每个可见 pass 先调用 `App::logic` 再调用 `App::ui`，
@@ -286,7 +337,25 @@ impl TorrentApp {
     fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
         match action {
             TrayAction::Show => self.show_window(ctx),
+            TrayAction::Add => {
+                // 先恢复并聚焦窗口，再打开添加对话框（与单实例转发行为一致）。
+                self.show_window(ctx);
+                self.add_dialog.open_new(&self.settings);
+            }
+            TrayAction::StartAll => {
+                // 对当前快照中的全部任务发 resume（仅 Paused/Failed 实际下发），
+                // 复用既有 track_command/pending_ops 机制，不改变引擎语义。
+                let ids: Vec<TorrentId> =
+                    self.snapshot.torrents.iter().map(|status| status.id).collect();
+                self.resume_selected(&ids);
+            }
+            TrayAction::PauseAll => {
+                let ids: Vec<TorrentId> =
+                    self.snapshot.torrents.iter().map(|status| status.id).collect();
+                self.pause_selected(&ids);
+            }
             TrayAction::Quit => {
+                self.flush_window_geometry();
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 ctx.request_repaint();
@@ -365,9 +434,18 @@ impl TorrentApp {
             let viewport = input.viewport();
             (viewport.close_requested(), viewport.minimized == Some(true))
         });
-        if should_hide_on_close(close_requested, self.quitting, self.settings.close_to_tray) {
+        if should_hide_on_close(
+            close_requested,
+            self.quitting,
+            self.settings.close_to_tray,
+            self.tray.is_some(),
+        ) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);
+        } else if close_requested {
+            // 未被“关闭到托盘”拦截：窗口将真正关闭（托盘退出或直接点 X），
+            // 立即落盘最后一次窗口几何，避免防抖窗口内的最后一次变化丢失。
+            self.flush_window_geometry();
         }
         if !minimized {
             self.restore_pending = false;
@@ -524,6 +602,8 @@ impl TorrentApp {
             .filter(|id| self.snapshot.torrents.iter().any(|status| status.id == *id));
         if desired != self.details_id {
             self.details_id = desired;
+            // 选择焦点变化（切换任务或清空选择）时自动重新展开详情面板。
+            self.details_hidden = false;
             self.details = None;
             self.details_pending = None;
             self.details_last_request = None;
@@ -569,6 +649,12 @@ impl TorrentApp {
                 self.push_toast(strings::command_failed(&err.to_string()), true);
             }
         }
+    }
+
+    /// 用户点击详情面板“关闭”：仅隐藏面板，保留选择集与 `details_id`，
+    /// 待选择焦点变化时由 `update_details` 自动复位展开。
+    fn close_details_panel(&mut self) {
+        self.details_hidden = true;
     }
 
     fn poll_details_pending(&mut self) {
@@ -620,13 +706,12 @@ impl TorrentApp {
     }
 
     fn expire_toasts(&mut self) {
-        while let Some(front) = self.toasts.front() {
-            if front.created.elapsed() > TOAST_TTL {
-                self.toasts.pop_front();
-            } else {
-                break;
-            }
-        }
+        let now = Instant::now();
+        // 悬停中的 toast 暂停过期；其余按类型 TTL 清理（错误类 TTL 更长）。
+        self.toasts.retain(|toast| {
+            toast.hovered
+                || now.saturating_duration_since(toast.created) <= toast_ttl(toast.is_error)
+        });
     }
 
     fn push_toast(&mut self, text: String, is_error: bool) {
@@ -637,6 +722,7 @@ impl TorrentApp {
             text,
             is_error,
             created: Instant::now(),
+            hovered: false,
         });
     }
 
@@ -668,6 +754,76 @@ impl TorrentApp {
         for &id in ids {
             let result = self.client.pause(id);
             self.track_command(result);
+        }
+    }
+
+    /// 全局快捷键：仅在没有任何对话框打开、且焦点不在文本输入控件时生效。
+    /// Esc 仅在该门控通过时清空选择；对话框打开时提前返回，Esc 归 dialogs.rs 处理。
+    /// 按键事件在控件渲染前消费，避免与焦点按钮重复触发。
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if !shortcuts_allowed(self.any_dialog_open(), ctx.egui_wants_keyboard_input()) {
+            return;
+        }
+        // Ctrl+A：全选当前过滤视图下的可见任务。
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            let visible: Vec<TorrentId> = filtered_sorted(&self.snapshot, self.filter, self.sort)
+                .into_iter()
+                .map(|status| status.id)
+                .collect();
+            self.selection.select_all(&visible);
+        }
+        // Delete：打开删除确认（复用既有删除确认流程）。
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
+            if !selected.is_empty() {
+                self.record_pending_remove(selected);
+            }
+        }
+        // Space：切换选中任务的暂停/开始。
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
+            if !selected.is_empty() {
+                self.toggle_selected(&selected);
+            }
+        }
+        // Ctrl+N：打开添加任务对话框。
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.add_dialog.open_new(&self.settings);
+        }
+        // Ctrl+,：打开设置对话框。
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.settings_dialog.reopen(&self.settings);
+        }
+        // Esc：无对话框且无文本焦点时清空选择（对话框打开时本函数已提前返回，
+        // Esc 归 dialogs.rs 处理，这里绝不拦截）。
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && !self.selection.is_empty()
+        {
+            self.selection.clear();
+        }
+    }
+
+    /// 是否有任意模态/非模态对话框处于打开状态。
+    fn any_dialog_open(&self) -> bool {
+        self.add_dialog.open || self.settings_dialog.open || self.delete_confirm.is_some()
+    }
+
+    /// Space 切换：选中任务中存在运行态（排队/下载中）则全部暂停，否则全部开始
+    /// （开始仅对 Paused/Failed 实际下发，与工具栏“开始”语义一致）。
+    fn toggle_selected(&mut self, ids: &[TorrentId]) {
+        let any_active = ids.iter().any(|id| {
+            self.snapshot.torrents.iter().any(|status| {
+                status.id == *id
+                    && matches!(
+                        status.state,
+                        TorrentState::Queued | TorrentState::Downloading
+                    )
+            })
+        });
+        if any_active {
+            self.pause_selected(ids);
+        } else {
+            self.resume_selected(ids);
         }
     }
 
@@ -726,35 +882,72 @@ impl TorrentApp {
                 ui.separator();
                 let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
                 let has_selection = !selected.is_empty();
+                // P2-03：启用态按选中任务的实际状态推导，避免“全已完成时开始无反应、
+                // 暂停向引擎发无意义命令”。
+                let actions = selection_actions(&selected, &self.snapshot);
+                let count_line = if has_selection {
+                    Some(strings::selected_count_hint(selected.len()))
+                } else {
+                    None
+                };
+                let start_hint = toolbar_hint(
+                    strings::TOOLBAR_START_HINT,
+                    count_line.as_deref(),
+                    strings::SHORTCUT_HINT_SPACE,
+                );
+                let pause_hint = toolbar_hint(
+                    strings::TOOLBAR_PAUSE_HINT,
+                    count_line.as_deref(),
+                    strings::SHORTCUT_HINT_SPACE,
+                );
+                let delete_hint = toolbar_hint(
+                    strings::TOOLBAR_DELETE_HINT,
+                    count_line.as_deref(),
+                    strings::SHORTCUT_HINT_DELETE,
+                );
+                // 禁用态下 egui 只显示 on_disabled_hover_text 注册的提示，故两种都挂。
                 let start = ui
-                    .add_enabled(has_selection, egui::Button::new(strings::TOOLBAR_START))
-                    .on_hover_text(strings::TOOLBAR_START_HINT);
+                    .add_enabled(actions.can_resume, egui::Button::new(strings::TOOLBAR_START))
+                    .on_hover_text(start_hint.clone())
+                    .on_disabled_hover_text(start_hint);
                 if start.clicked() {
                     self.resume_selected(&selected);
                 }
                 let pause = ui
-                    .add_enabled(has_selection, egui::Button::new(strings::TOOLBAR_PAUSE))
-                    .on_hover_text(strings::TOOLBAR_PAUSE_HINT);
+                    .add_enabled(actions.can_pause, egui::Button::new(strings::TOOLBAR_PAUSE))
+                    .on_hover_text(pause_hint.clone())
+                    .on_disabled_hover_text(pause_hint);
                 if pause.clicked() {
                     self.pause_selected(&selected);
                 }
                 ui.separator();
+                let add_hint = format!(
+                    "{}\n{}",
+                    strings::TOOLBAR_ADD_HINT,
+                    strings::SHORTCUT_HINT_ADD
+                );
                 if ui
                     .button(strings::TOOLBAR_ADD)
-                    .on_hover_text(strings::TOOLBAR_ADD_HINT)
+                    .on_hover_text(add_hint)
                     .clicked()
                 {
                     self.add_dialog.open_new(&self.settings);
                 }
                 let delete = ui
                     .add_enabled(has_selection, egui::Button::new(strings::TOOLBAR_DELETE))
-                    .on_hover_text(strings::TOOLBAR_DELETE_HINT);
+                    .on_hover_text(delete_hint.clone())
+                    .on_disabled_hover_text(delete_hint);
                 if delete.clicked() {
                     self.record_pending_remove(selected.clone());
                 }
+                let settings_hint = format!(
+                    "{}\n{}",
+                    strings::TOOLBAR_SETTINGS_HINT,
+                    strings::SHORTCUT_HINT_SETTINGS
+                );
                 if ui
                     .button(strings::TOOLBAR_SETTINGS)
-                    .on_hover_text(strings::TOOLBAR_SETTINGS_HINT)
+                    .on_hover_text(settings_hint)
                     .clicked()
                 {
                     // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
@@ -769,14 +962,15 @@ impl TorrentApp {
         if self.dismissed_errors || self.startup_errors.is_empty() {
             return;
         }
+        let (banner_bg, banner_text) = banner_colors(ui.visuals());
         egui::Panel::top("error_banner")
             .frame(
                 egui::Frame::new()
-                    .fill(BANNER_BG)
+                    .fill(banner_bg)
                     .inner_margin(8),
             )
             .show(ui, |ui| {
-                ui.visuals_mut().override_text_color = Some(BANNER_TEXT);
+                ui.visuals_mut().override_text_color = Some(banner_text);
                 ui.horizontal(|ui| {
                     ui.strong(strings::ERROR_BANNER_TITLE);
                     if ui.button(strings::DISMISS).clicked() {
@@ -830,11 +1024,17 @@ impl TorrentApp {
     }
 
     fn show_details(&mut self, ui: &mut egui::Ui) {
+        // 用户手动关闭后整面板不渲染（选择集保留）；焦点变化时由 update_details 复位。
+        if self.details_hidden {
+            return;
+        }
         let Some(id) = self.details_id else {
             return;
         };
         // 先在独立作用域内借用各字段完成渲染；闭包只捕获分离后的局部借用，
         // 返回的动作在本帧渲染结束后再处理，避免与 self 的可变借用冲突。
+        let mut details_height = self.details_height;
+        let mut close_clicked = false;
         let action = {
             let status = self
                 .snapshot
@@ -845,13 +1045,61 @@ impl TorrentApp {
             let tab = &mut self.detail_tab;
             let mut action = None;
             egui::Panel::bottom("details_panel")
-                .resizable(true)
-                .default_size(DETAILS_PANEL_HEIGHT)
+                .resizable(false)
+                .exact_size(details_height)
                 .show(ui, |ui| {
+                    // 上沿拖拽分隔条：拖动调整高度（向上拖增大），双击恢复默认高度。
+                    let (handle_rect, handle_response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), DETAILS_HANDLE_HEIGHT),
+                        egui::Sense::drag(),
+                    );
+                    let visuals = ui.visuals();
+                    let line_color = if handle_response.dragged() || handle_response.hovered() {
+                        visuals.selection.bg_fill
+                    } else {
+                        visuals.noninteractive().bg_stroke.color
+                    };
+                    ui.painter().hline(
+                        handle_rect.x_range(),
+                        handle_rect.center().y,
+                        egui::Stroke::new(1.0, line_color),
+                    );
+                    if handle_response.dragged() {
+                        details_height =
+                            resize_details_height(details_height, handle_response.drag_delta().y);
+                    }
+                    if handle_response.double_clicked() {
+                        details_height = DETAILS_PANEL_HEIGHT;
+                    }
+                    handle_response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                    // 标题行：左侧标题，右侧“关闭”按钮（关闭后底部面板消失、表格区域变大）。
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.strong(strings::DETAILS_PANEL_TITLE);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(strings::DETAILS_PANEL_CLOSE)
+                                        .on_hover_text(strings::DETAILS_PANEL_CLOSE_HINT)
+                                        .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        },
+                    );
                     action = show_details_panel(ui, details, status, tab);
                 });
             action
         };
+        self.details_height = details_height;
+        if close_clicked {
+            self.close_details_panel();
+        }
         if let Some(action) = action {
             self.handle_details_action(action);
         }
@@ -917,9 +1165,21 @@ impl TorrentApp {
             .into_iter()
             .cloned()
             .collect();
+        // P2-02：区分“任务库为空”与“库里有任务但当前筛选无匹配”两种空态。
+        let empty_hint = if self.snapshot.torrents.is_empty() {
+            strings::EMPTY_TORRENT_LIST
+        } else {
+            strings::EMPTY_FILTERED_TORRENT_LIST
+        };
         let mut actions = Vec::new();
         egui::CentralPanel::default().show(ui, |ui| {
-            actions = show_task_table(ui, &rows_owned, &mut self.selection, &mut self.sort);
+            actions = show_task_table_with_empty_hint(
+                ui,
+                &rows_owned,
+                &mut self.selection,
+                &mut self.sort,
+                empty_hint,
+            );
         });
         for action in actions {
             self.handle_table_action(action);
@@ -965,35 +1225,64 @@ impl TorrentApp {
         if self.toasts.is_empty() {
             return;
         }
+        // 每帧先重置悬停标记，渲染时按指针位置重新计算，避免上一帧状态残留。
+        for toast in &mut self.toasts {
+            toast.hovered = false;
+        }
         let skip = self.toasts.len().saturating_sub(TOAST_MAX_VISIBLE);
         let mut dismiss = Vec::new();
+        let mut hovered_indices = Vec::new();
         egui::Area::new(egui::Id::unique("rust_torrent_toast_overlay"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -40.0))
             .order(egui::Order::Foreground)
             .interactable(true)
             .show(ctx, |ui| {
+                let colors = toast_colors(ui.visuals());
                 egui::Frame::new()
-                    .fill(TOAST_BG)
-                    .stroke(egui::Stroke::new(1.0, TOAST_BORDER))
+                    .fill(colors.bg)
+                    .stroke(egui::Stroke::new(1.0, colors.border))
                     .corner_radius(6)
-                    .inner_margin(8)
+                    .inner_margin(TOAST_FRAME_MARGIN)
                     .show(ui, |ui| {
-                        ui.set_max_width(420.0);
+                        // 外框限宽 TOAST_MAX_WIDTH：内宽需扣除两侧内边距，长文本在框内换行。
+                        ui.set_max_width(TOAST_MAX_WIDTH - 2.0 * TOAST_FRAME_MARGIN);
                         for (index, toast) in self.toasts.iter().enumerate().skip(skip) {
-                            ui.horizontal(|ui| {
-                                let color = if toast.is_error {
-                                    TOAST_ERROR_TEXT
-                                } else {
-                                    TOAST_SUCCESS_TEXT
-                                };
-                                ui.colored_label(color, toast.text.as_str());
-                                if ui.small_button(strings::TOAST_DISMISS).clicked() {
-                                    dismiss.push(index);
-                                }
-                            });
+                            let color = if toast.is_error {
+                                colors.error
+                            } else {
+                                colors.success
+                            };
+                            // 右到左布局：关闭按钮先占右侧，文本在剩余宽度内换行；
+                            // 行容器的实际矩形用于悬停暂停过期判定。
+                            let row_response = ui
+                                .with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        if ui.small_button(strings::TOAST_DISMISS).clicked() {
+                                            dismiss.push(index);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(toast.text.as_str())
+                                                    .color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                )
+                                .response;
+                            if row_response.container_contains_pointer() {
+                                hovered_indices.push(index);
+                            }
+                            row_response.on_hover_text(strings::TOAST_HOVER_PAUSE_HINT);
                         }
                     });
             });
+        for index in hovered_indices {
+            if let Some(toast) = self.toasts.get_mut(index) {
+                toast.hovered = true;
+            }
+        }
         for index in dismiss.into_iter().rev() {
             if index < self.toasts.len() {
                 self.toasts.remove(index);
@@ -1078,9 +1367,15 @@ pub(crate) mod filter_probe {
     }
 }
 
-/// 关闭请求是否应被拦截并隐藏到托盘（退出流程中不拦截）。
-fn should_hide_on_close(close_requested: bool, quitting: bool, close_to_tray: bool) -> bool {
-    close_requested && !quitting && close_to_tray
+/// 关闭请求是否应被拦截并隐藏到托盘（退出流程中不拦截；托盘不可用时也不拦截，
+/// 避免窗口隐藏后没有任何恢复入口而“被困”）。
+fn should_hide_on_close(
+    close_requested: bool,
+    quitting: bool,
+    close_to_tray: bool,
+    tray_available: bool,
+) -> bool {
+    close_requested && !quitting && close_to_tray && tray_available
 }
 
 /// 最小化状态是否应触发隐藏到托盘（已隐藏或正在恢复窗口时不重复隐藏）。
@@ -1098,6 +1393,110 @@ fn should_hide_on_start(start_minimized: bool, dialog_open: bool) -> bool {
     start_minimized && !dialog_open
 }
 
+/// 全局快捷键是否允许生效：无对话框打开且焦点不在文本输入控件。
+fn shortcuts_allowed(dialog_open: bool, keyboard_focused: bool) -> bool {
+    !dialog_open && !keyboard_focused
+}
+
+/// 详情面板拖拽分隔条的纯计算：底部面板向上拖（delta_y 为负）时高度增大，
+/// 结果裁剪到 [`DETAILS_MIN_HEIGHT`]..[`DETAILS_MAX_HEIGHT`]。
+fn resize_details_height(current: f32, delta_y: f32) -> f32 {
+    (current - delta_y).clamp(DETAILS_MIN_HEIGHT, DETAILS_MAX_HEIGHT)
+}
+
+/// 选中任务对工具栏“开始/暂停”按钮的可执行性判定（P2-03）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SelectionActions {
+    /// 存在 Paused/Failed 任务时可“开始/恢复”。
+    can_resume: bool,
+    /// 存在 Queued/Downloading 任务时可“暂停”。
+    can_pause: bool,
+}
+
+/// 依据选中 id 与当前快照推导开始/暂停按钮的启用态：
+/// - 存在 Paused/Failed → `can_resume`；
+/// - 存在 Queued/Downloading → `can_pause`；
+/// - Completed 与快照中不存在的 id 不贡献任何动作。
+///
+/// 纯函数，便于无头单测；不改变 `resume_selected`/`pause_selected` 下发的引擎命令。
+fn selection_actions(ids: &[TorrentId], snapshot: &SessionSnapshot) -> SelectionActions {
+    let mut actions = SelectionActions::default();
+    for id in ids {
+        let Some(status) = snapshot.torrents.iter().find(|status| status.id == *id) else {
+            continue;
+        };
+        match status.state {
+            TorrentState::Paused | TorrentState::Failed => actions.can_resume = true,
+            TorrentState::Queued | TorrentState::Downloading => actions.can_pause = true,
+            TorrentState::Completed => {}
+        }
+    }
+    actions
+}
+
+/// toast 存活时长：错误类信息更长（12s），普通通知 6s。
+fn toast_ttl(is_error: bool) -> Duration {
+    if is_error {
+        TOAST_ERROR_TTL
+    } else {
+        TOAST_TTL
+    }
+}
+
+/// 组装工具栏按钮的多行悬停提示：基础说明 + 可选选中数量行 + 快捷键行。
+fn toolbar_hint(base: &str, count_line: Option<&str>, shortcut: &str) -> String {
+    let mut lines = vec![base.to_owned()];
+    if let Some(count_line) = count_line {
+        lines.push(count_line.to_owned());
+    }
+    lines.push(shortcut.to_owned());
+    lines.join("\n")
+}
+
+/// 错误横幅配色：底色由当前主题的警告语义色低透明度派生，文字按深浅主题选择
+/// 高对比色，保证浅色/深色模式下都清晰可读。
+fn banner_colors(visuals: &egui::Visuals) -> (egui::Color32, egui::Color32) {
+    let warn = visuals.warn_fg_color;
+    if visuals.dark_mode {
+        // 深色：警告色低透明度叠在深色面板上形成深琥珀底，文字直接用提亮的警告色。
+        let bg = egui::Color32::from_rgba_unmultiplied(warn.r(), warn.g(), warn.b(), 42);
+        (bg, warn)
+    } else {
+        // 浅色：浅琥珀底 + 压暗的警告色文字，避免橙字在浅底上对比不足。
+        let bg = egui::Color32::from_rgba_unmultiplied(warn.r(), warn.g(), warn.b(), 30);
+        let text = warn.linear_multiply(0.3);
+        (bg, text)
+    }
+}
+
+/// toast 浮层配色：表面/边框/正文由当前主题的窗口表面色派生，成功/错误文字按
+/// 深浅主题选择高对比绿/红。
+fn toast_colors(visuals: &egui::Visuals) -> ToastColors {
+    if visuals.dark_mode {
+        ToastColors {
+            bg: visuals.window_fill,
+            border: visuals.window_stroke.color,
+            success: egui::Color32::from_rgb(130, 225, 150),
+            error: egui::Color32::from_rgb(255, 130, 130),
+        }
+    } else {
+        ToastColors {
+            bg: visuals.window_fill,
+            border: visuals.window_stroke.color,
+            success: egui::Color32::from_rgb(18, 110, 52),
+            error: egui::Color32::from_rgb(190, 30, 30),
+        }
+    }
+}
+
+/// toast 浮层的一组主题自适应颜色。
+struct ToastColors {
+    bg: egui::Color32,
+    border: egui::Color32,
+    success: egui::Color32,
+    error: egui::Color32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,6 +1505,7 @@ mod tests {
     };
     use crate::ui::state::{SelectModifiers, SortColumn, SortDirection};
     use crate::ui::table::TableAction;
+    use crate::ui::window_geometry::{self, WindowStore};
 
     fn sample_details(id: TorrentId) -> TorrentDetails {
         TorrentDetails {
@@ -1507,6 +1907,79 @@ mod tests {
         app.expire_toasts();
         assert_eq!(app.toasts.len(), 1);
         assert_eq!(app.toasts.front().map(|toast| toast.text.as_str()), Some("fresh"));
+    }
+
+    #[test]
+    fn toast_ttl_error_is_longer_than_normal() {
+        assert_eq!(toast_ttl(false), TOAST_TTL);
+        assert_eq!(toast_ttl(true), TOAST_ERROR_TTL);
+        assert!(TOAST_ERROR_TTL > TOAST_TTL);
+    }
+
+    #[test]
+    fn expire_toasts_keeps_hovered_toast_until_unhovered() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
+        app.push_toast("hovered".to_owned(), false);
+        if let Some(toast) = app.toasts.front_mut() {
+            // 远超普通 TTL，但鼠标正悬停：必须保留。
+            toast.created = Instant::now() - TOAST_TTL - Duration::from_secs(10);
+            toast.hovered = true;
+        }
+        app.expire_toasts();
+        assert_eq!(app.toasts.len(), 1, "悬停中的 toast 不应过期");
+
+        // 移开鼠标（hovered 复位）后，下一帧清理立即移除超龄 toast。
+        if let Some(toast) = app.toasts.front_mut() {
+            toast.hovered = false;
+        }
+        app.expire_toasts();
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn expire_toasts_error_uses_longer_ttl() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let session = Session::new(SessionConfig::default());
+        let client = SessionClient::spawn(session);
+        let mut app = TorrentApp::new(client, SessionConfig::default(), Vec::new(), None, Vec::new(), None);
+        app.push_toast("normal".to_owned(), false);
+        app.push_toast("error".to_owned(), true);
+        // 8s：超过普通 6s，但未到错误 12s。
+        let age = Duration::from_secs(8);
+        for toast in &mut app.toasts {
+            toast.created = Instant::now() - age;
+        }
+        app.expire_toasts();
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts.front().map(|toast| toast.text.as_str()), Some("error"));
+
+        // 超过错误 TTL 后也被清理。
+        if let Some(toast) = app.toasts.front_mut() {
+            toast.created = Instant::now() - TOAST_ERROR_TTL - Duration::from_secs(1);
+        }
+        app.expire_toasts();
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn show_toasts_renders_long_error_without_panic() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        // 超长错误文本：驱动换行 Label、右到左关闭按钮与悬停检测路径。
+        app.push_toast(
+            format!("错误：{}", "非常长的错误描述与 URL https://example.com/a/b/c?x=1&y=2。".repeat(30)),
+            true,
+        );
+        let ctx = egui::Context::default();
+        run_app_frame(&ctx, &mut app, Vec::new(), 1120.0, 720.0);
+        run_app_frame(&ctx, &mut app, Vec::new(), 1120.0, 720.0);
+        assert_eq!(app.toasts.len(), 1);
     }
 
     #[test]
@@ -2431,10 +2904,15 @@ mod tests {
 
     #[test]
     fn window_hide_decision_helpers() {
-        assert!(should_hide_on_close(true, false, true));
-        assert!(!should_hide_on_close(true, true, true));
-        assert!(!should_hide_on_close(true, false, false));
-        assert!(!should_hide_on_close(false, false, true));
+        // 托盘可用时：关闭请求 + 非退出 + 开启关闭到托盘 → 拦截隐藏。
+        assert!(should_hide_on_close(true, false, true, true));
+        assert!(!should_hide_on_close(true, true, true, true));
+        assert!(!should_hide_on_close(true, false, false, true));
+        assert!(!should_hide_on_close(false, false, true, true));
+        // P1-08：托盘不可用时即使开启关闭到托盘也不拦截，直接退出，避免窗口被困。
+        assert!(!should_hide_on_close(true, false, true, false));
+        assert!(!should_hide_on_close(true, true, true, false));
+        assert!(!should_hide_on_close(true, false, false, false));
 
         assert!(should_hide_on_minimize(true, true, false, false));
         assert!(!should_hide_on_minimize(true, true, true, false));
@@ -2448,7 +2926,10 @@ mod tests {
     }
 
     #[test]
-    fn close_requested_with_close_to_tray_cancels_close_and_hides() {
+    fn close_requested_without_tray_does_not_cancel_close_even_when_close_to_tray() {
+        // P1-08：无头测试中 tray 恒为 None（真实托盘需运行中的事件循环）。
+        // 即使设置了 close_to_tray，托盘不可用时也不得 CancelClose/隐藏，
+        // 否则窗口消失后没有托盘图标可恢复。托盘可用时的拦截决策由纯函数测试覆盖。
         let runtime = runtime();
         let _enter = runtime.enter();
         let session = Session::new(SessionConfig::default());
@@ -2456,12 +2937,13 @@ mod tests {
         let mut settings = SessionConfig::default();
         settings.close_to_tray = true;
         let mut app = TorrentApp::new(client, settings, Vec::new(), None, Vec::new(), None);
+        assert!(app.tray.is_none());
         let ctx = egui::Context::default();
         let commands =
             collect_viewport_commands(&ctx, viewport_input_with_close(), |ui| app.render(ui));
-        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
-        assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
-        assert!(app.hidden_to_tray);
+        assert!(!commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
+        assert!(!app.hidden_to_tray);
     }
 
     #[test]
@@ -2622,26 +3104,27 @@ mod tests {
                 .filter(|candidate| **candidate == command)
                 .count()
         };
-        assert_eq!(count(&commands, egui::ViewportCommand::CancelClose), 1);
-        assert_eq!(
-            count(&commands, egui::ViewportCommand::Visible(false)),
-            1
-        );
+        // P1-08：无头环境 tray=None，即使 close_to_tray=true 也不拦截关闭/隐藏。
+        assert_eq!(count(&commands, egui::ViewportCommand::CancelClose), 0);
+        assert_eq!(count(&commands, egui::ViewportCommand::Visible(false)), 0);
+        // 转发参数在 logic 阶段处理一次：唤起窗口 + 打开添加对话框。
         assert_eq!(count(&commands, egui::ViewportCommand::Visible(true)), 1);
         assert_eq!(count(&commands, egui::ViewportCommand::Focus), 1);
         assert!(app.add_dialog.open);
         assert_eq!(app.add_dialog.text_source, "magnet:?xt=urn:btih:CD");
+        // render 消费了 logic 置位的去重标志，同 pass 不重复执行维护。
+        assert!(!app.maintenance_done_for_ui);
 
-        // 下一个 pass 仍会执行维护（每 pass 一次，而不是永久跳过）。
+        // 下一个 pass 仍会执行维护（每 pass 一次，而不是永久跳过）：
+        // 关闭请求在 tray=None 下依旧不被拦截，且通道已空不重复唤起。
         let commands = collect_viewport_commands(&ctx, viewport_input_with_close(), |ui| {
             app.logic_tick(ui.ctx());
             app.render(ui);
         });
-        assert_eq!(count(&commands, egui::ViewportCommand::CancelClose), 1);
-        assert_eq!(
-            count(&commands, egui::ViewportCommand::Visible(false)),
-            1
-        );
+        assert_eq!(count(&commands, egui::ViewportCommand::CancelClose), 0);
+        assert_eq!(count(&commands, egui::ViewportCommand::Visible(false)), 0);
+        assert_eq!(count(&commands, egui::ViewportCommand::Visible(true)), 0);
+        assert_eq!(count(&commands, egui::ViewportCommand::Focus), 0);
 
         // 无头测试直接 render（无 logic）时每个新 pass 仍执行维护。
         sender.send(Vec::new()).expect("send empty args");
@@ -2695,5 +3178,526 @@ mod tests {
         assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
         assert_eq!(app.startup_queue.len(), 1);
         assert!(ctx.has_requested_repaint());
+    }
+
+    // ------------------------------------------------------------------
+    // UI-POLISH：托盘菜单扩展 / 全局快捷键 / 详情面板拖拽 / 窗口几何记忆
+    // ------------------------------------------------------------------
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// 在一次无头 pass 中直接驱动快捷键处理（不经过 render 的轮询，避免命令回执
+    /// 被 poll_pending_ops 提前移除导致断言抖动）。
+    fn run_shortcut_frame(
+        app: &mut TorrentApp,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120.0, 720.0),
+            )),
+            events: vec![key_press(key, modifiers)],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.handle_shortcuts(ui.ctx()));
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn tray_add_action_shows_window_then_opens_add_dialog() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        let ctx = egui::Context::default();
+        let commands = collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| {
+            app.handle_tray_action(ui.ctx(), TrayAction::Add);
+        });
+        assert!(app.add_dialog.open, "添加任务动作应打开添加对话框");
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
+    }
+
+    #[test]
+    fn tray_start_all_and_pause_all_dispatch_commands_to_snapshot() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Paused, "paused"),
+            status(2, TorrentState::Downloading, "downloading"),
+            status(3, TorrentState::Failed, "failed"),
+        ]);
+        let ctx = egui::Context::default();
+
+        // 全部开始：仅 Paused/Failed（id 1、3）实际下发 resume。
+        collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| {
+            app.handle_tray_action(ui.ctx(), TrayAction::StartAll);
+        });
+        assert_eq!(app.pending_ops.len(), 2);
+
+        // 全部暂停：对快照中全部 3 个任务下发 pause。
+        collect_viewport_commands(&ctx, egui::RawInput::default(), |ui| {
+            app.handle_tray_action(ui.ctx(), TrayAction::PauseAll);
+        });
+        assert_eq!(app.pending_ops.len(), 5);
+    }
+
+    #[test]
+    fn ctrl_a_shortcut_selects_all_visible_tasks() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "a"),
+            status(2, TorrentState::Paused, "b"),
+            status(3, TorrentState::Completed, "c"),
+        ]);
+        let ctx = egui::Context::default();
+
+        run_shortcut_frame(
+            &mut app,
+            &ctx,
+            egui::Key::A,
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.selection.len(), 3);
+
+        // 过滤到“下载中”后，Ctrl+A 只选当前可见任务。
+        app.set_filter(FilterState::Downloading);
+        app.selection.clear();
+        run_shortcut_frame(
+            &mut app,
+            &ctx,
+            egui::Key::A,
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(
+            app.selection.iter().copied().collect::<Vec<_>>(),
+            vec![TorrentId(1)]
+        );
+    }
+
+    #[test]
+    fn delete_shortcut_opens_confirm_for_selected_tasks() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Paused, "a"),
+            status(2, TorrentState::Paused, "b"),
+        ]);
+        app.selection
+            .select_all(&[TorrentId(1), TorrentId(2)]);
+        let ctx = egui::Context::default();
+
+        run_shortcut_frame(&mut app, &ctx, egui::Key::Delete, egui::Modifiers::NONE);
+
+        let state = app
+            .delete_confirm
+            .as_ref()
+            .expect("Delete 快捷键应打开删除确认");
+        assert_eq!(state.ids, vec![TorrentId(1), TorrentId(2)]);
+    }
+
+    #[test]
+    fn space_shortcut_toggles_pause_and_resume() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "busy"),
+            status(2, TorrentState::Paused, "sleeping"),
+        ]);
+        let ctx = egui::Context::default();
+
+        // 选中运行态任务：Space → 暂停。
+        app.selection.select_all(&[TorrentId(1)]);
+        run_shortcut_frame(&mut app, &ctx, egui::Key::Space, egui::Modifiers::NONE);
+        assert_eq!(app.pending_ops.len(), 1);
+
+        // 选中暂停态任务：Space → 开始（resume）。
+        app.selection.select_all(&[TorrentId(2)]);
+        run_shortcut_frame(&mut app, &ctx, egui::Key::Space, egui::Modifiers::NONE);
+        assert_eq!(app.pending_ops.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_n_and_ctrl_comma_open_dialogs() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        let ctx = egui::Context::default();
+
+        run_shortcut_frame(&mut app, &ctx, egui::Key::N, egui::Modifiers::COMMAND);
+        assert!(app.add_dialog.open, "Ctrl+N 应打开添加对话框");
+
+        // 关闭添加对话框后再测设置快捷键。
+        app.add_dialog.open = false;
+        run_shortcut_frame(
+            &mut app,
+            &ctx,
+            egui::Key::Comma,
+            egui::Modifiers::COMMAND,
+        );
+        assert!(app.settings_dialog.open, "Ctrl+, 应打开设置对话框");
+    }
+
+    #[test]
+    fn shortcuts_are_ignored_while_dialog_open() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Paused, "a"),
+            status(2, TorrentState::Paused, "b"),
+            status(3, TorrentState::Paused, "c"),
+        ]);
+        app.add_dialog.open = true;
+        let ctx = egui::Context::default();
+
+        run_shortcut_frame(
+            &mut app,
+            &ctx,
+            egui::Key::A,
+            egui::Modifiers::COMMAND,
+        );
+        assert!(app.selection.is_empty(), "对话框打开时 Ctrl+A 不应生效");
+    }
+
+    #[test]
+    fn shortcuts_allowed_gate_requires_no_dialog_and_no_text_focus() {
+        assert!(shortcuts_allowed(false, false));
+        assert!(!shortcuts_allowed(true, false));
+        assert!(!shortcuts_allowed(false, true));
+        assert!(!shortcuts_allowed(true, true));
+    }
+
+    #[test]
+    fn escape_clears_selection_when_no_dialog_open() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Paused, "a"),
+            status(2, TorrentState::Downloading, "b"),
+        ]);
+        app.selection.select_all(&[TorrentId(1), TorrentId(2)]);
+        let ctx = egui::Context::default();
+
+        run_shortcut_frame(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.selection.is_empty(), "Esc 应清空当前选择集");
+    }
+
+    #[test]
+    fn escape_does_not_clear_selection_while_dialog_open() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Paused, "a")]);
+        app.selection.select_all(&[TorrentId(1)]);
+        // 对话框打开时快捷键门控直接返回，Esc 归 dialogs.rs，选择集不得被清空。
+        app.add_dialog.open = true;
+        let ctx = egui::Context::default();
+
+        run_shortcut_frame(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.selection.len(), 1);
+    }
+
+    #[test]
+    fn escape_does_not_clear_selection_when_keyboard_focused() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Paused, "a")]);
+        app.selection.select_all(&[TorrentId(1)]);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120.0, 720.0),
+            )),
+            events: vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            // 在同一帧闭包内、快捷键处理前请求焦点，模拟文本输入控件持有键盘焦点
+            // （代码库约定：等价于 ctx.egui_wants_keyboard_input()）。
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(egui::Id::unique("test_text_input_focus")));
+            app.handle_shortcuts(ui.ctx());
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.selection.len(), 1, "文本输入焦点下 Esc 不应清空选择");
+    }
+
+    #[test]
+    fn details_panel_close_hides_and_reopens_on_focus_change() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "one"),
+            status(2, TorrentState::Paused, "two"),
+        ]);
+        let ids = [TorrentId(1), TorrentId(2)];
+        app.selection.click(TorrentId(1), &ids, SelectModifiers::default());
+        app.update_details();
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+        assert!(!app.details_hidden);
+
+        // 关闭面板：隐藏标志置位，但 details_id 与选择集保留。
+        app.close_details_panel();
+        assert!(app.details_hidden);
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+        assert_eq!(app.selection.len(), 1);
+
+        // 焦点未变时再次维护不会自动展开（避免下一帧把用户关闭的面板冲掉）。
+        app.update_details();
+        assert!(app.details_hidden);
+        assert_eq!(app.details_id, Some(TorrentId(1)));
+
+        // 切换到另一个任务：焦点变化自动复位展开。
+        app.selection.click(TorrentId(2), &ids, SelectModifiers::default());
+        app.update_details();
+        assert!(!app.details_hidden);
+        assert_eq!(app.details_id, Some(TorrentId(2)));
+
+        // 清空选择：焦点消失，同样复位且 details_id 置空。
+        app.selection.clear();
+        app.update_details();
+        assert!(!app.details_hidden);
+        assert_eq!(app.details_id, None);
+    }
+
+    #[test]
+    fn details_height_resize_clamps_and_defaults() {
+        // 底部面板向上拖（delta_y 为负）高度增大。
+        assert_eq!(resize_details_height(230.0, -100.0), 330.0);
+        // 向下拖高度减小。
+        assert_eq!(resize_details_height(230.0, 100.0), 130.0);
+        // 上下限裁剪。
+        assert_eq!(resize_details_height(120.0, -500.0), DETAILS_MAX_HEIGHT);
+        assert_eq!(resize_details_height(520.0, 500.0), DETAILS_MIN_HEIGHT);
+        // 双击恢复的默认值保持 230。
+        assert_eq!(DETAILS_PANEL_HEIGHT, 230.0);
+    }
+
+    #[test]
+    fn selection_actions_reflect_selected_states() {
+        let snapshot = SessionSnapshot {
+            torrents: vec![
+                status(1, TorrentState::Completed, "done"),
+                status(2, TorrentState::Paused, "paused"),
+                status(3, TorrentState::Failed, "failed"),
+                status(4, TorrentState::Queued, "queued"),
+                status(5, TorrentState::Downloading, "downloading"),
+            ],
+            ..Default::default()
+        };
+        let ids = |ns: &[u64]| ns.iter().map(|n| TorrentId(*n)).collect::<Vec<_>>();
+
+        // 空选择：两个动作都不可用。
+        assert_eq!(
+            selection_actions(&[], &snapshot),
+            SelectionActions::default()
+        );
+        // 全已完成：开始/暂停都无意义。
+        assert_eq!(
+            selection_actions(&ids(&[1]), &snapshot),
+            SelectionActions {
+                can_resume: false,
+                can_pause: false
+            }
+        );
+        // Paused/Failed 仅可开始。
+        assert_eq!(
+            selection_actions(&ids(&[2]), &snapshot),
+            SelectionActions {
+                can_resume: true,
+                can_pause: false
+            }
+        );
+        assert_eq!(
+            selection_actions(&ids(&[3]), &snapshot),
+            SelectionActions {
+                can_resume: true,
+                can_pause: false
+            }
+        );
+        // Queued/Downloading 仅可暂停。
+        assert_eq!(
+            selection_actions(&ids(&[4]), &snapshot),
+            SelectionActions {
+                can_resume: false,
+                can_pause: true
+            }
+        );
+        assert_eq!(
+            selection_actions(&ids(&[5]), &snapshot),
+            SelectionActions {
+                can_resume: false,
+                can_pause: true
+            }
+        );
+        // 混合：两个动作都可用。
+        assert_eq!(
+            selection_actions(&ids(&[2, 5]), &snapshot),
+            SelectionActions {
+                can_resume: true,
+                can_pause: true
+            }
+        );
+        // 已完成 + 暂停：只可开始。
+        assert_eq!(
+            selection_actions(&ids(&[1, 2]), &snapshot),
+            SelectionActions {
+                can_resume: true,
+                can_pause: false
+            }
+        );
+        // 快照中不存在的 id 被忽略（不贡献动作）。
+        assert_eq!(
+            selection_actions(&ids(&[99]), &snapshot),
+            SelectionActions::default()
+        );
+    }
+
+    #[test]
+    fn headless_app_does_not_attach_window_store() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let app = app_with_snapshot(Vec::new());
+        assert!(
+            app.window_store.is_none(),
+            "wake=None 的无头测试路径不得挂载窗口几何存储（绝不触盘）"
+        );
+    }
+
+    fn unique_geom_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rust_torrent_ui_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn window_store_persists_on_screen_geometry_and_corrects_off_screen() {
+        let dir = unique_geom_test_dir("store");
+
+        // 屏幕内几何：首帧校验通过，flush 后落盘。
+        let mut store = WindowStore::new(dir.clone(), None);
+        let ctx = egui::Context::default();
+        let mut viewport = egui::ViewportInfo::default();
+        viewport.monitor_size = Some(egui::vec2(1920.0, 1080.0));
+        viewport.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(100.0, 100.0),
+            egui::vec2(1120.0, 720.0),
+        ));
+        let input = egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+            ..Default::default()
+        };
+        let commands = collect_viewport_commands(&ctx, input, |ui| store.update(ui.ctx()));
+        // egui 首帧会自发 SetTheme 命令，这里只断言没有窗口纠正命令。
+        let correction: Vec<_> = commands
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    egui::ViewportCommand::Maximized(_)
+                        | egui::ViewportCommand::InnerSize(_)
+                        | egui::ViewportCommand::OuterPosition(_)
+                )
+            })
+            .collect();
+        assert!(correction.is_empty(), "屏幕内几何不应触发纠正命令: {correction:?}");
+        store.flush();
+        let loaded = window_geometry::load(&dir).expect("几何应已落盘");
+        assert_eq!(loaded.width, 1120.0);
+        assert_eq!(loaded.height, 720.0);
+        assert_eq!(loaded.x, 100);
+        assert_eq!(loaded.y, 100);
+
+        // 屏幕外几何：首帧发出取消最大化/恢复默认尺寸/居中命令。
+        let mut off_screen = WindowStore::new(dir.clone(), None);
+        let ctx2 = egui::Context::default();
+        let mut off_viewport = egui::ViewportInfo::default();
+        off_viewport.monitor_size = Some(egui::vec2(1920.0, 1080.0));
+        off_viewport.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(3000.0, 3000.0),
+            egui::vec2(1120.0, 720.0),
+        ));
+        let off_input = egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, off_viewport)).collect(),
+            ..Default::default()
+        };
+        let commands = collect_viewport_commands(&ctx2, off_input, |ui| {
+            off_screen.update(ui.ctx())
+        });
+        assert!(commands.contains(&egui::ViewportCommand::Maximized(false)));
+        assert!(commands.contains(&egui::ViewportCommand::InnerSize(egui::vec2(
+            1120.0, 720.0
+        ))));
+        assert!(commands.contains(&egui::ViewportCommand::OuterPosition(egui::pos2(
+            400.0, 180.0
+        ))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_close_request_flushes_pending_window_geometry() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        let dir = unique_geom_test_dir("closeflush");
+        app.attach_window_store(dir.clone(), None);
+        let ctx = egui::Context::default();
+
+        let viewport_input = |close_requested: bool| {
+            let mut viewport = egui::ViewportInfo {
+                monitor_size: Some(egui::vec2(1920.0, 1080.0)),
+                outer_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(120.0, 90.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            if close_requested {
+                viewport.events.push(egui::ViewportEvent::Close);
+            }
+            egui::RawInput {
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                ..Default::default()
+            }
+        };
+
+        // 预热一帧：store 记录待保存几何（防抖窗口内尚未写盘）。
+        collect_viewport_commands(&ctx, viewport_input(false), |ui| app.render(ui));
+        assert!(window_geometry::load(&dir).is_none(), "防抖期内不应提前落盘");
+
+        // 关闭帧（未启用关闭到托盘）：不取消关闭，且立即 flush 最后一次几何。
+        let commands = collect_viewport_commands(&ctx, viewport_input(true), |ui| {
+            app.render(ui)
+        });
+        assert!(
+            !commands.contains(&egui::ViewportCommand::CancelClose),
+            "直接关闭不应被托盘拦截"
+        );
+        let loaded = window_geometry::load(&dir).expect("真实关闭时应立即落盘几何");
+        assert_eq!(loaded.width, 1280.0);
+        assert_eq!(loaded.height, 800.0);
+        assert_eq!(loaded.x, 120);
+        assert_eq!(loaded.y, 90);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
