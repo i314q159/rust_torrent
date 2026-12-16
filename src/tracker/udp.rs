@@ -16,6 +16,12 @@ const UDP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ATTEMPTS: usize = 2;
 static TRANSACTION_COUNTER: AtomicU32 = AtomicU32::new(0x5A17_0000);
 
+/// UDP tracker announce（BEP 15）。
+///
+/// 仅支持 v1 的 20 字节 info hash：BEP 15 的 IPv4 announce 包固定 98 字节，
+/// `info_hash` 位于 offset 16、长度 20（见 `announce_exchange`），没有承载
+/// BEP 52 32 字节 v2 哈希的扩展位。v2-only 任务由 [`super::announce_v2`]
+/// 在调用本函数前以 [`super::TrackerError::V2UdpUnsupported`] 跳过。
 pub(super) async fn announce(
     url: &str,
     request: &AnnounceRequest,

@@ -3,7 +3,8 @@ use std::time::Duration;
 use reqwest::Client;
 
 use super::{
-    AnnounceRequest, AnnounceResponse, TrackerError, parse_announce_response, percent_encode,
+    AnnounceEvent, AnnounceRequest, AnnounceRequestV2, AnnounceResponse, TrackerError,
+    parse_announce_response, percent_encode,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -14,12 +15,25 @@ pub(super) async fn announce(
     request: &AnnounceRequest,
 ) -> Result<AnnounceResponse, TrackerError> {
     let request_url = build_announce_url(url, request);
+    send_announce(&request_url).await
+}
+
+/// v2-only 任务的 HTTP(S) announce：`info_hash` 为 32 字节 SHA-256（BEP 52）。
+pub(super) async fn announce_v2(
+    url: &str,
+    request: &AnnounceRequestV2,
+) -> Result<AnnounceResponse, TrackerError> {
+    let request_url = build_announce_url_v2(url, request);
+    send_announce(&request_url).await
+}
+
+async fn send_announce(request_url: &str) -> Result<AnnounceResponse, TrackerError> {
     let client = Client::builder()
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|err| TrackerError::Http(err.to_string()))?;
     let mut response = client
-        .get(&request_url)
+        .get(request_url)
         .send()
         .await
         .map_err(|err| TrackerError::Http(err.to_string()))?;
@@ -54,17 +68,53 @@ pub(super) async fn announce(
 }
 
 pub(super) fn build_announce_url(base: &str, request: &AnnounceRequest) -> String {
-    let separator = if base.contains('?') { '&' } else { '?' };
-    let mut url = format!(
-        "{base}{separator}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1",
-        percent_encode(&request.info_hash),
-        percent_encode(&request.peer_id),
+    build_announce_url_with_hash(
+        base,
+        &request.info_hash,
+        &request.peer_id,
         request.port,
         request.uploaded,
         request.downloaded,
         request.left,
+        request.event,
+    )
+}
+
+/// 构造 v2-only announce URL：`info_hash` 为 32 字节（BEP 52），其余参数与 v1 一致。
+pub(super) fn build_announce_url_v2(base: &str, request: &AnnounceRequestV2) -> String {
+    build_announce_url_with_hash(
+        base,
+        &request.info_hash,
+        &request.peer_id,
+        request.port,
+        request.uploaded,
+        request.downloaded,
+        request.left,
+        request.event,
+    )
+}
+
+fn build_announce_url_with_hash(
+    base: &str,
+    info_hash: &[u8],
+    peer_id: &[u8],
+    port: u16,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+    event: AnnounceEvent,
+) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let mut url = format!(
+        "{base}{separator}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1",
+        percent_encode(info_hash),
+        percent_encode(peer_id),
+        port,
+        uploaded,
+        downloaded,
+        left,
     );
-    if let Some(event) = request.event.as_str() {
+    if let Some(event) = event.as_str() {
         url.push_str("&event=");
         url.push_str(event);
     }

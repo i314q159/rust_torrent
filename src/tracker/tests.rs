@@ -276,3 +276,162 @@ async fn udp_announce_rejects_mismatched_transaction_id() {
     assert!(matches!(err, TrackerError::Udp(_)));
     task.await.unwrap();
 }
+
+fn sample_request_v2(event: AnnounceEvent) -> AnnounceRequestV2 {
+    AnnounceRequestV2 {
+        info_hash: [0xCD; 32],
+        peer_id: *b"-RT0100-123456789012",
+        port: 6881,
+        uploaded: 1,
+        downloaded: 2,
+        left: 3,
+        event,
+    }
+}
+
+/// 仅用于测试：解码 percent-encoded 字节串（tracker URL 中 info_hash 全量转义）。
+fn decode_percent_encoded(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 3);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                16,
+            ) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn v1_announce_url_uses_exactly_20_byte_info_hash() {
+    // hybrid 任务走 v1 announce：20 字节 SHA-1 info hash（BEP 3）。
+    let request = sample_request(AnnounceEvent::None);
+    let url = super::http::build_announce_url("http://tracker.example/announce", &request);
+    assert_eq!(url.matches("%AB").count(), 20);
+    assert!(url.contains("&compact=1"));
+}
+
+#[test]
+fn builds_http_announce_url_v2_with_32_byte_hash() {
+    let request = sample_request_v2(AnnounceEvent::Started);
+    let url = super::http::build_announce_url_v2("http://tracker.example/announce", &request);
+
+    assert!(url.starts_with("http://tracker.example/announce?info_hash="));
+    // 32 字节全部为非保留字节 0xCD，应产生 32 个 %CD 转义（共 96 字符）。
+    assert_eq!(url.matches("%CD").count(), 32);
+    assert!(url.contains("&peer_id=-RT0100-123456789012"));
+    assert!(url.contains("&port=6881"));
+    assert!(url.contains("&uploaded=1"));
+    assert!(url.contains("&downloaded=2"));
+    assert!(url.contains("&left=3"));
+    assert!(url.contains("&compact=1"));
+    assert!(url.ends_with("&event=started"));
+
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let hash_value = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("info_hash="))
+        .expect("info_hash parameter present");
+    assert_eq!(hash_value.len(), 32 * 3);
+    assert_eq!(decode_percent_encoded(hash_value), vec![0xCD; 32]);
+}
+
+#[tokio::test]
+async fn v2_announce_skips_udp_tracker_with_clear_error() {
+    let request = sample_request_v2(AnnounceEvent::Started);
+    // 即使端口不可达，也必须在创建 UDP socket / 发起网络 I/O 之前返回跳过错误。
+    let err = announce_v2("udp://127.0.0.1:1/announce", &request)
+        .await
+        .unwrap_err();
+    match err {
+        TrackerError::V2UdpUnsupported(url) => assert!(url.starts_with("udp://")),
+        other => panic!("expected V2UdpUnsupported, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn v2_announce_rejects_unsupported_scheme() {
+    let request = sample_request_v2(AnnounceEvent::None);
+    let err = announce_v2("wss://tracker.example/announce", &request)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TrackerError::UnsupportedScheme(_)));
+}
+
+#[tokio::test]
+async fn v2_http_announce_sends_32_byte_info_hash_to_loopback_tracker() {
+    use std::collections::BTreeMap;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::bencode::{Value, encode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        let request_text = String::from_utf8_lossy(&request);
+        let request_line = request_text.lines().next().unwrap();
+        let query = request_line
+            .split_once('?')
+            .map(|(_, q)| q)
+            .unwrap_or("");
+        let hash_value = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("info_hash="))
+            .expect("info_hash parameter present");
+        assert_eq!(hash_value.len(), 32 * 3, "v2 info_hash must be 32 bytes encoded");
+        assert_eq!(hash_value.matches("%CD").count(), 32);
+        assert_eq!(decode_percent_encoded(hash_value), vec![0xCD; 32]);
+        assert!(query.contains("&left=3"));
+        assert!(query.contains("&downloaded=2"));
+
+        let mut dict = BTreeMap::new();
+        dict.insert(b"interval".to_vec(), Value::Int(1800));
+        dict.insert(
+            b"peers".to_vec(),
+            Value::Bytes(vec![127, 0, 0, 1, 0x1A, 0xE1]),
+        );
+        let body = encode(&Value::Dict(dict));
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    });
+
+    let url = format!("http://{addr}/announce");
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        announce_v2(&url, &sample_request_v2(AnnounceEvent::None)),
+    )
+    .await
+    .expect("v2 announce must finish within 15s")
+    .expect("v2 announce should succeed against loopback tracker");
+    assert_eq!(result.interval, Duration::from_secs(1800));
+    assert_eq!(
+        result.peers,
+        vec!["127.0.0.1:6881".parse::<SocketAddr>().unwrap()]
+    );
+    server.await.unwrap();
+}

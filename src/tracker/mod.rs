@@ -31,10 +31,28 @@ impl AnnounceEvent {
     }
 }
 
-/// 一次 announce 请求的参数。
+/// 一次 announce 请求的参数（BEP 3 / BEP 15，20 字节 v1 info hash）。
 #[derive(Debug, Clone)]
 pub struct AnnounceRequest {
     pub info_hash: [u8; 20],
+    pub peer_id: [u8; 20],
+    pub port: u16,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+    pub event: AnnounceEvent,
+}
+
+/// v2-only 任务的一次 announce 请求参数（BEP 52，32 字节 SHA-256 v2 info hash）。
+///
+/// 与 [`AnnounceRequest`] 的唯一差异是 `info_hash` 为 32 字节。`downloaded`/`left`
+/// 仍按 BEP 3/BEP 52 语义表示**实际载荷字节数**：`left` 是本端尚需下载的字节数，
+/// 不能由 `downloaded` 与文件长度直接推导（可能是断点续传、已下载数据校验失败需重下）；
+/// v2 按文件对齐产生的 padding 间隙（BEP 52）不计入载荷字节。这些值由 session 层计算，
+/// tracker 层只做十进制编码，不做换算。
+#[derive(Debug, Clone)]
+pub struct AnnounceRequestV2 {
+    pub info_hash: [u8; 32],
     pub peer_id: [u8; 20],
     pub port: u16,
     pub uploaded: u64,
@@ -64,6 +82,11 @@ pub enum TrackerError {
     Http(String),
     #[error("udp tracker error: {0}")]
     Udp(String),
+    /// v2-only 任务不能使用 UDP tracker：BEP 15 的 announce 包固定 98 字节，
+    /// `info_hash` 字段仅 20 字节（offset 16），无法承载 BEP 52 的 32 字节 SHA-256 哈希。
+    /// 调用方应捕获该错误并跳过此 UDP tracker（HTTP(S) tracker 仍可使用全 32 字节哈希）。
+    #[error("UDP tracker does not support BEP 52 v2 info hash (32 bytes); skip tracker: {0}")]
+    V2UdpUnsupported(String),
     #[error("bencode error: {0}")]
     Bencode(#[from] BencodeError),
     #[error("invalid tracker response: {0}")]
@@ -74,13 +97,36 @@ pub enum TrackerError {
     Io(#[from] std::io::Error),
 }
 
-/// 根据 URL scheme 选择 HTTP(S) 或 UDP tracker 并发送一次 announce。
+/// 根据 URL scheme 选择 HTTP(S) 或 UDP tracker 并发送一次 announce（v1，20 字节 info hash）。
 pub async fn announce(url: &str, request: &AnnounceRequest) -> Result<AnnounceResponse, TrackerError> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("udp://") {
         udp::announce(url, request).await
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
         http::announce(url, request).await
+    } else {
+        Err(TrackerError::UnsupportedScheme(url.to_owned()))
+    }
+}
+
+/// 为 v2-only 任务发送一次 announce（BEP 52，32 字节 SHA-256 info hash）。
+///
+/// - HTTP(S) tracker：`info_hash` 参数使用完整 32 字节 v2 info hash（percent-encoded）。
+/// - UDP tracker（BEP 15）：固定 98 字节 announce 包的 `info_hash` 字段只有 20 字节，
+///   无法承载 32 字节哈希；这里在发起任何网络 I/O 之前直接返回
+///   [`TrackerError::V2UdpUnsupported`]，由调用方跳过该 UDP tracker 并记录原因。
+///
+/// hybrid 任务（同时具备 v1/v2 哈希）应使用 [`announce`] 以 20 字节 v1 info hash announce。
+pub async fn announce_v2(
+    url: &str,
+    request: &AnnounceRequestV2,
+) -> Result<AnnounceResponse, TrackerError> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("udp://") {
+        return Err(TrackerError::V2UdpUnsupported(url.to_owned()));
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        http::announce_v2(url, request).await
     } else {
         Err(TrackerError::UnsupportedScheme(url.to_owned()))
     }
