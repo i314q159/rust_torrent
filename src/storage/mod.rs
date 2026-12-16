@@ -1,12 +1,25 @@
-//! 文件布局、按块读写与分片 SHA-1 校验。
+//! 文件布局、按块读写与分片校验。
+//!
+//! - v1（BEP 3）：全局连续分片空间，SHA-1 校验，可跨文件边界。
+//! - v2 / hybrid（BEP 52）：v2 分片空间按文件独立，块大小固定 16 KiB，
+//!   用 SHA-256 Merkle 树校验；hybrid 同时维护 v1/v2 两套位图，下载可只用 v1 校验。
+//!
+//! BEP 52 常量与 Merkle 规则来源：
+//! - 块大小 16 KiB（2^14）：BEP 52「pieces root ... constructed from 16KiB blocks」。
+//! - 内部节点 = `SHA256(left || right)`，无前缀域分离；缺失叶子补 32 字节零哈希。
+//! - 多分片文件的 `piece layers` 键为文件 `pieces root`，值为各分片层哈希拼接；
+//!   单分片文件无 `piece layers` 条目，直接用 `pieces root` 校验。
+//! - padding 文件（BEP 47，`attr` 含 `p`）全零、不落盘，但计入 v1 全局偏移。
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
-use sha1::{Digest, Sha1};
+use sha1::Sha1;
+use sha2::Sha256;
 
-use crate::metainfo::TorrentMeta;
+use crate::metainfo::{TorrentMeta, V2_BLOCK_SIZE};
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +43,126 @@ struct StoredFile {
     length: u64,
     /// 未选中的文件：打开时不创建，写入时按需创建，读取缺失区域按全 0 处理。
     optional: bool,
+    /// BEP 47 padding 文件：不落盘、读为全零、写时丢弃，但保留 v1 全局偏移映射。
+    padding: bool,
+}
+
+/// 分片索引空间抽象（BEP 52）。
+///
+/// - [`PieceMap::V1`]：全局连续分片，可跨文件边界。
+/// - [`PieceMap::V2`]：按文件独立的分片空间，展平为全局序号；
+///   元组为 `(file_index, piece_count_in_file, piece_length)`。
+#[derive(Debug, Clone)]
+pub enum PieceMap {
+    V1 { piece_length: u32 },
+    V2 { files: Vec<(usize, u32, u32)> },
+}
+
+impl PieceMap {
+    pub fn is_v2(&self) -> bool {
+        matches!(self, PieceMap::V2 { .. })
+    }
+
+    /// 全局分片总数。V1 由总长度向上取整；V2 为各文件分片数之和。
+    pub fn piece_count(&self, total_length: u64) -> u32 {
+        match self {
+            PieceMap::V1 { piece_length } => {
+                if total_length == 0 {
+                    0
+                } else {
+                    total_length.div_ceil(u64::from(*piece_length)) as u32
+                }
+            }
+            PieceMap::V2 { files } => files.iter().map(|(_, count, _)| *count).sum(),
+        }
+    }
+
+    /// 第 `piece` 片的字节长度（末片可短）。`file_lengths` 按 `file_index` 索引。
+    pub fn piece_length(&self, piece: u32, total_length: u64, file_lengths: &[u64]) -> usize {
+        match self {
+            PieceMap::V1 { piece_length } => {
+                let plen = u64::from(*piece_length);
+                let start = u64::from(piece) * plen;
+                if start + plen >= total_length {
+                    (total_length - start) as usize
+                } else {
+                    plen as usize
+                }
+            }
+            PieceMap::V2 { files } => {
+                let mut cumulative = 0u32;
+                for (index, count, plen) in files {
+                    if piece < cumulative + count {
+                        let local = piece - cumulative;
+                        let start = u64::from(local) * u64::from(*plen);
+                        let file_len = file_lengths.get(*index).copied().unwrap_or(0);
+                        return u64::from(*plen).min(file_len.saturating_sub(start)) as usize;
+                    }
+                    cumulative += count;
+                }
+                0
+            }
+        }
+    }
+
+    /// 第 `piece` 片覆盖的 `(file_index, 文件内偏移, 长度)` 区间。
+    ///
+    /// V1 一片可跨多个真实文件（padding 区间被跳过）；V2 一片恒属于单个文件。
+    /// `real_files` 为 `(file_index, 全局偏移, 长度)`，调用方需排除 padding 文件。
+    pub fn piece_span(
+        &self,
+        piece: u32,
+        total_length: u64,
+        file_lengths: &[u64],
+        real_files: &[(usize, u64, u64)],
+    ) -> Vec<(usize, u64, usize)> {
+        match self {
+            PieceMap::V1 { piece_length } => {
+                let plen = u64::from(*piece_length);
+                let start = u64::from(piece) * plen;
+                let end = (start + plen).min(total_length);
+                let mut spans = Vec::new();
+                for (index, offset, length) in real_files {
+                    let file_end = offset + length;
+                    let lo = start.max(*offset);
+                    let hi = end.min(file_end);
+                    if lo < hi {
+                        spans.push((*index, lo - offset, (hi - lo) as usize));
+                    }
+                }
+                spans
+            }
+            PieceMap::V2 { files } => {
+                let mut cumulative = 0u32;
+                for (index, count, plen) in files {
+                    if piece < cumulative + count {
+                        let local = piece - cumulative;
+                        let start = u64::from(local) * u64::from(*plen);
+                        let file_len = file_lengths.get(*index).copied().unwrap_or(0);
+                        let len = u64::from(*plen).min(file_len.saturating_sub(start));
+                        return vec![(*index, start, len as usize)];
+                    }
+                    cumulative += count;
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// v2 单文件 Merkle 校验信息（BEP 52）。
+#[derive(Debug, Clone)]
+pub struct V2FileInfo {
+    /// 该文件在 `TorrentMeta.files` / `TorrentStorage.files` 中的下标。
+    pub file_index: usize,
+    /// 该文件的分片长度（与 info `piece length` 一致）。
+    pub piece_length: u32,
+    /// 该文件的分片数（`ceil(length / piece_length)`）。
+    pub piece_count: u32,
+    /// info file tree 中的 `pieces root`（SHA-256 Merkle 根）。
+    pub root: [u8; 32],
+    /// 顶层 `piece layers` 中该文件的分片层哈希；单分片文件为空。
+    pub layer_hashes: Vec<[u8; 32]>,
 }
 
 /// 一个 torrent 的全部文件布局，支持按 torrent 字节偏移跨文件读写。
@@ -39,6 +172,14 @@ pub struct TorrentStorage {
     piece_hashes: Vec<[u8; 20]>,
     total_length: u64,
     save_path: PathBuf,
+    /// 主分片索引空间：v1-only/hybrid 为 V1，v2-only 为 V2。
+    piece_map: PieceMap,
+    /// v2 文件 Merkle 信息；v1-only 为空，hybrid/v2-only 非空。
+    v2_files: Vec<V2FileInfo>,
+    /// v1 分片完成位图（长度 = `piece_hashes.len()`）。
+    owned_v1: Mutex<Vec<bool>>,
+    /// v2 展平分片完成位图（长度 = 各 v2 文件分片数之和）。
+    owned_v2: Mutex<Vec<bool>>,
 }
 
 impl TorrentStorage {
@@ -77,7 +218,11 @@ impl TorrentStorage {
                 relative.push(component);
             }
             let path = root_path.join(relative);
-            let optional = !selected.get(index).copied().unwrap_or(false);
+            let mut optional = !selected.get(index).copied().unwrap_or(false);
+            // BEP 47：padding 文件永不落盘，无论是否“选中”。
+            if entry.padding {
+                optional = true;
+            }
             if !optional {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -96,31 +241,77 @@ impl TorrentStorage {
                 offset: entry.offset,
                 length: entry.length,
                 optional,
+                padding: entry.padding,
             });
         }
+
+        let v2_files = build_v2_files(meta);
+        let piece_map = if meta.is_v2_only() {
+            PieceMap::V2 {
+                files: v2_files
+                    .iter()
+                    .map(|v| (v.file_index, v.piece_count, v.piece_length))
+                    .collect(),
+            }
+        } else {
+            PieceMap::V1 {
+                piece_length: meta.piece_length,
+            }
+        };
+        let owned_v1 = Mutex::new(vec![false; meta.pieces.len()]);
+        let v2_total = v2_files.iter().map(|v| v.piece_count as usize).sum();
+        let owned_v2 = Mutex::new(vec![false; v2_total]);
+
         Ok(Self {
             files,
             piece_length: meta.piece_length,
             piece_hashes: meta.pieces.clone(),
             total_length: meta.total_length,
             save_path: root_path,
+            piece_map,
+            v2_files,
+            owned_v1,
+            owned_v2,
         })
     }
 
+    /// 全局分片总数（v1 为 SHA-1 分片数；v2-only 为展平后的 v2 分片数）。
     pub fn piece_count(&self) -> u32 {
-        self.piece_hashes.len() as u32
+        match &self.piece_map {
+            PieceMap::V1 { .. } => self.piece_hashes.len() as u32,
+            PieceMap::V2 { .. } => self.piece_map.piece_count(self.total_length),
+        }
     }
 
+    /// 第 `piece` 片长度（越界返回 0，保持历史行为）。
     pub fn piece_length(&self, piece: u32) -> usize {
-        if piece as usize >= self.piece_hashes.len() {
-            return 0;
+        match &self.piece_map {
+            PieceMap::V1 { .. } => self.v1_piece_length(piece),
+            PieceMap::V2 { .. } => {
+                let file_lengths: Vec<u64> = self.files.iter().map(|f| f.length).collect();
+                self.piece_map
+                    .piece_length(piece, self.total_length, &file_lengths)
+            }
         }
-        if piece + 1 == self.piece_hashes.len() as u32 {
-            let start = u64::from(piece) * u64::from(self.piece_length);
-            (self.total_length - start) as usize
-        } else {
-            self.piece_length as usize
-        }
+    }
+
+    /// 第 `piece` 片覆盖的 `(file_index, 文件内偏移, 长度)` 区间（公开映射，供 Task 9）。
+    pub fn piece_span(&self, piece: u32) -> Vec<(usize, u64, usize)> {
+        let file_lengths: Vec<u64> = self.files.iter().map(|f| f.length).collect();
+        let real_files: Vec<(usize, u64, u64)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.padding)
+            .map(|(index, file)| (index, file.offset, file.length))
+            .collect();
+        self.piece_map
+            .piece_span(piece, self.total_length, &file_lengths, &real_files)
+    }
+
+    /// v2 文件 Merkle 信息（按 file_index 顺序）；v1-only 为空。
+    pub fn v2_files(&self) -> &[V2FileInfo] {
+        &self.v2_files
     }
 
     pub fn total_length(&self) -> u64 {
@@ -211,9 +402,71 @@ impl TorrentStorage {
         }
     }
 
-    /// 写入某个分片内偏移处的块数据，可跨越多个文件。
+    /// 写入某个分片内偏移处的块数据。v1 可跨文件；v2 限定在单文件分片内。
     pub fn write_block(&self, piece: u32, begin: u32, data: &[u8]) -> Result<(), StorageError> {
-        let piece_len = self.checked_piece_len(piece)?;
+        if self.piece_map.is_v2() {
+            self.write_block_v2(piece, begin, data)
+        } else {
+            self.write_block_v1(piece, begin, data)
+        }
+    }
+
+    /// 读取某个分片内偏移处的块数据。v1 可跨文件；v2 限定在单文件分片内。
+    pub fn read_block(&self, piece: u32, begin: u32, len: u32) -> Result<Vec<u8>, StorageError> {
+        if self.piece_map.is_v2() {
+            self.read_block_v2(piece, begin, len)
+        } else {
+            self.read_block_v1(piece, begin, len)
+        }
+    }
+
+    /// 读取整个分片并校验：v1/hybrid 用 SHA-1（hybrid 校验成功后同步 v2 位图）；
+    /// v2-only 用 SHA-256 Merkle 校验。
+    pub fn verify_piece(&self, piece: u32) -> Result<bool, StorageError> {
+        match &self.piece_map {
+            PieceMap::V2 { .. } => self.verify_piece_v2(piece),
+            PieceMap::V1 { .. } => {
+                let ok = self.verify_piece_v1(piece)?;
+                if ok {
+                    self.mark_v1_owned(piece)?;
+                    // hybrid：v1 校验通过后，按字节区间把对应 v2 分片标记为已拥有。
+                    if !self.v2_files.is_empty() {
+                        let _ = self.sync_v2_from_v1(piece)?;
+                    }
+                }
+                Ok(ok)
+            }
+        }
+    }
+
+    // ---- v1 路径（保持 BEP 3 原有行为） ------------------------------------
+
+    fn v1_piece_length(&self, piece: u32) -> usize {
+        if piece as usize >= self.piece_hashes.len() {
+            return 0;
+        }
+        if piece + 1 == self.piece_hashes.len() as u32 {
+            let start = u64::from(piece) * u64::from(self.piece_length);
+            (self.total_length - start) as usize
+        } else {
+            self.piece_length as usize
+        }
+    }
+
+    fn checked_v1_piece_len(&self, piece: u32) -> Result<usize, StorageError> {
+        if piece as usize >= self.piece_hashes.len() {
+            return Err(StorageError::InvalidPiece(piece));
+        }
+        Ok(self.v1_piece_length(piece))
+    }
+
+    fn write_block_v1(
+        &self,
+        piece: u32,
+        begin: u32,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        let piece_len = self.checked_v1_piece_len(piece)?;
         if u64::from(begin) + data.len() as u64 > piece_len as u64 {
             return Err(StorageError::OutOfBounds(format!(
                 "block at piece {piece} begin {begin} len {} exceeds piece length {piece_len}",
@@ -228,6 +481,12 @@ impl TorrentStorage {
             let local_offset = torrent_offset - file.offset;
             let available = (file.length - local_offset) as usize;
             let take = remaining.len().min(available);
+            if file.padding {
+                // BEP 47 padding：全零填充，丢弃写入，仅推进偏移。
+                remaining = &remaining[take..];
+                torrent_offset += take as u64;
+                continue;
+            }
             let mut handle = open_file_for_write(file)?;
             handle.seek(SeekFrom::Start(local_offset))?;
             handle.write_all(&remaining[..take])?;
@@ -237,9 +496,13 @@ impl TorrentStorage {
         Ok(())
     }
 
-    /// 读取某个分片内偏移处的块数据，可跨越多个文件。
-    pub fn read_block(&self, piece: u32, begin: u32, len: u32) -> Result<Vec<u8>, StorageError> {
-        let piece_len = self.checked_piece_len(piece)?;
+    fn read_block_v1(
+        &self,
+        piece: u32,
+        begin: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, StorageError> {
+        let piece_len = self.checked_v1_piece_len(piece)?;
         let len_usize = len as usize;
         if u64::from(begin) + u64::from(len) > piece_len as u64 {
             return Err(StorageError::OutOfBounds(format!(
@@ -255,6 +518,12 @@ impl TorrentStorage {
             let local_offset = torrent_offset - file.offset;
             let available = (file.length - local_offset) as usize;
             let take = (len_usize - filled).min(available);
+            if file.padding {
+                // BEP 47 padding：读取为全 0（out 已初始化为 0），不落盘。
+                filled += take;
+                torrent_offset += take as u64;
+                continue;
+            }
             match OpenOptions::new().read(true).open(&file.path) {
                 Ok(mut handle) => {
                     handle.seek(SeekFrom::Start(local_offset))?;
@@ -271,21 +540,13 @@ impl TorrentStorage {
         Ok(out)
     }
 
-    /// 读取整个分片并校验 SHA-1。
-    pub fn verify_piece(&self, piece: u32) -> Result<bool, StorageError> {
-        let piece_len = self.checked_piece_len(piece)?;
-        let data = self.read_block(piece, 0, piece_len as u32)?;
-        let digest = Sha1::digest(&data);
+    fn verify_piece_v1(&self, piece: u32) -> Result<bool, StorageError> {
+        let piece_len = self.checked_v1_piece_len(piece)?;
+        let data = self.read_block_v1(piece, 0, piece_len as u32)?;
+        let digest = <Sha1 as sha1::Digest>::digest(&data);
         let mut hash = [0u8; 20];
         hash.copy_from_slice(digest.as_slice());
         Ok(hash == self.piece_hashes[piece as usize])
-    }
-
-    fn checked_piece_len(&self, piece: u32) -> Result<usize, StorageError> {
-        if piece as usize >= self.piece_hashes.len() {
-            return Err(StorageError::InvalidPiece(piece));
-        }
-        Ok(self.piece_length(piece))
     }
 
     fn file_for_offset(&self, offset: u64) -> Result<&StoredFile, StorageError> {
@@ -293,6 +554,293 @@ impl TorrentStorage {
             .iter()
             .find(|file| offset >= file.offset && offset < file.offset + file.length)
             .ok_or_else(|| StorageError::OutOfBounds(format!("offset {offset} is outside all files")))
+    }
+
+    // ---- v2 路径（BEP 52 Merkle） ------------------------------------------
+
+    fn write_block_v2(
+        &self,
+        piece: u32,
+        begin: u32,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        let spans = self.piece_span(piece);
+        let Some((file_index, piece_start, piece_len)) = spans.first().copied() else {
+            return Err(StorageError::InvalidPiece(piece));
+        };
+        if spans.len() != 1 {
+            return Err(StorageError::OutOfBounds(format!(
+                "v2 piece {piece} must map to exactly one file, got {} spans",
+                spans.len()
+            )));
+        }
+        if u64::from(begin) + data.len() as u64 > piece_len as u64 {
+            return Err(StorageError::OutOfBounds(format!(
+                "block at v2 piece {piece} begin {begin} len {} exceeds piece length {piece_len}",
+                data.len()
+            )));
+        }
+        let file = self
+            .files
+            .get(file_index)
+            .ok_or_else(|| StorageError::OutOfBounds(format!("file index {file_index} missing")))?;
+        let local_offset = piece_start + u64::from(begin);
+        let mut handle = open_file_for_write(file)?;
+        handle.seek(SeekFrom::Start(local_offset))?;
+        handle.write_all(data)?;
+        Ok(())
+    }
+
+    fn read_block_v2(
+        &self,
+        piece: u32,
+        begin: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, StorageError> {
+        let spans = self.piece_span(piece);
+        let Some((file_index, piece_start, piece_len)) = spans.first().copied() else {
+            return Err(StorageError::InvalidPiece(piece));
+        };
+        if spans.len() != 1 {
+            return Err(StorageError::OutOfBounds(format!(
+                "v2 piece {piece} must map to exactly one file, got {} spans",
+                spans.len()
+            )));
+        }
+        let len_usize = len as usize;
+        if u64::from(begin) + u64::from(len) > piece_len as u64 {
+            return Err(StorageError::OutOfBounds(format!(
+                "read at v2 piece {piece} begin {begin} len {len} exceeds piece length {piece_len}"
+            )));
+        }
+        let file = self
+            .files
+            .get(file_index)
+            .ok_or_else(|| StorageError::OutOfBounds(format!("file index {file_index} missing")))?;
+        let local_offset = piece_start + u64::from(begin);
+        let mut out = vec![0u8; len_usize];
+        match OpenOptions::new().read(true).open(&file.path) {
+            Ok(mut handle) => {
+                handle.seek(SeekFrom::Start(local_offset))?;
+                handle.read_exact(&mut out)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
+                // 尚未创建的可选文件按全 0 处理。
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(out)
+    }
+
+    /// 校验 v2 展平空间中的第 `piece` 片（SHA-256 Merkle）。
+    ///
+    /// 对 hybrid 同样可用：v2 全局序号为各文件分片顺序拼接，与主分片空间无关。
+    pub fn verify_piece_v2(&self, piece: u32) -> Result<bool, StorageError> {
+        let (file_index, local_piece, piece_start, piece_len) = self.v2_locate(piece)?;
+        let data = self.read_v2_piece_bytes(file_index, piece_start, piece_len)?;
+        let info = self
+            .v2_files
+            .iter()
+            .find(|v| v.file_index == file_index)
+            .ok_or_else(|| {
+                StorageError::InvalidSelection(format!("missing v2 info for file {file_index}"))
+            })?;
+        Ok(verify_v2_piece_bytes(&data, info, local_piece))
+    }
+
+    /// 校验整个文件的 `pieces root`（按 BEP 52 重新计算文件 Merkle 根）。
+    pub fn verify_file_root(&self, file_index: usize) -> Result<bool, StorageError> {
+        let info = self
+            .v2_files
+            .iter()
+            .find(|v| v.file_index == file_index)
+            .ok_or_else(|| {
+                StorageError::InvalidSelection(format!("no v2 file at index {file_index}"))
+            })?;
+        let file = self
+            .files
+            .get(file_index)
+            .ok_or_else(|| StorageError::OutOfBounds(format!("file index {file_index} missing")))?;
+        let bytes = match std::fs::read(&file.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let blocks_per_piece = (info.piece_length as usize) / V2_BLOCK_SIZE;
+        let mut piece_roots = Vec::new();
+        for chunk in bytes.chunks(info.piece_length as usize) {
+            let mut leaves: Vec<[u8; 32]> = chunk.chunks(V2_BLOCK_SIZE).map(v2_block_hash).collect();
+            if info.piece_count <= 1 {
+                // 单分片文件：叶子补到实际块数的下一个 2 的幂（参考生成器行为）。
+                let target = leaves.len().next_power_of_two();
+                leaves.resize(target, [0u8; 32]);
+            } else {
+                // 多分片文件：每片子树补到 blocks_per_piece。
+                leaves.resize(blocks_per_piece, [0u8; 32]);
+            }
+            piece_roots.push(merkle_root(&leaves));
+        }
+        if piece_roots.is_empty() {
+            return Ok(false);
+        }
+        let root = if piece_roots.len() == 1 {
+            piece_roots[0]
+        } else {
+            // 多分片文件根：分片层补零到下一个 2 的幂，补的是“零分片根”。
+            let zero_piece_root = merkle_root(&vec![[0u8; 32]; blocks_per_piece]);
+            let target = piece_roots.len().next_power_of_two();
+            piece_roots.resize(target, zero_piece_root);
+            merkle_root(&piece_roots)
+        };
+        Ok(root == info.root)
+    }
+
+    /// 定位 v2 展平全局分片：返回 `(file_index, 文件内分片号, 片内起始偏移, 片长)`。
+    fn v2_locate(
+        &self,
+        piece: u32,
+    ) -> Result<(usize, u32, u64, usize), StorageError> {
+        let mut cumulative = 0u32;
+        for info in &self.v2_files {
+            let count = info.piece_count;
+            if piece < cumulative + count {
+                let local_piece = piece - cumulative;
+                let start = u64::from(local_piece) * u64::from(info.piece_length);
+                let file_len = self
+                    .files
+                    .get(info.file_index)
+                    .map(|f| f.length)
+                    .unwrap_or(0);
+                let len = u64::from(info.piece_length).min(file_len.saturating_sub(start)) as usize;
+                return Ok((info.file_index, local_piece, start, len));
+            }
+            cumulative += count;
+        }
+        Err(StorageError::InvalidPiece(piece))
+    }
+
+    fn read_v2_piece_bytes(
+        &self,
+        file_index: usize,
+        start: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        let file = self
+            .files
+            .get(file_index)
+            .ok_or_else(|| StorageError::OutOfBounds(format!("file index {file_index} missing")))?;
+        let mut out = vec![0u8; len];
+        match OpenOptions::new().read(true).open(&file.path) {
+            Ok(mut handle) => {
+                handle.seek(SeekFrom::Start(start))?;
+                handle.read_exact(&mut out)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(out)
+    }
+
+    // ---- 位图与 hybrid 同步 -------------------------------------------------
+
+    /// v1 分片完成位图快照。
+    pub fn owned_v1_bitmap(&self) -> Vec<bool> {
+        lock_bool(&self.owned_v1).clone()
+    }
+
+    /// v2 展平分片完成位图快照。
+    pub fn owned_v2_bitmap(&self) -> Vec<bool> {
+        lock_bool(&self.owned_v2).clone()
+    }
+
+    /// 标记 v1 分片已拥有；越界返回 `InvalidPiece`。
+    pub fn mark_v1_owned(&self, piece: u32) -> Result<(), StorageError> {
+        let mut bitmap = lock_bool(&self.owned_v1);
+        let index = piece as usize;
+        if index >= bitmap.len() {
+            return Err(StorageError::InvalidPiece(piece));
+        }
+        bitmap[index] = true;
+        Ok(())
+    }
+
+    /// 标记 v2 展平分片已拥有；越界返回 `InvalidPiece`。
+    pub fn mark_v2_owned(&self, piece: u32) -> Result<(), StorageError> {
+        let mut bitmap = lock_bool(&self.owned_v2);
+        let index = piece as usize;
+        if index >= bitmap.len() {
+            return Err(StorageError::InvalidPiece(piece));
+        }
+        bitmap[index] = true;
+        Ok(())
+    }
+
+    /// 由一个已完成的 v1 分片，按字节区间映射并置位对应的 v2 分片。
+    ///
+    /// 返回本次新置位的 v2 全局分片序号；纯 padding 分片（不与任何真实文件重叠）
+    /// 返回空列表。同时置位该 v1 分片。
+    pub fn sync_v2_from_v1(&self, v1_piece: u32) -> Result<Vec<u32>, StorageError> {
+        if v1_piece as usize >= self.piece_hashes.len() {
+            return Err(StorageError::InvalidPiece(v1_piece));
+        }
+        let piece_len = self.v1_piece_length(v1_piece);
+        let start = u64::from(v1_piece) * u64::from(self.piece_length);
+        let end = start + piece_len as u64;
+        let mut marked = Vec::new();
+        for (file_index, file) in self.files.iter().enumerate() {
+            if file.padding {
+                continue;
+            }
+            let file_start = file.offset;
+            let file_end = file_start + file.length;
+            let lo = start.max(file_start);
+            let hi = end.min(file_end);
+            if lo >= hi {
+                continue;
+            }
+            let local_start = lo - file_start;
+            let local_end = hi - file_start;
+            let Some(piece_length) = self.v2_piece_length_for(file_index) else {
+                continue;
+            };
+            let first = (local_start / piece_length) as u32;
+            let last = ((local_end - 1) / piece_length) as u32;
+            for local_piece in first..=last {
+                let Some(global) = self.v2_global_index(file_index, local_piece) else {
+                    continue;
+                };
+                let mut bitmap = lock_bool(&self.owned_v2);
+                let index = global as usize;
+                if index < bitmap.len() && !bitmap[index] {
+                    bitmap[index] = true;
+                    marked.push(global);
+                }
+            }
+        }
+        self.mark_v1_owned(v1_piece)?;
+        Ok(marked)
+    }
+
+    fn v2_piece_length_for(&self, file_index: usize) -> Option<u64> {
+        self.v2_files
+            .iter()
+            .find(|v| v.file_index == file_index)
+            .map(|v| u64::from(v.piece_length))
+    }
+
+    fn v2_global_index(&self, file_index: usize, local_piece: u32) -> Option<u32> {
+        let mut cumulative = 0u32;
+        for info in &self.v2_files {
+            if info.file_index == file_index {
+                return if local_piece < info.piece_count {
+                    Some(cumulative + local_piece)
+                } else {
+                    None
+                };
+            }
+            cumulative += info.piece_count;
+        }
+        None
     }
 }
 
@@ -315,4 +863,97 @@ fn open_file_for_write(file: &StoredFile) -> Result<std::fs::File, StorageError>
         handle.set_len(file.length)?;
     }
     Ok(handle)
+}
+
+/// 构造 v2 文件 Merkle 信息（hybrid 与 v2-only 共用）。
+fn build_v2_files(meta: &TorrentMeta) -> Vec<V2FileInfo> {
+    if meta.meta_version != 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (file_index, entry) in meta.files.iter().enumerate() {
+        if entry.padding {
+            continue;
+        }
+        let piece_count = entry
+            .length
+            .div_ceil(u64::from(meta.piece_length)) as u32;
+        let root = entry.pieces_root.unwrap_or([0u8; 32]);
+        let layer_hashes = meta
+            .piece_layers
+            .get(&root)
+            .cloned()
+            .unwrap_or_default();
+        out.push(V2FileInfo {
+            file_index,
+            piece_length: meta.piece_length,
+            piece_count,
+            root,
+            layer_hashes,
+        });
+    }
+    out
+}
+
+/// 一次性 SHA-256（全限定 trait 路径，避免导入别名触发 unused 警告）。
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(<Sha256 as sha2::Digest>::digest(data).as_slice());
+    out
+}
+
+/// BEP 52：单个 16 KiB 块（末块可短）的 SHA-256 叶子哈希。
+fn v2_block_hash(block: &[u8]) -> [u8; 32] {
+    sha256_digest(block)
+}
+
+/// 二进制 Merkle 根：内部节点 = `SHA256(left || right)`。
+/// 调用方需保证 `leaves` 长度为 2 的幂（缺失叶子已补 32 字节零哈希）。
+fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&pair[0]);
+            combined[32..].copy_from_slice(&pair[1]);
+            next.push(sha256_digest(&combined));
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// 校验单个 v2 分片的字节：
+/// - 单分片文件（`piece_count == 1`）：叶子补到实际块数的下一个 2 的幂，与文件 root 比；
+/// - 多分片文件：每片叶子补到 `blocks_per_piece`，与 `layer_hashes[local_piece]` 比。
+fn verify_v2_piece_bytes(piece_bytes: &[u8], info: &V2FileInfo, local_piece: u32) -> bool {
+    let blocks_per_piece = (info.piece_length as usize) / V2_BLOCK_SIZE;
+    let mut leaves: Vec<[u8; 32]> = piece_bytes
+        .chunks(V2_BLOCK_SIZE)
+        .map(v2_block_hash)
+        .collect();
+    if leaves.is_empty() {
+        return false;
+    }
+    if info.piece_count <= 1 {
+        let target = leaves.len().next_power_of_two();
+        leaves.resize(target, [0u8; 32]);
+        merkle_root(&leaves) == info.root
+    } else {
+        leaves.resize(blocks_per_piece, [0u8; 32]);
+        let root = merkle_root(&leaves);
+        match info.layer_hashes.get(local_piece as usize) {
+            Some(expected) => root == *expected,
+            None => false,
+        }
+    }
+}
+
+/// 加锁并从中毒的锁中恢复（非测试代码不使用 unwrap/expect）。
+fn lock_bool(mutex: &Mutex<Vec<bool>>) -> MutexGuard<'_, Vec<bool>> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

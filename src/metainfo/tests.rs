@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use sha2::{Digest, Sha256};
+
 use crate::bencode::{Value, decode, encode};
 
 use super::*;
@@ -144,6 +146,8 @@ fn parses_single_file_torrent() {
             path: vec!["hello.txt".to_string()],
             length: 11,
             offset: 0,
+            padding: false,
+            pieces_root: None,
         }]
     );
     assert_eq!(
@@ -201,6 +205,8 @@ fn parses_multi_file_torrent() {
             path: vec!["dir".to_string(), "a.bin".to_string()],
             length: 4,
             offset: 0,
+            padding: false,
+            pieces_root: None,
         }
     );
     assert_eq!(
@@ -209,6 +215,8 @@ fn parses_multi_file_torrent() {
             path: vec!["b.bin".to_string()],
             length: 4,
             offset: 4,
+            padding: false,
+            pieces_root: None,
         }
     );
     assert_eq!(meta.files[0].display_path(), "dir/a.bin");
@@ -312,6 +320,7 @@ fn rejects_invalid_torrents() {
     bad.insert(b"name".to_vec(), Value::Bytes(vec![0xff]));
     assert_invalid_field(&bad, "info.name");
 
+    // BEP 52：v2-only 现在受支持，但空 file tree 仍必须被拒绝。
     let info = dict(&[
         (b"meta version", Value::Int(2)),
         (b"name", Value::Bytes(b"v2.bin".to_vec())),
@@ -319,10 +328,26 @@ fn rejects_invalid_torrents() {
         (b"file tree", Value::Dict(BTreeMap::new())),
     ]);
     let torrent = encode(&dict(&[(b"info", info)]));
-    assert_eq!(
+    assert!(matches!(
         TorrentMeta::from_bytes(&torrent),
-        Err(MetainfoError::Unsupported("BitTorrent v2-only torrents"))
-    );
+        Err(MetainfoError::InvalidField { field: "info.file tree", .. })
+    ));
+
+    // 未知 meta version 必须报错（BEP 52：先检查版本）。
+    let info = dict(&[
+        (b"meta version", Value::Int(3)),
+        (b"name", Value::Bytes(b"v3.bin".to_vec())),
+        (b"piece length", Value::Int(16384)),
+        (b"file tree", Value::Dict(BTreeMap::new())),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField {
+            field: "info.meta version",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -415,4 +440,430 @@ fn keeps_original_raw_torrent_bytes() {
     assert_eq!(meta.raw_bytes, torrent);
     let reparsed = TorrentMeta::from_bytes(&meta.raw_bytes).unwrap();
     assert_eq!(reparsed.info_hash, meta.info_hash);
+}
+
+// ---------------------------------------------------------------------------
+// BEP 52 v2 / hybrid 解析测试
+// ---------------------------------------------------------------------------
+
+fn sha256_of(data: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
+/// 计算叶子哈希数组的 Merkle 根（调用方保证长度为 2 的幂）。
+fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks(2) {
+            let mut hasher = Sha256::new();
+            hasher.update(pair[0]);
+            hasher.update(pair[1]);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&hasher.finalize());
+            next.push(out);
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// 按 BEP 52 参考生成器计算单个文件的 `(pieces root, piece_layers 哈希列表)`。
+///
+/// 块大小 16 KiB；单分片文件叶子补齐到下一个 2 的幂；多分片文件每个分片补齐到
+/// `piece_length / 16KiB` 个块；多分片时再用全零分片根补齐分片层到 2 的幂求文件根。
+fn v2_file_hashes(data: &[u8], piece_length: usize) -> ([u8; 32], Vec<[u8; 32]>) {
+    const BLOCK: usize = 16 * 1024;
+    let blocks_per_piece = piece_length / BLOCK;
+    let mut piece_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + piece_length).min(data.len());
+        let piece_bytes = &data[offset..end];
+        let mut leaves: Vec<[u8; 32]> = piece_bytes
+            .chunks(BLOCK)
+            .map(sha256_of)
+            .collect();
+        let real_blocks = leaves.len();
+        let target = if piece_hashes.is_empty() && data.len() <= piece_length {
+            real_blocks.next_power_of_two()
+        } else {
+            blocks_per_piece
+        };
+        while leaves.len() < target {
+            leaves.push([0u8; 32]);
+        }
+        piece_hashes.push(merkle_root(&leaves));
+        offset = end;
+    }
+    let root = if piece_hashes.len() == 1 {
+        piece_hashes[0]
+    } else {
+        let zero_piece_root = merkle_root(&vec![[0u8; 32]; blocks_per_piece]);
+        let mut layer = piece_hashes.clone();
+        let target = layer.len().next_power_of_two();
+        while layer.len() < target {
+            layer.push(zero_piece_root);
+        }
+        merkle_root(&layer)
+    };
+    let layers = if piece_hashes.len() > 1 {
+        piece_hashes
+    } else {
+        Vec::new()
+    };
+    (root, layers)
+}
+
+fn v2_leaf(length: i64, root: Option<&[u8]>, attr: Option<&[u8]>) -> Value {
+    let mut map = BTreeMap::new();
+    map.insert(b"length".to_vec(), Value::Int(length));
+    if let Some(root) = root {
+        map.insert(b"pieces root".to_vec(), Value::Bytes(root.to_vec()));
+    }
+    if let Some(attr) = attr {
+        map.insert(b"attr".to_vec(), Value::Bytes(attr.to_vec()));
+    }
+    Value::Dict(map)
+}
+
+fn v2_file_node(length: i64, root: Option<&[u8]>, attr: Option<&[u8]>) -> Value {
+    dict(&[(b"", v2_leaf(length, root, attr))])
+}
+
+fn build_v2_only_torrent() -> (Vec<u8>, [u8; 32], [u8; 32], Vec<[u8; 32]>) {
+    let small = vec![0xABu8; 100];
+    let big = vec![0xCDu8; 40_000];
+    let (root_small, _) = v2_file_hashes(&small, 16_384);
+    let (root_big, layer_big) = v2_file_hashes(&big, 16_384);
+
+    let mut tree = BTreeMap::new();
+    tree.insert(b"small.txt".to_vec(), v2_file_node(100, Some(&root_small), None));
+    tree.insert(b"big.bin".to_vec(), v2_file_node(40_000, Some(&root_big), None));
+    let mut pad_dir = BTreeMap::new();
+    pad_dir.insert(
+        b"1234".to_vec(),
+        v2_file_node(1234, None, Some(b"p")),
+    );
+    tree.insert(b".pad".to_vec(), Value::Dict(pad_dir));
+
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        root_big.to_vec(),
+        Value::Bytes(layer_big.iter().flat_map(|h| h.to_vec()).collect()),
+    );
+
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"v2bundle".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", Value::Dict(tree)),
+    ]);
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), info.clone());
+    root.insert(b"piece layers".to_vec(), Value::Dict(layers));
+    let torrent = encode(&Value::Dict(root));
+    let expected_v2_hash = sha256_of(&encode(&info));
+    (torrent, expected_v2_hash, root_big, layer_big)
+}
+
+#[test]
+fn parses_v2_only_torrent_with_file_tree_padding_and_layers() {
+    let (torrent, expected_v2_hash, root_big, layer_big) = build_v2_only_torrent();
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+
+    assert_eq!(meta.meta_version, 2);
+    assert!(meta.is_v2_only());
+    assert!(!meta.is_hybrid());
+    assert_eq!(meta.info_hash_v2, Some(InfoHashV2(expected_v2_hash)));
+    assert!(meta.pieces.is_empty());
+
+    // padding 文件被跳过，只剩两个真实文件（file tree 按字典序遍历）。
+    assert_eq!(meta.files.len(), 2);
+    let small = meta
+        .files
+        .iter()
+        .find(|f| f.path == vec!["small.txt".to_string()])
+        .expect("small.txt present");
+    let big = meta
+        .files
+        .iter()
+        .find(|f| f.path == vec!["big.bin".to_string()])
+        .expect("big.bin present");
+    assert_eq!(small.length, 100);
+    assert!(!small.padding);
+    assert_eq!(
+        small.pieces_root,
+        Some(v2_file_hashes(&vec![0xABu8; 100], 16_384).0)
+    );
+    assert_eq!(big.length, 40_000);
+    assert_eq!(big.pieces_root, Some(root_big));
+    assert_eq!(meta.total_length, 40_100);
+
+    assert_eq!(meta.piece_layers.len(), 1);
+    assert_eq!(meta.piece_layers[&root_big], layer_big);
+}
+
+#[test]
+fn parses_hybrid_torrent_with_v1_and_v2() {
+    let piece_length = 16_384usize;
+    let file_a = vec![0x11u8; 100];
+    let pad_len = piece_length - file_a.len(); // 16284，把 B 对齐到下一分片边界
+    let file_b = vec![0x22u8; 40_000];
+    let (root_a, _) = v2_file_hashes(&file_a, piece_length);
+    let (root_b, layer_b) = v2_file_hashes(&file_b, piece_length);
+
+    // v1 全局流：A + 全零 padding + B，按 16KiB 计算 SHA-1 分片。
+    let mut stream = file_a.clone();
+    stream.extend(std::iter::repeat_n(0u8, pad_len));
+    stream.extend_from_slice(&file_b);
+    let mut v1_pieces = Vec::new();
+    for chunk in stream.chunks(piece_length) {
+        v1_pieces.extend_from_slice(&sha1_of(chunk));
+    }
+
+    let v1_files = Value::List(vec![
+        dict(&[
+            (b"length", Value::Int(file_a.len() as i64)),
+            (
+                b"path",
+                Value::List(vec![Value::Bytes(b"a.txt".to_vec())]),
+            ),
+        ]),
+        dict(&[
+            (b"length", Value::Int(pad_len as i64)),
+            (b"attr", Value::Bytes(b"p".to_vec())),
+            (
+                b"path",
+                Value::List(vec![
+                    Value::Bytes(b".pad".to_vec()),
+                    Value::Bytes(pad_len.to_string().into_bytes()),
+                ]),
+            ),
+        ]),
+        dict(&[
+            (b"length", Value::Int(file_b.len() as i64)),
+            (
+                b"path",
+                Value::List(vec![Value::Bytes(b"b.bin".to_vec())]),
+            ),
+        ]),
+    ]);
+
+    let mut tree = BTreeMap::new();
+    tree.insert(
+        b"a.txt".to_vec(),
+        v2_file_node(file_a.len() as i64, Some(&root_a), None),
+    );
+    tree.insert(
+        b"b.bin".to_vec(),
+        v2_file_node(file_b.len() as i64, Some(&root_b), None),
+    );
+    // v2 tree 中也可能出现 padding 叶子，解析时应被识别并跳过匹配。
+    let mut pad_dir = BTreeMap::new();
+    pad_dir.insert(
+        pad_len.to_string().into_bytes(),
+        v2_file_node(pad_len as i64, None, Some(b"p")),
+    );
+    tree.insert(b".pad".to_vec(), Value::Dict(pad_dir));
+
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        root_b.to_vec(),
+        Value::Bytes(layer_b.iter().flat_map(|h| h.to_vec()).collect()),
+    );
+
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"bundle".to_vec())),
+        (b"piece length", Value::Int(piece_length as i64)),
+        (b"pieces", Value::Bytes(v1_pieces)),
+        (b"files", v1_files),
+        (b"file tree", Value::Dict(tree)),
+    ]);
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), info.clone());
+    root.insert(b"piece layers".to_vec(), Value::Dict(layers));
+    let torrent = encode(&Value::Dict(root));
+
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.meta_version, 2);
+    assert!(meta.is_hybrid());
+    assert!(!meta.is_v2_only());
+    assert_eq!(meta.info_hash_v2, Some(InfoHashV2(sha256_of(&encode(&info)))));
+    assert_eq!(meta.pieces.len(), 4);
+
+    // v1 文件列表保留 padding 并计入偏移。
+    assert_eq!(meta.files.len(), 3);
+    assert_eq!(meta.files[0].path, vec!["a.txt".to_string()]);
+    assert_eq!(meta.files[0].offset, 0);
+    assert!(!meta.files[0].padding);
+    assert_eq!(meta.files[0].pieces_root, Some(root_a));
+
+    assert_eq!(meta.files[1].path, vec![".pad".to_string(), pad_len.to_string()]);
+    assert_eq!(meta.files[1].offset, file_a.len() as u64);
+    assert_eq!(meta.files[1].length, pad_len as u64);
+    assert!(meta.files[1].padding);
+    assert_eq!(meta.files[1].pieces_root, None);
+
+    assert_eq!(meta.files[2].path, vec!["b.bin".to_string()]);
+    assert_eq!(meta.files[2].offset, (file_a.len() + pad_len) as u64);
+    assert_eq!(meta.files[2].pieces_root, Some(root_b));
+    assert_eq!(meta.total_length, stream.len() as u64);
+    assert_eq!(meta.piece_layers[&root_b], layer_b);
+}
+
+#[test]
+fn rejects_v2_only_multi_piece_file_without_piece_layers() {
+    let big = vec![0xCDu8; 40_000];
+    let (root_big, _) = v2_file_hashes(&big, 16_384);
+    let tree = dict(&[(
+        b"big.bin",
+        v2_file_node(40_000, Some(&root_big), None),
+    )]);
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"v2.bin".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", tree),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+    let err = TorrentMeta::from_bytes(&torrent).unwrap_err();
+    assert!(
+        matches!(err, MetainfoError::InvalidField { field: "piece layers", .. }),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn rejects_hybrid_without_v1_pieces() {
+    let tree = dict(&[(
+        b"a.txt",
+        v2_file_node(10, Some(&sha256_of(b"aaaaaaaaaa")), None),
+    )]);
+    // 有 v1 files 但没有 pieces：既不是合法 v1 也不是合法 v2-only。
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"bundle".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", tree),
+        (
+            b"files",
+            Value::List(vec![dict(&[
+                (b"length", Value::Int(10)),
+                (
+                    b"path",
+                    Value::List(vec![Value::Bytes(b"a.txt".to_vec())]),
+                ),
+            ])]),
+        ),
+    ]);
+    let torrent = encode(&dict(&[(b"info", info)]));
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField { field: "info", .. })
+    ));
+}
+
+#[test]
+fn malformed_file_tree_is_rejected_without_panic() {
+    // 根字典自身是文件（含空键）。
+    let root_as_file = dict(&[(b"", v2_leaf(10, None, None))]);
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"x".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", root_as_file),
+    ]);
+    assert!(TorrentMeta::from_bytes(&encode(&dict(&[(b"info", info)]))).is_err());
+
+    // 文件节点空键之外还有兄弟键。
+    let bad_file_node = dict(&[
+        (b"", v2_leaf(10, None, None)),
+        (b"extra", Value::Int(1)),
+    ]);
+    let tree = dict(&[(b"a.txt", bad_file_node)]);
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"x".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", tree),
+    ]);
+    assert!(TorrentMeta::from_bytes(&encode(&dict(&[(b"info", info)]))).is_err());
+
+    // pieces root 长度错误。
+    let bad_root = dict(&[(
+        b"a.txt",
+        v2_file_node(10, Some(&[0u8; 16]), None),
+    )]);
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"x".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", bad_root),
+    ]);
+    assert!(TorrentMeta::from_bytes(&encode(&dict(&[(b"info", info)]))).is_err());
+
+    // 目录节点不是字典。
+    let bad_node = dict(&[(b"dir", Value::List(vec![]))]);
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"x".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", bad_node),
+    ]);
+    assert!(TorrentMeta::from_bytes(&encode(&dict(&[(b"info", info)]))).is_err());
+
+    // 路径组件穿越。
+    let traversal = dict(&[(
+        b"..",
+        v2_file_node(10, Some(&sha256_of(b"aaaaaaaaaa")), None),
+    )]);
+    let info = dict(&[
+        (b"meta version", Value::Int(2)),
+        (b"name", Value::Bytes(b"x".to_vec())),
+        (b"piece length", Value::Int(16_384)),
+        (b"file tree", traversal),
+    ]);
+    assert!(TorrentMeta::from_bytes(&encode(&dict(&[(b"info", info)]))).is_err());
+}
+
+#[test]
+fn info_hash_v2_hex_roundtrip() {
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let hash = InfoHashV2::from_hex(hex).unwrap();
+    assert_eq!(hash.to_hex(), hex);
+    assert_eq!(hash.to_string(), hex);
+    assert_eq!(
+        InfoHashV2::from_hex(&hex.to_uppercase()).unwrap(),
+        hash
+    );
+    assert!(InfoHashV2::from_hex("deadbeef").is_none());
+    assert!(InfoHashV2::from_hex(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"
+    )
+    .is_none());
+}
+
+#[test]
+fn derives_v2_piece_length_from_layer_count() {
+    // 40000 字节 / 16KiB = 3 块，3 个分片 → 16KiB。
+    assert_eq!(derive_v2_piece_length(40_000, 3), Some(16_384));
+    // 100000 字节 = 7 块；64KiB 分片 = 4 块/片 → 2 片 → 64KiB。
+    assert_eq!(derive_v2_piece_length(100_000, 2), Some(65_536));
+    // 单分片无法唯一推导。
+    assert_eq!(derive_v2_piece_length(100, 1), None);
+    assert_eq!(derive_v2_piece_length(0, 0), None);
+}
+
+proptest::proptest! {
+    #[test]
+    fn v2_parser_never_panics_on_arbitrary_bytes(
+        bytes in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..4096)
+    ) {
+        let _ = TorrentMeta::from_bytes(&bytes);
+    }
 }

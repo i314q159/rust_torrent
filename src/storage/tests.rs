@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::bencode::{Value, encode};
-use crate::metainfo::TorrentMeta;
+use crate::metainfo::{FileEntry, TorrentMeta};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -316,18 +317,24 @@ fn delete_files_rejects_paths_outside_save_path_without_deleting() {
                 offset: 0,
                 length: 6,
                 optional: false,
+                padding: false,
             },
             StoredFile {
                 path: outside.clone(),
                 offset: 6,
                 length: 6,
                 optional: false,
+                padding: false,
             },
         ],
         piece_length: 16,
         piece_hashes: vec![[0u8; 20]],
         total_length: 12,
         save_path: dir.path.clone(),
+        piece_map: PieceMap::V1 { piece_length: 16 },
+        v2_files: Vec::new(),
+        owned_v1: Mutex::new(vec![false; 1]),
+        owned_v2: Mutex::new(Vec::new()),
     };
     assert!(matches!(
         storage.delete_files(),
@@ -344,18 +351,24 @@ fn delete_files_rejects_paths_outside_save_path_without_deleting() {
                 offset: 0,
                 length: 6,
                 optional: false,
+                padding: false,
             },
             StoredFile {
                 path: inside.clone(),
                 offset: 6,
                 length: 6,
                 optional: false,
+                padding: false,
             },
         ],
         piece_length: 16,
         piece_hashes: vec![[0u8; 20]],
         total_length: 12,
         save_path: dir.path.clone(),
+        piece_map: PieceMap::V1 { piece_length: 16 },
+        v2_files: Vec::new(),
+        owned_v1: Mutex::new(vec![false; 1]),
+        owned_v2: Mutex::new(Vec::new()),
     };
     assert!(matches!(
         root_as_file.delete_files(),
@@ -454,24 +467,31 @@ fn delete_files_attempts_all_files_and_skips_pruning_on_error() {
                 offset: 0,
                 length: 5,
                 optional: false,
+                padding: false,
             },
             StoredFile {
                 path: blocked.clone(),
                 offset: 5,
                 length: 1,
                 optional: false,
+                padding: false,
             },
             StoredFile {
                 path: second.clone(),
                 offset: 6,
                 length: 6,
                 optional: false,
+                padding: false,
             },
         ],
         piece_length: 16,
         piece_hashes: vec![[0u8; 20]],
         total_length: 12,
         save_path: dir.path.clone(),
+        piece_map: PieceMap::V1 { piece_length: 16 },
+        v2_files: Vec::new(),
+        owned_v1: Mutex::new(vec![false; 1]),
+        owned_v2: Mutex::new(Vec::new()),
     };
 
     assert!(matches!(storage.delete_files(), Err(StorageError::Io(_))));
@@ -481,5 +501,300 @@ fn delete_files_attempts_all_files_and_skips_pruning_on_error() {
     assert!(blocked.is_dir());
     // Pruning is skipped because an error occurred.
     assert!(sub.is_dir());
+}
+
+// ---- BEP 52 v2 / hybrid 测试 ---------------------------------------------
+
+const V2_PIECE_LENGTH: u32 = 16_384;
+
+fn v2_block_hash(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&Sha256::digest(data).as_slice());
+    out
+}
+
+fn v2_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let mut hasher = Sha256::new();
+            hasher.update(pair[0]);
+            hasher.update(pair[1]);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&hasher.finalize());
+            next.push(out);
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// 按官方参考生成器（bep_0052_torrent_creator.py）的规则计算文件 root 与分片层哈希。
+fn v2_file_hashes(data: &[u8], piece_length: usize) -> ([u8; 32], Vec<[u8; 32]>) {
+    let blocks_per_piece = piece_length / 16_384;
+    let single_piece_file = data.len() <= piece_length;
+    let mut piece_roots = Vec::new();
+    for chunk in data.chunks(piece_length) {
+        let mut leaves: Vec<[u8; 32]> = chunk.chunks(16_384).map(v2_block_hash).collect();
+        if single_piece_file {
+            let target = leaves.len().next_power_of_two();
+            leaves.resize(target, [0u8; 32]);
+        } else {
+            leaves.resize(blocks_per_piece, [0u8; 32]);
+        }
+        piece_roots.push(v2_merkle_root(&leaves));
+    }
+    let root = if piece_roots.len() == 1 {
+        piece_roots[0]
+    } else {
+        let zero_piece_root = v2_merkle_root(&vec![[0u8; 32]; blocks_per_piece]);
+        let target = piece_roots.len().next_power_of_two();
+        let mut padded = piece_roots.clone();
+        padded.resize(target, zero_piece_root);
+        v2_merkle_root(&padded)
+    };
+    let layers = if piece_roots.len() > 1 {
+        piece_roots
+    } else {
+        Vec::new()
+    };
+    (root, layers)
+}
+
+#[test]
+fn piece_map_spans_v2_boundaries_and_v1_padding() {
+    // V2 展平：两个文件的分片在文件边界处衔接，全局序号连续。
+    let v2_meta = TorrentMeta {
+        meta_version: 2,
+        name: "bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        files: vec![
+            FileEntry {
+                path: vec!["a.bin".to_string()],
+                length: 20_000,
+                offset: 0,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+            FileEntry {
+                path: vec!["b.bin".to_string()],
+                length: 30_000,
+                offset: 20_000,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+        ],
+        total_length: 50_000,
+        ..TorrentMeta::default()
+    };
+    let dir = TempDir::new();
+    let storage = TorrentStorage::open(&v2_meta, &dir.path).unwrap();
+    assert_eq!(storage.piece_count(), 4);
+    assert_eq!(storage.piece_length(0), 16_384);
+    assert_eq!(storage.piece_length(1), 3_616);
+    assert_eq!(storage.piece_length(2), 16_384);
+    assert_eq!(storage.piece_length(3), 13_616);
+    assert_eq!(storage.piece_span(0), vec![(0, 0, 16_384)]);
+    assert_eq!(storage.piece_span(1), vec![(0, 16_384, 3_616)]);
+    assert_eq!(storage.piece_span(2), vec![(1, 0, 16_384)]);
+    assert_eq!(storage.piece_span(3), vec![(1, 16_384, 13_616)]);
+    assert!(storage.piece_span(4).is_empty());
+    assert_eq!(storage.piece_length(4), 0);
+
+    // V1 含 padding：piece0 只覆盖真实文件 A，padding 区间不出现在 span 中。
+    let v1_meta = TorrentMeta {
+        meta_version: 2,
+        name: "bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        pieces: vec![[0u8; 20]; 4],
+        files: vec![
+            FileEntry {
+                path: vec!["a.bin".to_string()],
+                length: 100,
+                offset: 0,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+            FileEntry {
+                path: vec![".pad".to_string(), "16284".to_string()],
+                length: 16_284,
+                offset: 100,
+                padding: true,
+                pieces_root: None,
+            },
+            FileEntry {
+                path: vec!["b.bin".to_string()],
+                length: 40_000,
+                offset: 16_384,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+        ],
+        total_length: 56_384,
+        ..TorrentMeta::default()
+    };
+    let dir2 = TempDir::new();
+    let hybrid = TorrentStorage::open(&v1_meta, &dir2.path).unwrap();
+    assert_eq!(hybrid.piece_count(), 4);
+    assert_eq!(hybrid.piece_span(0), vec![(0, 0, 100)]);
+    assert_eq!(hybrid.piece_span(1), vec![(2, 0, 16_384)]);
+    assert_eq!(hybrid.piece_span(3), vec![(2, 32_768, 7_232)]);
+}
+
+#[test]
+fn v2_storage_verifies_pieces_with_merkle_root() {
+    let small = vec![0xABu8; 100];
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let (root_small, layer_small) = v2_file_hashes(&small, V2_PIECE_LENGTH as usize);
+    let (root_big, layer_big) = v2_file_hashes(&big, V2_PIECE_LENGTH as usize);
+    assert!(layer_small.is_empty());
+    assert_eq!(layer_big.len(), 3);
+
+    let mut piece_layers = BTreeMap::new();
+    piece_layers.insert(root_big, layer_big);
+    let meta = TorrentMeta {
+        meta_version: 2,
+        name: "bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        files: vec![
+            FileEntry {
+                path: vec!["small.txt".to_string()],
+                length: small.len() as u64,
+                offset: 0,
+                padding: false,
+                pieces_root: Some(root_small),
+            },
+            FileEntry {
+                path: vec!["big.bin".to_string()],
+                length: big.len() as u64,
+                offset: small.len() as u64,
+                padding: false,
+                pieces_root: Some(root_big),
+            },
+        ],
+        total_length: (small.len() + big.len()) as u64,
+        piece_layers,
+        ..TorrentMeta::default()
+    };
+
+    let dir = TempDir::new();
+    let storage = TorrentStorage::open(&meta, &dir.path).unwrap();
+    assert_eq!(storage.piece_count(), 4);
+
+    // 全局 v2 序号：0=small，1..=3=big 的三个分片。
+    storage.write_block(0, 0, &small).unwrap();
+    for (index, chunk) in big.chunks(V2_PIECE_LENGTH as usize).enumerate() {
+        storage
+            .write_block(1 + index as u32, 0, chunk)
+            .unwrap();
+    }
+    for piece in 0..4u32 {
+        assert!(
+            storage.verify_piece(piece).unwrap(),
+            "v2 piece {piece} should verify"
+        );
+        assert!(storage.verify_piece_v2(piece).unwrap());
+    }
+    assert!(storage.verify_file_root(0).unwrap());
+    assert!(storage.verify_file_root(1).unwrap());
+
+    // 篡改 big 的第二个分片（全局 2）后校验失败。
+    storage.write_block(2, 0, &[0xFF]).unwrap();
+    assert!(!storage.verify_piece(2).unwrap());
+    assert!(!storage.verify_piece_v2(2).unwrap());
+    assert!(!storage.verify_file_root(1).unwrap());
+    assert!(matches!(
+        storage.verify_piece_v2(99),
+        Err(StorageError::InvalidPiece(99))
+    ));
+}
+
+#[test]
+fn hybrid_storage_keeps_both_bitmaps_consistent() {
+    let file_a = vec![0x11u8; 100];
+    let pad_len = V2_PIECE_LENGTH as usize - file_a.len();
+    let file_b: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+
+    // v1 全局流 = A + 全零 padding + B（padding 计入 v1 偏移与 SHA-1 分片）。
+    let mut stream = Vec::with_capacity(V2_PIECE_LENGTH as usize + file_b.len());
+    stream.extend_from_slice(&file_a);
+    stream.extend(vec![0u8; pad_len]);
+    stream.extend_from_slice(&file_b);
+    let pieces: Vec<[u8; 20]> = stream
+        .chunks(V2_PIECE_LENGTH as usize)
+        .map(sha1_of)
+        .collect();
+    assert_eq!(pieces.len(), 4);
+
+    let meta = TorrentMeta {
+        meta_version: 2,
+        name: "bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        pieces,
+        files: vec![
+            FileEntry {
+                path: vec!["a.bin".to_string()],
+                length: file_a.len() as u64,
+                offset: 0,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+            FileEntry {
+                path: vec![".pad".to_string(), pad_len.to_string()],
+                length: pad_len as u64,
+                offset: file_a.len() as u64,
+                padding: true,
+                pieces_root: None,
+            },
+            FileEntry {
+                path: vec!["b.bin".to_string()],
+                length: file_b.len() as u64,
+                offset: V2_PIECE_LENGTH as u64,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+        ],
+        total_length: stream.len() as u64,
+        ..TorrentMeta::default()
+    };
+
+    let dir = TempDir::new();
+    let storage = TorrentStorage::open(&meta, &dir.path).unwrap();
+    assert_eq!(storage.piece_count(), 4);
+    assert_eq!(storage.owned_v1_bitmap(), vec![false; 4]);
+    // v2 展平：A 1 片 + B 3 片 = 4。
+    assert_eq!(storage.owned_v2_bitmap(), vec![false; 4]);
+
+    for (piece, chunk) in stream.chunks(V2_PIECE_LENGTH as usize).enumerate() {
+        storage.write_block(piece as u32, 0, chunk).unwrap();
+        assert!(
+            storage.verify_piece(piece as u32).unwrap(),
+            "v1 piece {piece} should verify"
+        );
+    }
+
+    assert_eq!(storage.owned_v1_bitmap(), vec![true; 4]);
+    assert_eq!(storage.owned_v2_bitmap(), vec![true; 4]);
+
+    // padding 永不落盘，真实文件落盘。
+    assert!(dir.path.join("bundle").join("a.bin").exists());
+    assert!(dir.path.join("bundle").join("b.bin").exists());
+    assert!(!dir.path.join("bundle").join(".pad").exists());
+
+    // 越界标记报错。
+    assert!(matches!(
+        storage.mark_v1_owned(4),
+        Err(StorageError::InvalidPiece(4))
+    ));
+    assert!(matches!(
+        storage.mark_v2_owned(4),
+        Err(StorageError::InvalidPiece(4))
+    ));
 }
 

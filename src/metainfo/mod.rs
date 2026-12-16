@@ -11,14 +11,14 @@ mod tests;
 
 pub use magnet::MagnetLink;
 pub use path::validate_path_component;
-pub use torrent::{FileEntry, TorrentMeta};
+pub use torrent::{V2_BLOCK_SIZE, derive_v2_piece_length, FileEntry, TorrentMeta};
 
 use std::fmt;
 
 use crate::bencode::BencodeError;
 
 /// BitTorrent v1 info hash（20 字节 SHA-1）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InfoHash(pub [u8; 20]);
 
 impl InfoHash {
@@ -39,6 +39,35 @@ impl InfoHash {
 }
 
 impl fmt::Display for InfoHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// BitTorrent v2 info hash（32 字节 SHA-256，BEP 52）。
+///
+/// 与 v1 [`InfoHash`] 分开定义以控制破坏面：v1 类型保持 20 字节不变。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InfoHashV2(pub [u8; 32]);
+
+impl InfoHashV2 {
+    /// 从 64 位十六进制字符串解析（大小写不敏感）。
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.len() != 64 || !s.is_ascii() {
+            return None;
+        }
+        let bytes = hex::decode(s).ok()?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        Some(InfoHashV2(arr))
+    }
+
+    /// 小写十六进制表示。
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for InfoHashV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
     }
