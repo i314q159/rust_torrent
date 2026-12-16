@@ -22,6 +22,13 @@ const MAX_PEERS_PER_HASH: usize = 100;
 const MAX_HASHES: usize = 1024;
 const MAX_QUEUE_LEN: usize = K * 4;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// `bootstrap_many` 单个引导地址的整体超时（含其内部至多 3 个跟进查询）。
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// `refresh_buckets` 单次 `find_node` RPC 的超时。
+const REFRESH_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// `refresh_buckets` 同时在途的 RPC 上限。
+const REFRESH_CONCURRENCY: usize = 8;
+const _: () = assert!(REFRESH_CONCURRENCY <= 8, "refresh concurrency must be <= 8");
 
 #[derive(Debug, thiserror::Error)]
 pub enum DhtError {
@@ -31,6 +38,13 @@ pub enum DhtError {
     Timeout,
     #[error("dht error: {0}")]
     Other(String),
+}
+
+/// [`DhtNode::bootstrap_many`] 中单个引导地址的失败记录；调用方可据此填充 `dht_status`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapFailure {
+    pub addr: SocketAddr,
+    pub error: String,
 }
 
 struct Pending {
@@ -147,39 +161,7 @@ impl DhtNode {
     }
 
     async fn rpc(&self, addr: SocketAddr, query: Query) -> Result<ResponseData, DhtError> {
-        let transaction = self.shared.next_transaction();
-        let packet = krpc::encode_query(&transaction, self.shared.local_id, &query);
-        let (tx, rx) = oneshot::channel();
-        {
-            let Ok(mut pending) = self.shared.pending.lock() else {
-                return Err(DhtError::Other("pending map poisoned".into()));
-            };
-            pending.insert(transaction.clone(), Pending { tx, addr });
-        }
-        let _guard = PendingGuard {
-            shared: self.shared.as_ref(),
-            transaction: transaction.clone(),
-        };
-        if let Err(err) = self.shared.socket.send_to(&packet, addr).await {
-            if let Ok(mut pending) = self.shared.pending.lock() {
-                pending.remove(&transaction);
-            }
-            return Err(DhtError::Io(err));
-        }
-        match timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(KrpcMessage::Response { data, .. })) => Ok(data),
-            Ok(Ok(KrpcMessage::Error { code, message, .. })) => {
-                Err(DhtError::Other(format!("krpc error {code}: {message}")))
-            }
-            Ok(Ok(KrpcMessage::Query(_))) => Err(DhtError::Other("unexpected query reply".into())),
-            Ok(Err(_)) => Err(DhtError::Other("rpc channel closed".into())),
-            Err(_) => {
-                if let Ok(mut pending) = self.shared.pending.lock() {
-                    pending.remove(&transaction);
-                }
-                Err(DhtError::Timeout)
-            }
-        }
+        rpc(&self.shared, addr, query, RPC_TIMEOUT).await
     }
 
     pub async fn ping(&self, addr: SocketAddr) -> Result<NodeId, DhtError> {
@@ -196,44 +178,111 @@ impl DhtNode {
         addr: SocketAddr,
         target: NodeId,
     ) -> Result<Vec<Node>, DhtError> {
-        let data = self.rpc(addr, Query::FindNode { target }).await?;
-        self.shared.note_node(Node {
-            id: data.id,
-            addr,
-        });
-        for node in &data.nodes {
-            self.shared.note_referral(node.clone());
-        }
-        Ok(data.nodes)
+        find_node_on_shared(&self.shared, addr, target, RPC_TIMEOUT).await
     }
 
     /// 向引导节点执行 find_node(local_id)，并继续查询返回节点中的至多 3 个。
     pub async fn bootstrap(&self, addr: SocketAddr) -> Result<(), DhtError> {
-        let nodes = self.find_node(addr, self.shared.local_id).await?;
-        for node in nodes
-            .into_iter()
-            .filter(|node| node.id != self.shared.local_id && node.addr != self.local_addr)
-            .take(3)
-        {
-            if let Ok(data) = self
-                .rpc(
-                    node.addr,
-                    Query::FindNode {
-                        target: self.shared.local_id,
-                    },
-                )
-                .await
-            {
-                self.shared.note_node(Node {
-                    id: data.id,
-                    addr: node.addr,
-                });
-                for returned in data.nodes {
-                    self.shared.note_referral(returned);
-                }
+        bootstrap_on_shared(&self.shared, addr).await
+    }
+
+    /// 并发引导多个候选节点。
+    ///
+    /// 每个地址独立整体超时 [`BOOTSTRAP_TIMEOUT`]（5 s）；单个地址不可达、超时或协议错误
+    /// 都不会 panic，也不影响其他地址，失败原因收集到返回值中供调用方记录到 `dht_status`。
+    /// 空切片直接返回空 Vec。测试应注入 `127.0.0.1` 本地节点，不得依赖外网域名。
+    pub async fn bootstrap_many(&self, addrs: &[SocketAddr]) -> Vec<BootstrapFailure> {
+        if addrs.is_empty() {
+            return Vec::new();
+        }
+        let mut handles = Vec::with_capacity(addrs.len());
+        for addr in addrs.iter().copied() {
+            let shared = Arc::clone(&self.shared);
+            handles.push((
+                addr,
+                tokio::spawn(async move {
+                    let outcome =
+                        timeout(BOOTSTRAP_TIMEOUT, bootstrap_on_shared(&shared, addr)).await;
+                    (addr, outcome)
+                }),
+            ));
+        }
+        let mut failures = Vec::new();
+        for (addr, handle) in handles {
+            match handle.await {
+                Ok((_, Ok(Ok(())))) => {}
+                Ok((_, Ok(Err(err)))) => failures.push(BootstrapFailure {
+                    addr,
+                    error: err.to_string(),
+                }),
+                Ok((_, Err(_elapsed))) => failures.push(BootstrapFailure {
+                    addr,
+                    error: "bootstrap timed out after 5s".to_owned(),
+                }),
+                Err(join_error) => failures.push(BootstrapFailure {
+                    addr,
+                    error: format!("bootstrap task ended unexpectedly: {join_error}"),
+                }),
             }
         }
-        Ok(())
+        failures
+    }
+
+    /// 把本机已连接的 peer 地址写入本地 peers 表（带 [`PEER_TTL`] 过期时间），
+    /// 用于响应第三方的 `get_peers` 查询（BEP 5 中本机作为 peer 被他人发现）。
+    ///
+    /// 写入复用入站 `announce_peer` 的同一套上限与清理：单 hash 至多
+    /// [`MAX_PEERS_PER_HASH`] 个地址、hash 总数至多 [`MAX_HASHES`] 个，写入时清理过期条目。
+    pub fn publish_peer(&self, info_hash: [u8; 20], addr: SocketAddr) {
+        insert_peer(&self.shared, &info_hash, addr, Instant::now());
+    }
+
+    /// 路由表中当前已知的节点总数（不含本地节点自身）。
+    pub fn node_count(&self) -> usize {
+        self.shared
+            .routing
+            .lock()
+            .map(|routing| routing.len())
+            .unwrap_or(0)
+    }
+
+    /// 对每个非空 k-bucket 随机选取一个节点发送 `find_node` 以刷新路由表。
+    ///
+    /// 并发上限 [`REFRESH_CONCURRENCY`]（8），单次 RPC 超时 [`REFRESH_RPC_TIMEOUT`]（5 s）；
+    /// 任何节点失败或超时都被忽略，绝不 panic。
+    pub async fn refresh_buckets(&self) {
+        let targets = self
+            .shared
+            .routing
+            .lock()
+            .map(|routing| routing.refresh_nodes())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(REFRESH_CONCURRENCY));
+        let mut handles = Vec::with_capacity(targets.len());
+        for node in targets {
+            let shared = Arc::clone(&self.shared);
+            let semaphore = Arc::clone(&semaphore);
+            handles.push(tokio::spawn(async move {
+                // 信号量不会关闭；获取失败仅意味着运行时关闭，直接结束该任务。
+                let Ok(permit) = semaphore.acquire().await else {
+                    return;
+                };
+                let _ = find_node_on_shared(
+                    &shared,
+                    node.addr,
+                    shared.local_id,
+                    REFRESH_RPC_TIMEOUT,
+                )
+                .await;
+                drop(permit);
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
     }
 
     /// 迭代查询最接近 info_hash 的节点以收集 peer。
@@ -336,6 +385,100 @@ impl DhtNode {
         tokens.sort_by(|a, b| target.distance(&a.0).cmp(&target.distance(&b.0)));
         (peers, tokens)
     }
+}
+
+/// 发送一次 KRPC 请求并等待响应；`wait` 可由调用方按场景覆盖（默认 [`RPC_TIMEOUT`]）。
+async fn rpc(
+    shared: &DhtShared,
+    addr: SocketAddr,
+    query: Query,
+    wait: Duration,
+) -> Result<ResponseData, DhtError> {
+    let transaction = shared.next_transaction();
+    let packet = krpc::encode_query(&transaction, shared.local_id, &query);
+    let (tx, rx) = oneshot::channel();
+    {
+        let Ok(mut pending) = shared.pending.lock() else {
+            return Err(DhtError::Other("pending map poisoned".into()));
+        };
+        pending.insert(transaction.clone(), Pending { tx, addr });
+    }
+    let _guard = PendingGuard {
+        shared,
+        transaction: transaction.clone(),
+    };
+    if let Err(err) = shared.socket.send_to(&packet, addr).await {
+        if let Ok(mut pending) = shared.pending.lock() {
+            pending.remove(&transaction);
+        }
+        return Err(DhtError::Io(err));
+    }
+    match timeout(wait, rx).await {
+        Ok(Ok(KrpcMessage::Response { data, .. })) => Ok(data),
+        Ok(Ok(KrpcMessage::Error { code, message, .. })) => {
+            Err(DhtError::Other(format!("krpc error {code}: {message}")))
+        }
+        Ok(Ok(KrpcMessage::Query(_))) => Err(DhtError::Other("unexpected query reply".into())),
+        Ok(Err(_)) => Err(DhtError::Other("rpc channel closed".into())),
+        Err(_) => {
+            if let Ok(mut pending) = shared.pending.lock() {
+                pending.remove(&transaction);
+            }
+            Err(DhtError::Timeout)
+        }
+    }
+}
+
+/// `find_node` 的共享实现：记录响应节点并把响应中的推荐节点以「不覆盖已验证地址」方式入表。
+async fn find_node_on_shared(
+    shared: &DhtShared,
+    addr: SocketAddr,
+    target: NodeId,
+    wait: Duration,
+) -> Result<Vec<Node>, DhtError> {
+    let data = rpc(shared, addr, Query::FindNode { target }, wait).await?;
+    shared.note_node(Node {
+        id: data.id,
+        addr,
+    });
+    for node in &data.nodes {
+        shared.note_referral(node.clone());
+    }
+    Ok(data.nodes)
+}
+
+/// 单个引导地址的完整 bootstrap：`find_node(local_id)` 后继续查询至多 3 个返回节点。
+async fn bootstrap_on_shared(
+    shared: &DhtShared,
+    addr: SocketAddr,
+) -> Result<(), DhtError> {
+    let nodes = find_node_on_shared(shared, addr, shared.local_id, RPC_TIMEOUT).await?;
+    let local_addr = shared.socket.local_addr().ok();
+    for node in nodes
+        .into_iter()
+        .filter(|node| node.id != shared.local_id && local_addr != Some(node.addr))
+        .take(3)
+    {
+        if let Ok(data) = rpc(
+            shared,
+            node.addr,
+            Query::FindNode {
+                target: shared.local_id,
+            },
+            RPC_TIMEOUT,
+        )
+        .await
+        {
+            shared.note_node(Node {
+                id: data.id,
+                addr: node.addr,
+            });
+            for returned in data.nodes {
+                shared.note_referral(returned);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run_receiver(shared: Arc<DhtShared>) {

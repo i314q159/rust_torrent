@@ -5,11 +5,28 @@ mod node;
 mod routing;
 
 pub use krpc::{KrpcError, KrpcMessage, Query, QueryMessage, ResponseData, decode, encode_error, encode_query, encode_response};
-pub use node::{DhtError, DhtNode};
+pub use node::{BootstrapFailure, DhtError, DhtNode};
 pub use routing::{K, Node, NodeId, RoutingTable, TokenManager};
 
+/// 公共 DHT 引导节点（BEP 5 公共路由器）。
+///
+/// 来源：各主流实现公开的默认引导地址——BitTorrent 的 `router.bittorrent.com`、
+/// Transmission 的 `dht.transmissionbt.com`、uTorrent 的 `router.utorrent.com`，
+/// 均为 UDP 6881 端口。当前环境未联网复核域名解析与可达性；集成层应先把主机名解析为
+/// [`std::net::SocketAddr`]，再调用 [`DhtNode::bootstrap_many`]。
+/// 测试必须注入 `127.0.0.1` 本地节点覆盖，不得在测试中解析或访问这些域名。
+pub const BOOTSTRAP_NODES: &[(&str, u16)] = &[
+    ("router.bittorrent.com", 6881),
+    ("dht.transmissionbt.com", 6881),
+    ("router.utorrent.com", 6881),
+];
+
 #[cfg(test)]
-mod tests {
+#[path = "tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod unit_tests {
     use std::net::SocketAddr;
 
     use super::*;

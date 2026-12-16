@@ -206,6 +206,22 @@ impl RoutingTable {
         nodes
     }
 
+    /// 每个非空 k-bucket 中随机选取一个节点，供周期性 bucket 刷新（BEP 5 维护）。
+    ///
+    /// 调用方对返回的每个节点发送一次 `find_node`；随机选择避免总刷新同一个节点。
+    /// 空桶跳过；返回顺序与桶顺序一致，调用方需自行限制并发与单次超时。
+    pub fn refresh_nodes(&self) -> Vec<Node> {
+        let mut picked = Vec::new();
+        for bucket in &self.buckets {
+            if bucket.nodes.is_empty() {
+                continue;
+            }
+            let index = rand::random_range(0..bucket.nodes.len());
+            picked.push(bucket.nodes[index].clone());
+        }
+        picked
+    }
+
     pub fn len(&self) -> usize {
         self.buckets.iter().map(|bucket| bucket.nodes.len()).sum()
     }
