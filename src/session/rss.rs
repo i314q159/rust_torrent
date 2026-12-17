@@ -1463,6 +1463,77 @@ impl RssHistory {
     }
 }
 
+// ---------- Session 集成辅助 ----------
+
+/// 单条 RSS 条目的下载状态（供 UI 展示与历史重试计数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RssItemState {
+    /// 已解析但尚未触发自动下载。
+    #[default]
+    Pending,
+    /// 已成功添加到会话（自动或手动）。
+    Downloaded,
+    /// 添加失败；达到重试上限后不再自动尝试。
+    Failed,
+}
+
+/// 条目在会话中的展示记录：解析数据与下载状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RssItemStatus {
+    pub item: RssItem,
+    pub state: RssItemState,
+    pub error: Option<String>,
+    /// 自动下载已尝试次数（最多 [`MAX_RSS_RETRIES`]）。
+    pub retries: u32,
+}
+
+/// RSS 订阅的持久化状态（写入 `rss.json`，与 [`SessionConfig`] 里的 `rss_feeds`/
+/// `rss_rules` 字段保持同步）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RssState {
+    pub feeds: Vec<RssFeedConfig>,
+    pub rules: Vec<RssRule>,
+}
+
+/// 单条目自动下载最大尝试次数（含首次）；失败后按递增间隔重试。
+pub const MAX_RSS_RETRIES: u32 = 3;
+
+/// 校验并规范化订阅列表：重复 id 拒绝，按 id 升序保存。
+pub fn validate_feeds(feeds: &[RssFeedConfig]) -> Result<Vec<RssFeedConfig>, RssError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for feed in feeds {
+        feed.validate()?;
+        if !seen.insert(feed.id) {
+            return Err(RssError::InvalidConfig(format!(
+                "duplicate RSS feed id {}",
+                feed.id
+            )));
+        }
+    }
+    let mut normalized = feeds.to_vec();
+    normalized.sort_by_key(|feed| feed.id);
+    Ok(normalized)
+}
+
+/// 校验并规范化规则列表：重复 id 拒绝，按 id 升序保存。
+pub fn validate_rules(rules: &[RssRule]) -> Result<Vec<RssRule>, RssError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for rule in rules {
+        rule.validate()?;
+        if !seen.insert(rule.id) {
+            return Err(RssError::InvalidConfig(format!(
+                "duplicate RSS rule id {}",
+                rule.id
+            )));
+        }
+    }
+    let mut normalized = rules.to_vec();
+    normalized.sort_by_key(|rule| rule.id);
+    Ok(normalized)
+}
+
 // ---------- 测试 ----------
 
 #[cfg(test)]

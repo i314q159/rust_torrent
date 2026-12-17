@@ -9,15 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{EncryptionPolicy, SessionConfig, meta, portmap, proxy};
+use super::{
+    BandwidthSchedule, EncryptionPolicy, SessionConfig, meta, portmap, proxy, rss, stats,
+};
 use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
 use crate::storage::StorageError;
 
 /// 当前 resume 格式版本。
 ///
 /// v2 新增 `ResumeData.paused`；v3 新增 `ResumeData.category` 与
-/// `ResumeData.tags`。读取 v1/v2 时新增字段按 `serde(default)` 缺省。
-pub const RESUME_VERSION: u32 = 3;
+/// `ResumeData.tags`；v4 新增 `ResumeData.stats`（每任务累计统计）。
+/// 读取 v1/v2/v3 时新增字段按 `serde(default)` 缺省。
+pub const RESUME_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -89,6 +92,30 @@ struct StoredConfig {
     /// DHT 引导节点（默认空）。
     #[serde(default)]
     dht_bootstrap: Vec<SocketAddr>,
+    /// 替代限速下载值（0 表示不限速）。
+    #[serde(default)]
+    alt_download_limit: u64,
+    /// 替代限速上传值（0 表示不限速）。
+    #[serde(default)]
+    alt_upload_limit: u64,
+    /// 替代限速开关（默认关闭）。
+    #[serde(default)]
+    alt_limits_enabled: bool,
+    /// 带宽调度配置（默认禁用、无条目）。
+    #[serde(default)]
+    schedule: BandwidthSchedule,
+    /// RSS 订阅配置（旧配置缺省为空）。
+    #[serde(default)]
+    rss_feeds: Vec<rss::RssFeedConfig>,
+    /// RSS 自动下载规则（旧配置缺省为空）。
+    #[serde(default)]
+    rss_rules: Vec<rss::RssRule>,
+    /// 是否允许 RSS/搜索访问私有/环回地址（默认拒绝）。
+    #[serde(default)]
+    rss_allow_private: bool,
+    /// 搜索插件目录（缺省 None = 使用默认 `search/plugins`）。
+    #[serde(default)]
+    search_plugin_dir: Option<PathBuf>,
 }
 
 impl Default for StoredConfig {
@@ -123,6 +150,14 @@ impl StoredConfig {
             proxy: config.proxy.clone(),
             port_mapping: config.port_mapping,
             dht_bootstrap: config.dht_bootstrap.clone(),
+            alt_download_limit: config.alt_download_limit.unwrap_or(0),
+            alt_upload_limit: config.alt_upload_limit.unwrap_or(0),
+            alt_limits_enabled: config.alt_limits_enabled,
+            schedule: config.schedule.clone(),
+            rss_feeds: config.rss_feeds.clone(),
+            rss_rules: config.rss_rules.clone(),
+            rss_allow_private: config.rss_allow_private,
+            search_plugin_dir: config.search_plugin_dir.clone(),
         }
     }
 
@@ -159,6 +194,14 @@ impl StoredConfig {
             proxy: self.proxy.clone(),
             port_mapping: self.port_mapping,
             dht_bootstrap: self.dht_bootstrap.clone(),
+            alt_download_limit: (self.alt_download_limit > 0).then_some(self.alt_download_limit),
+            alt_upload_limit: (self.alt_upload_limit > 0).then_some(self.alt_upload_limit),
+            alt_limits_enabled: self.alt_limits_enabled,
+            schedule: self.schedule.clone(),
+            rss_feeds: self.rss_feeds.clone(),
+            rss_rules: self.rss_rules.clone(),
+            rss_allow_private: self.rss_allow_private,
+            search_plugin_dir: self.search_plugin_dir.clone(),
         }
     }
 }
@@ -190,6 +233,9 @@ pub struct ResumeData {
     /// 任务标签（v3 新增；升序去重；v1/v2 缺省为空）。
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 每任务累计统计（v4 新增；旧文件缺省为全零）。
+    #[serde(default)]
+    pub stats: stats::TaskStats,
 }
 
 /// 把按分片索引的布尔位图打包为 hex 字符串（MSB 优先）。
@@ -342,6 +388,23 @@ impl Persistence {
         self.dir.join("rules.json")
     }
 
+    /// RSS 去重历史文件路径（`rss_history.json`，FIFO 上限 20_000 条）。
+    pub fn rss_history_path(&self) -> PathBuf {
+        self.dir.join("rss_history.json")
+    }
+
+    /// 容错加载 RSS 去重历史：文件缺失或损坏时返回空历史。
+    pub fn load_rss_history(&self) -> rss::RssHistory {
+        rss::RssHistory::load(&self.rss_history_path())
+    }
+
+    /// 原子保存 RSS 去重历史（`rss_history.json`）。
+    pub fn save_rss_history(&self, history: &rss::RssHistory) -> Result<(), StoreError> {
+        history
+            .save(&self.rss_history_path())
+            .map_err(StoreError::Io)
+    }
+
     /// 原子保存全局类别列表（`categories.json`）。
     pub fn save_categories(&self, categories: &[String]) -> Result<(), StoreError> {
         let text = serde_json::to_string_pretty(categories)?;
@@ -461,6 +524,71 @@ impl Persistence {
         }
         rules.sort_by_key(|rule| rule.id);
         (rules, errors)
+    }
+
+    /// 全局累计统计文件路径（`stats.json`）。
+    pub fn stats_path(&self) -> PathBuf {
+        self.dir.join("stats.json")
+    }
+
+    /// 原子保存全局累计统计（`stats.json`，格式化 JSON）。
+    pub fn save_stats(&self, global: &stats::GlobalStats) -> Result<(), StoreError> {
+        let text = serde_json::to_string_pretty(global)?;
+        write_atomic(&self.stats_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    /// 加载全局累计统计：文件缺失返回 `None`，内容损坏返回 [`StoreError::Json`]。
+    pub fn load_stats(&self) -> Result<Option<stats::GlobalStats>, StoreError> {
+        let path = self.stats_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(path)?;
+        let global: stats::GlobalStats = serde_json::from_str(&text)?;
+        Ok(Some(global))
+    }
+
+    /// 容错加载全局累计统计：缺失时返回默认统计且无错误；损坏时备份坏文件、
+    /// 记录描述性错误并返回默认统计（不向调用方传播错误）。
+    pub fn load_stats_with_errors(&self) -> (stats::GlobalStats, Vec<String>) {
+        let path = self.stats_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (stats::GlobalStats::default(), Vec::new())
+            }
+            Err(error) => {
+                return (
+                    stats::GlobalStats::default(),
+                    vec![format!("failed to read stats {}: {error}", path.display())],
+                )
+            }
+        };
+        match serde_json::from_str::<stats::GlobalStats>(&text) {
+            Ok(global) => (global, Vec::new()),
+            Err(error) => {
+                let backup = self.backup_corrupt_stats();
+                let detail = match backup {
+                    Some(path) => format!(
+                        "failed to parse stats (backed up to {}): {error}",
+                        path.display()
+                    ),
+                    None => format!("failed to parse stats {}: {error}", self.stats_path().display()),
+                };
+                (stats::GlobalStats::default(), vec![detail])
+            }
+        }
+    }
+
+    /// 把损坏的 `stats.json` 备份为 `stats.json.corrupt-<unix_ts>`，返回备份路径。
+    /// 原文件不存在或备份失败时返回 `None`（调用方仍回退默认统计并记录 load_error）。
+    pub fn backup_corrupt_stats(&self) -> Option<PathBuf> {
+        let source = self.stats_path();
+        if !source.exists() {
+            return None;
+        }
+        self.backup_to_timestamped(&source, "stats.json.corrupt")
     }
 
     pub fn load_config(&self) -> Result<Option<SessionConfig>, StoreError> {
@@ -952,6 +1080,7 @@ mod tests {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: stats::TaskStats::default(),
         };
         store.save_resume(&resume).unwrap();
         assert_eq!(
@@ -990,6 +1119,7 @@ mod tests {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: stats::TaskStats::default(),
         };
         store.save_resume(&resume).unwrap();
         let path = store.resume_path(&meta.info_hash);
@@ -1035,6 +1165,7 @@ mod tests {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: stats::TaskStats::default(),
         };
         let text = serde_json::to_string_pretty(&foreign).unwrap();
         std::fs::write(store.resume_path(&meta.info_hash), text).unwrap();
@@ -1132,6 +1263,7 @@ mod tests {
                 paused: false,
                 category: None,
                 tags: Vec::new(),
+                stats: stats::TaskStats::default(),
             })
             .unwrap();
         let mut root_entries = std::fs::read_dir(store.dir()).unwrap();
@@ -1172,6 +1304,7 @@ mod tests {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: stats::TaskStats::default(),
         };
         store.save_resume(&resume).unwrap();
         let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
@@ -1268,6 +1401,7 @@ mod tests {
                 paused: false,
                 category: None,
                 tags: Vec::new(),
+                stats: stats::TaskStats::default(),
             })
             .unwrap();
         let torrent_path = store.torrent_path(&meta.info_hash);

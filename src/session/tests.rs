@@ -319,6 +319,7 @@ async fn open_loads_persisted_config_and_torrent() {
         paused: false,
         category: None,
         tags: Vec::new(),
+        stats: super::stats::TaskStats::default(),
     };
     persistence.save_resume(&resume).unwrap();
 
@@ -384,6 +385,7 @@ async fn open_skips_corrupt_resume_and_loads_valid_torrent() {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: super::stats::TaskStats::default(),
         })
         .unwrap();
     std::fs::write(
@@ -423,6 +425,7 @@ async fn open_skips_corrupt_torrent_and_loads_valid_torrent() {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: super::stats::TaskStats::default(),
         })
         .unwrap();
     std::fs::write(
@@ -2143,6 +2146,7 @@ async fn open_with_corrupt_config_falls_back_and_still_loads_torrents() {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: super::stats::TaskStats::default(),
         })
         .unwrap();
 
@@ -2201,6 +2205,7 @@ async fn corrupt_owned_bitfield_is_reported_not_silently_reset() {
             paused: false,
             category: None,
             tags: Vec::new(),
+            stats: super::stats::TaskStats::default(),
         })
         .unwrap();
 

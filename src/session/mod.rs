@@ -16,6 +16,8 @@ mod rss;
 mod scheduler;
 mod search;
 pub mod store;
+
+use chrono::{Local, NaiveDateTime};
 mod stats;
 mod torrent;
 mod webseed;
@@ -30,6 +32,19 @@ pub use client::{
 pub use details::{
     FileDetails, PeerDetails, PeerSource, SessionEvent, TorrentDetails, TrackerDetails, Transport,
     compute_rate,
+};
+/// 带宽调度与替代限速数据模型（供 UI 配置与测试注入时间使用）。
+pub use scheduler::{
+    BandwidthSchedule, MAX_SCHEDULE_ENTRIES, ResolvedLimits, ScheduleEntry, ScheduleError,
+};
+/// M6 Task 3：RSS 订阅/规则/条目数据模型（会话层再导出，UI 与集成测试使用）。
+pub use rss::{
+    DEFAULT_REFRESH_INTERVAL, MAX_RSS_HISTORY, MAX_RSS_RETRIES, RssError, RssFeedConfig, RssHistory,
+    RssHistoryEntry, RssItem, RssItemState, RssItemStatus, RssRule, RssState,
+};
+/// M6 Task 4：搜索插件/结果数据模型（会话层再导出）。
+pub use search::{
+    PluginKind, SearchError, SearchPlugin, SearchPluginInfo, SearchResult,
 };
 // M5 Task 12/13 接缝：把私有子模块中的配置类型再导出到 session 根，供 UI 与后续任务命名。
 pub use portmap::{MappingResult, PortMappingMode};
@@ -172,6 +187,22 @@ pub struct SessionConfig {
     pub port_mapping: portmap::PortMappingMode,
     /// DHT 引导节点列表（默认空 = 使用内置公共引导节点；测试可注入本地节点）。
     pub dht_bootstrap: Vec<SocketAddr>,
+    /// 替代限速下载值（字节/秒；`None` 表示不限速）。
+    pub alt_download_limit: Option<u64>,
+    /// 替代限速上传值（字节/秒；`None` 表示不限速）。
+    pub alt_upload_limit: Option<u64>,
+    /// 替代限速是否启用；启用时覆盖常规限速。
+    pub alt_limits_enabled: bool,
+    /// 带宽调度配置（命中窗口时可临时覆盖常规/替代限速）。
+    pub schedule: BandwidthSchedule,
+    /// RSS 订阅配置（经 StoredConfig 以 `#[serde(default)]` 持久化，兼容旧版 config.toml）。
+    pub rss_feeds: Vec<rss::RssFeedConfig>,
+    /// RSS 自动下载规则（空表示不自动下载）。
+    pub rss_rules: Vec<rss::RssRule>,
+    /// 是否允许 RSS/搜索访问私有/环回地址（SSRF 防护；测试需显式开启）。
+    pub rss_allow_private: bool,
+    /// 搜索插件目录（相对路径按当前工作目录解析；缺省为 `search/plugins`）。
+    pub search_plugin_dir: Option<PathBuf>,
 }
 
 impl Default for SessionConfig {
@@ -200,6 +231,14 @@ impl Default for SessionConfig {
             proxy: proxy::ProxyConfig::default(),
             port_mapping: portmap::PortMappingMode::Disabled,
             dht_bootstrap: Vec::new(),
+            alt_download_limit: None,
+            alt_upload_limit: None,
+            alt_limits_enabled: false,
+            schedule: BandwidthSchedule::default(),
+            rss_feeds: Vec::new(),
+            rss_rules: Vec::new(),
+            rss_allow_private: false,
+            search_plugin_dir: None,
         }
     }
 }
@@ -288,6 +327,18 @@ pub struct SessionSnapshot {
     pub tags: Vec<String>,
     /// 自动管理规则（按 id 升序）。
     pub auto_rules: Vec<AutoRule>,
+    /// 替代限速当前是否生效（用户开关或调度命中）。
+    pub alt_limits_active: bool,
+    /// 当前生效的下载限速（字节/秒；`None` 表示不限速）。
+    pub effective_download_limit: Option<u64>,
+    /// 当前生效的上传限速（字节/秒；`None` 表示不限速）。
+    pub effective_upload_limit: Option<u64>,
+    /// RSS 订阅配置（按 id 升序）。
+    pub rss_feeds: Vec<rss::RssFeedConfig>,
+    /// RSS 条目与下载状态。
+    pub rss_items: Vec<rss::RssItemStatus>,
+    /// 搜索插件摘要列表。
+    pub search_plugins: Vec<search::SearchPluginInfo>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -318,11 +369,16 @@ pub enum SessionError {
     TorrentFetch(String),
     #[error("session command queue is full")]
     Busy,
+    #[error("RSS error: {0}")]
+    Rss(String),
+    #[error("unknown RSS feed: {0}")]
+    UnknownRssFeed(u64),
+    #[error("search error: {0}")]
+    Search(String),
 }
 
 pub struct Session {
     inner: Arc<SessionInner>,
-    next_id: AtomicU64,
 }
 
 struct TorrentEntry {
@@ -413,6 +469,8 @@ struct RateState {
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
+/// 带宽调度求值周期：每秒一次（与 qBittorrent 调度精度一致）。
+const SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 已启动的 DHT 节点与后台服务循环；`service` Drop 时会中止循环任务。
 struct DhtRuntime {
@@ -460,6 +518,26 @@ struct SessionInner {
     categories: Mutex<Vec<String>>,
     /// 自动管理规则（按 id 升序）。
     auto_rules: Mutex<Vec<AutoRule>>,
+    /// 带宽调度当前求值出的决策（命中条目/生效限速）；供快照与运行状态读取。
+    schedule_decision: Mutex<ResolvedLimits>,
+    /// 带宽调度器任务句柄（~1s 周期求值；每轮弱引用升级避免阻止 Session drop）。
+    scheduler_task: Mutex<Option<JoinHandle<()>>>,
+    /// 测试专用：覆盖调度器求值的"当前时间"（Some 时取代 `chrono::Local::now()`）。
+    test_schedule_now: Mutex<Option<NaiveDateTime>>,
+    /// 下一个任务 id（会话句柄与 RSS 调度任务共享同一计数器）。
+    next_id: AtomicU64,
+    /// RSS 订阅条目与下载状态（feed_id + guid 唯一）。
+    rss_items: Mutex<Vec<rss::RssItemStatus>>,
+    /// RSS 去重历史（内存镜像，落盘到 rss_history.json）。
+    rss_history: Mutex<rss::RssHistory>,
+    /// 上次 RSS 抓取成功时间（feed_id -> Unix 毫秒），用于刷新间隔调度。
+    rss_last_refresh: Mutex<BTreeMap<u64, i64>>,
+    /// RSS 刷新调度任务句柄（配置变更时重启）。
+    rss_scheduler: Mutex<Option<JoinHandle<()>>>,
+    /// RSS 刷新/自动下载错误（供 UI 提示与测试断言）。
+    rss_errors: Mutex<Vec<String>>,
+    /// 已加载的搜索插件引擎（目录不存在时为空）。
+    search_engine: Mutex<Option<search::SearchEngine>>,
 }
 
 /// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
@@ -948,6 +1026,7 @@ impl SessionInner {
             paused,
             category: category.map(str::to_owned),
             tags: tags.to_vec(),
+            stats: stats::TaskStats::default(),
         };
         persistence.save_resume(&resume)
     }
@@ -983,6 +1062,39 @@ impl SessionInner {
             .lock()
             .map(|rules| rules.clone())
             .unwrap_or_default()
+    }
+
+    fn rss_items_snapshot(&self) -> Vec<rss::RssItemStatus> {
+        self.rss_items
+            .lock()
+            .map(|items| items.clone())
+            .unwrap_or_default()
+    }
+
+    fn rss_history_snapshot(&self) -> rss::RssHistory {
+        self.rss_history
+            .lock()
+            .map(|history| history.clone())
+            .unwrap_or_default()
+    }
+
+    fn search_plugins_snapshot(&self) -> Vec<search::SearchPluginInfo> {
+        self.search_engine
+            .lock()
+            .ok()
+            .and_then(|engine| engine.as_ref().map(|engine| engine.plugin_infos()))
+            .unwrap_or_default()
+    }
+
+    /// 记录一条 RSS 错误并保存到 rss_errors（有上限，避免无限增长）。
+    fn record_rss_error(&self, message: String) {
+        if let Ok(mut errors) = self.rss_errors.lock() {
+            const MAX_ERRORS: usize = 256;
+            if errors.len() >= MAX_ERRORS {
+                errors.remove(0);
+            }
+            errors.push(message);
+        }
     }
 
     /// 按当前规则集与匹配上下文改写添加选项：命中第一条启用且匹配的规则（id 升序）。
@@ -1394,6 +1506,8 @@ impl SessionInner {
         let alive: HashSet<TorrentId> = torrents.iter().map(|status| status.id).collect();
         tracker.retain(|id, _| alive.contains(id));
         let (dht_nodes, dht_status) = self.dht_snapshot_fields();
+        let (alt_limits_active, effective_download_limit, effective_upload_limit) =
+            self.bandwidth_snapshot_fields();
         SessionSnapshot {
             torrents,
             dht_nodes,
@@ -1401,6 +1515,12 @@ impl SessionInner {
             categories,
             tags,
             auto_rules,
+            alt_limits_active,
+            effective_download_limit,
+            effective_upload_limit,
+            rss_feeds: self.config().rss_feeds,
+            rss_items: self.rss_items_snapshot(),
+            search_plugins: self.search_plugins_snapshot(),
             ..Default::default()
         }
     }
@@ -1445,11 +1565,121 @@ impl SessionInner {
         }
     }
 
+    /// 同步发布一次状态快照（带宽调度/替代限速变化后立即广播）。
+    fn publish_snapshot(&self) {
+        let snapshot = self.sample_snapshot();
+        self.snapshot_tx.send_replace(Arc::new(snapshot));
+    }
+
+    /// 启动 ~1s 周期的带宽调度求值任务（需要 tokio runtime；已运行时为空操作）。
+    /// 任务只持 `Weak<SessionInner>`，避免阻止 Session drop；启用调度或测试注入时间时
+    /// 由 [`Session::ensure_scheduler`] 主动触发一次立即求值。
+    fn ensure_scheduler(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(mut slot) = self.scheduler_task.lock() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let task = handle.spawn(async move {
+            let mut interval = tokio::time::interval(SCHEDULER_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let now = inner.schedule_now();
+                inner.evaluate_schedule_at(now);
+                drop(inner);
+            }
+        });
+        *slot = Some(task);
+    }
+
+    fn stop_scheduler(&self) {
+        if let Ok(mut slot) = self.scheduler_task.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+    }
+
     fn save_config(&self) -> Result<(), StoreError> {
         if let Some(persistence) = &self.persistence {
             persistence.save_config(&self.config())?;
         }
         Ok(())
+    }
+
+    /// 当前调度求值使用的本地时间：测试注入值优先，否则读取真实本地时钟。
+    fn schedule_now(&self) -> NaiveDateTime {
+        self.test_schedule_now
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .unwrap_or_else(|| Local::now().naive_local())
+    }
+
+    /// 当前调度决策（命中条目及其限速）。
+    fn schedule_decision(&self) -> ResolvedLimits {
+        self.schedule_decision
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// 快照中的带宽状态：替代限速是否生效与当前实际生效的上下行限速。
+    fn bandwidth_snapshot_fields(&self) -> (bool, Option<u64>, Option<u64>) {
+        let decision = self.schedule_decision();
+        let alt_active = if decision.is_matched() {
+            decision.use_alt_limits
+        } else {
+            self.config().alt_limits_enabled
+        };
+        (
+            alt_active,
+            self.download_limiter.limit(),
+            self.upload_limiter.limit(),
+        )
+    }
+
+    /// 按当前配置与给定时间求值调度并应用限速。
+    ///
+    /// 常规限速保持在 `config.download_limit` / `config.upload_limit`；替代限速保持在
+    /// `config.alt_*`。生效优先级：命中调度 > 用户替代开关 > 常规限速。
+    /// 仅在生效值实际变化时更新限速器（避免每秒不必要的重置）并广播状态快照。
+    fn evaluate_schedule_at(&self, now: NaiveDateTime) {
+        let config = self.config();
+        let resolved = config.schedule.resolve_at(now);
+        let (download, upload) = if resolved.is_matched() {
+            if resolved.use_alt_limits {
+                (config.alt_download_limit, config.alt_upload_limit)
+            } else {
+                (resolved.download_limit, resolved.upload_limit)
+            }
+        } else if config.alt_limits_enabled {
+            (config.alt_download_limit, config.alt_upload_limit)
+        } else {
+            (config.download_limit, config.upload_limit)
+        };
+        let previous = self.schedule_decision();
+        let changed = previous != resolved
+            || self.download_limiter.limit() != download
+            || self.upload_limiter.limit() != upload;
+        if !changed {
+            return;
+        }
+        self.download_limiter.set_limit(download);
+        self.upload_limiter.set_limit(upload);
+        if let Ok(mut decision) = self.schedule_decision.lock() {
+            *decision = resolved;
+        }
+        self.publish_snapshot();
     }
 }
 
@@ -1691,6 +1921,7 @@ impl Drop for SessionInner {
                 task.abort();
             }
         }
+        self.stop_scheduler();
         if let Ok(mut listener) = self.listener.lock() {
             if let Some(task) = listener.take() {
                 task.abort();
@@ -2020,6 +2251,10 @@ impl Session {
         let upload_limiter = Arc::new(RateLimiter::new(config.upload_limit));
         let (snapshot_tx, _snapshot_rx) = watch::channel(Arc::new(SessionSnapshot::default()));
         let (events_tx, _events_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let rss_history = persistence
+            .as_ref()
+            .map(|persistence| persistence.load_rss_history())
+            .unwrap_or_default();
         let inner = Arc::new(SessionInner {
             config: Mutex::new(config),
             peer_id: generate_peer_id(),
@@ -2029,6 +2264,7 @@ impl Session {
             generations: Mutex::new(HashMap::new()),
             load_errors: Mutex::new(Vec::new()),
             next_generation: AtomicU64::new(1),
+            next_id: AtomicU64::new(1),
             persistence,
             download_slots,
             seed_slots,
@@ -2049,6 +2285,15 @@ impl Session {
             dht_status: Mutex::new(None),
             categories: Mutex::new(Vec::new()),
             auto_rules: Mutex::new(Vec::new()),
+            schedule_decision: Mutex::new(ResolvedLimits::default()),
+            scheduler_task: Mutex::new(None),
+            test_schedule_now: Mutex::new(None),
+            rss_items: Mutex::new(Vec::new()),
+            rss_history: Mutex::new(rss_history),
+            rss_last_refresh: Mutex::new(BTreeMap::new()),
+            rss_scheduler: Mutex::new(None),
+            rss_errors: Mutex::new(Vec::new()),
+            search_engine: Mutex::new(None),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             inner.ensure_publisher();
@@ -2056,11 +2301,12 @@ impl Session {
             inner.start_listener(initial_listen_port);
             // 入站监听就绪后启动 DHT（测试二进制默认不自动外联，见 discovery_auto_start_enabled）。
             inner.ensure_dht();
+            // 带宽调度器：每秒求值一次；初始决策在下方同步应用。
+            inner.ensure_scheduler();
         }
-        Self {
-            inner,
-            next_id: AtomicU64::new(1),
-        }
+        // 应用初始配置：调度命中或替代限速开关开启时立即生效，无需等待首个 1s tick。
+        inner.evaluate_schedule_at(inner.schedule_now());
+        Self { inner }
     }
 
     /// 实际监听端口；未监听（绑定失败或无 tokio 运行时）时返回 `None`。
@@ -2133,7 +2379,7 @@ impl Session {
             .collect();
         let category = normalize_option_category(options.category.as_deref())?;
         let tags = normalize_tag_list(&options.tags)?;
-        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = TorrentId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let start_paused = options.start_paused;
         // 条目插入前不得获取 statuses/其他 Session 锁：remove_torrent 的锁序为
         // generations -> statuses -> entries，此处在持有 entries 时不等待该锁序中的锁。
@@ -2321,7 +2567,7 @@ impl Session {
         let tags = normalize_tag_list(&options.tags)?;
         let save_path = options.save_path;
         let start_paused = options.start_paused;
-        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = TorrentId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let details = TorrentDetails {
             id,
             name: name.clone(),
@@ -3300,6 +3546,8 @@ impl Session {
             .set_limit(normalized.download_limit);
         self.inner.upload_limiter.set_limit(normalized.upload_limit);
         self.inner.save_config()?;
+        // 带宽调度/替代限速按新配置重新求值（可能覆盖上面的常规限速）。
+        self.evaluate_schedule();
         // 端口变化：先绑定新监听成功，再关闭旧监听（失败则保留旧监听并记录 load_error）。
         if normalized.listen_port != old_listen_port {
             self.inner.rebind_listener(normalized.listen_port);
@@ -3337,13 +3585,22 @@ impl Session {
     pub fn set_download_limit(&self, limit: Option<u64>) -> Result<(), SessionError> {
         let limit = limit.filter(|&value| value > 0);
         self.inner.download_limiter.set_limit(limit);
-        self.update_config(|config| config.download_limit = limit)
+        let result = self.update_config(|config| config.download_limit = limit);
+        if result.is_ok() {
+            // 调度命中或替代限速生效时重新求值以保持覆盖值，否则保留新的常规限速。
+            self.evaluate_schedule();
+        }
+        result
     }
 
     pub fn set_upload_limit(&self, limit: Option<u64>) -> Result<(), SessionError> {
         let limit = limit.filter(|&value| value > 0);
         self.inner.upload_limiter.set_limit(limit);
-        self.update_config(|config| config.upload_limit = limit)
+        let result = self.update_config(|config| config.upload_limit = limit);
+        if result.is_ok() {
+            self.evaluate_schedule();
+        }
+        result
     }
 
     pub fn download_limit(&self) -> Option<u64> {
@@ -3352,6 +3609,93 @@ impl Session {
 
     pub fn upload_limit(&self) -> Option<u64> {
         self.inner.upload_limiter.limit()
+    }
+
+    /// 替代限速下载值（字节/秒；`None` 表示不限速）。
+    pub fn alt_download_limit(&self) -> Option<u64> {
+        self.inner.config().alt_download_limit
+    }
+
+    /// 替代限速上传值（字节/秒；`None` 表示不限速）。
+    pub fn alt_upload_limit(&self) -> Option<u64> {
+        self.inner.config().alt_upload_limit
+    }
+
+    /// 替代限速是否启用（用户开关状态；调度命中窗口可额外临时启用）。
+    pub fn alt_limits_enabled(&self) -> bool {
+        self.inner.config().alt_limits_enabled
+    }
+
+    /// 当前调度配置。
+    pub fn schedule(&self) -> BandwidthSchedule {
+        self.inner.config().schedule
+    }
+
+    /// 当前调度求值决策（命中的条目与限速）。
+    pub fn schedule_decision(&self) -> ResolvedLimits {
+        self.inner.schedule_decision()
+    }
+
+    /// 立即按注入/当前时间重新求值调度（测试与配置变更后使用）。
+    pub fn evaluate_schedule(&self) {
+        self.inner.evaluate_schedule_at(self.inner.schedule_now());
+    }
+
+    /// 测试专用：注入调度器"当前时间"，后续求值与周期 tick 均使用该固定时间；
+    /// 传 `None` 恢复真实本地时钟。注入后立即触发一次求值。
+    #[doc(hidden)]
+    pub fn set_schedule_time_for_tests(&self, now: Option<NaiveDateTime>) {
+        if let Ok(mut slot) = self.inner.test_schedule_now.lock() {
+            *slot = now;
+        }
+        self.evaluate_schedule();
+    }
+
+    /// 启用/关闭替代限速：立即应用替代值（或恢复常规值）并持久化配置。
+    pub fn set_alt_limits(&self, enabled: bool) -> Result<(), SessionError> {
+        self.update_config(|config| config.alt_limits_enabled = enabled)?;
+        self.evaluate_schedule();
+        Ok(())
+    }
+
+    /// 切换替代限速开关，返回切换后的状态；立即生效并持久化。
+    pub fn toggle_alt_limits(&self) -> Result<bool, SessionError> {
+        let enabled = !self.alt_limits_enabled();
+        self.set_alt_limits(enabled)?;
+        Ok(enabled)
+    }
+
+    /// 设置替代限速的下载/上传值并立即按当前开关状态生效、持久化。
+    pub fn set_alt_limits_values(
+        &self,
+        download: Option<u64>,
+        upload: Option<u64>,
+    ) -> Result<(), SessionError> {
+        let download = download.filter(|&value| value > 0);
+        let upload = upload.filter(|&value| value > 0);
+        self.update_config(|config| {
+            config.alt_download_limit = download;
+            config.alt_upload_limit = upload;
+        })?;
+        self.evaluate_schedule();
+        Ok(())
+    }
+
+    /// 校验并保存带宽调度配置：非法条目被拒绝且不改变现有配置；保存后立即求值并
+    /// 在需要时启动周期调度任务。
+    pub fn set_schedule(&self, schedule: BandwidthSchedule) -> Result<(), SessionError> {
+        schedule
+            .validate()
+            .map_err(|err| SessionError::InvalidOptions(err.to_string()))?;
+        self.update_config(|config| config.schedule = schedule)?;
+        self.ensure_scheduler();
+        self.evaluate_schedule();
+        Ok(())
+    }
+
+    /// 确保周期调度任务已启动（需要 tokio runtime）。
+    pub(crate) fn ensure_scheduler(&self) {
+        self.inner.ensure_scheduler();
     }
 
     fn update_config(&self, update: impl FnOnce(&mut SessionConfig)) -> Result<(), SessionError> {
@@ -3594,6 +3938,8 @@ impl Session {
             }
         }
         let (dht_nodes, dht_status) = self.inner.dht_snapshot_fields();
+        let (alt_limits_active, effective_download_limit, effective_upload_limit) =
+            self.inner.bandwidth_snapshot_fields();
         SessionSnapshot {
             torrents,
             dht_nodes,
@@ -3601,6 +3947,12 @@ impl Session {
             categories: self.inner.categories_snapshot(),
             tags: self.inner.tags_snapshot(),
             auto_rules: self.inner.auto_rules_snapshot(),
+            alt_limits_active,
+            effective_download_limit,
+            effective_upload_limit,
+            rss_feeds: self.config().rss_feeds,
+            rss_items: self.inner.rss_items_snapshot(),
+            search_plugins: self.inner.search_plugins_snapshot(),
             ..Default::default()
         }
     }
@@ -3711,6 +4063,8 @@ fn normalize_config(config: SessionConfig) -> SessionConfig {
         },
         download_limit: config.download_limit.filter(|&value| value > 0),
         upload_limit: config.upload_limit.filter(|&value| value > 0),
+        alt_download_limit: config.alt_download_limit.filter(|&value| value > 0),
+        alt_upload_limit: config.alt_upload_limit.filter(|&value| value > 0),
         max_active_downloads: config.max_active_downloads.clamp(1, 1024),
         max_active_seeds: config.max_active_seeds.clamp(1, 1024),
         max_connections: config.max_connections.clamp(1, 200),

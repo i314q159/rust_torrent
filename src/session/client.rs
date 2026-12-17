@@ -14,8 +14,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 
 use super::{
-    AddTorrentOptions, AutoRule, Session, SessionConfig, SessionError, SessionEvent,
-    SessionSnapshot, TorrentDetails, TorrentId,
+    AddTorrentOptions, AutoRule, BandwidthSchedule, ResolvedLimits, Session, SessionConfig,
+    SessionError, SessionEvent, SessionSnapshot, TorrentDetails, TorrentId,
 };
 use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::FilePriority;
@@ -242,6 +242,25 @@ enum Command {
     UpdateConfig {
         config: SessionConfig,
         reply: oneshot::Sender<Result<SessionConfig, SessionError>>,
+    },
+    SetSchedule {
+        schedule: BandwidthSchedule,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetAltLimits {
+        enabled: bool,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ToggleAltLimits {
+        reply: oneshot::Sender<Result<bool, SessionError>>,
+    },
+    SetAltLimitsValues {
+        download: Option<u64>,
+        upload: Option<u64>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ScheduleDecision {
+        reply: oneshot::Sender<ResolvedLimits>,
     },
     Details {
         id: TorrentId,
@@ -514,6 +533,49 @@ impl SessionClient {
         self.send(move |reply| Command::UpdateConfig { config, reply })
     }
 
+    /// 设置带宽调度配置（校验后立即生效并持久化）。
+    pub fn set_schedule(
+        &self,
+        schedule: BandwidthSchedule,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetSchedule { schedule, reply })
+    }
+
+    /// 启用/关闭替代限速（立即生效并持久化）。
+    pub fn set_alt_limits(
+        &self,
+        enabled: bool,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetAltLimits { enabled, reply })
+    }
+
+    /// 切换替代限速开关，回复切换后的状态。
+    pub fn toggle_alt_limits(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<bool, SessionError>>, SessionError> {
+        self.send(|reply| Command::ToggleAltLimits { reply })
+    }
+
+    /// 设置替代限速的下载/上传值。
+    pub fn set_alt_limits_values(
+        &self,
+        download: Option<u64>,
+        upload: Option<u64>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetAltLimitsValues {
+            download,
+            upload,
+            reply,
+        })
+    }
+
+    /// 查询当前调度求值决策（命中与否、条目与限速）。
+    pub fn schedule_decision(
+        &self,
+    ) -> Result<oneshot::Receiver<ResolvedLimits>, SessionError> {
+        self.send(|reply| Command::ScheduleDecision { reply })
+    }
+
     pub fn details(
         &self,
         id: TorrentId,
@@ -651,6 +713,34 @@ fn handle_command(session: &Arc<Session>, command: Command) {
         Command::UpdateConfig { config, reply } => {
             let session = Arc::clone(session);
             reply_result(reply, move || session.apply_config(config));
+        }
+        Command::SetSchedule { schedule, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_schedule(schedule));
+        }
+        Command::SetAltLimits { enabled, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_alt_limits(enabled));
+        }
+        Command::ToggleAltLimits { reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.toggle_alt_limits());
+        }
+        Command::SetAltLimitsValues {
+            download,
+            upload,
+            reply,
+        } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_alt_limits_values(download, upload));
+        }
+        Command::ScheduleDecision { reply } => {
+            let session = Arc::clone(session);
+            let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.schedule_decision()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(decision);
         }
         Command::Details { id, reply } => {
             let session = Arc::clone(session);
