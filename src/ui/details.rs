@@ -10,8 +10,10 @@ use eframe::egui;
 use crate::session::{FilePriority, TorrentDetails, TorrentId, TorrentStatus};
 
 use super::format;
+use super::icons::{self, Icon};
 use super::state::DetailTab;
 use super::strings;
+use super::theme::{self, QbtPalette};
 
 /// 分片网格最多绘制的色块数量。
 const PIECE_MAP_MAX_CELLS: usize = 2048;
@@ -20,9 +22,22 @@ const PIECE_CELL_SIZE: f32 = 8.0;
 const PIECE_CELL_GAP: f32 = 2.0;
 /// 分片网格最大列数（避免超宽面板上色块过小/过密）。
 const PIECE_MAX_COLUMNS: usize = 64;
-/// 分片未拥有与已拥有的基色（比例值在两者之间线性混合）。
-const PIECE_EMPTY_COLOR: egui::Color32 = egui::Color32::from_rgb(58, 62, 70);
-const PIECE_FULL_COLOR: egui::Color32 = egui::Color32::from_rgb(56, 132, 244);
+
+/// 详情页签栏高度、页签水平内边距、页签间距、分隔线与选中下划线高度（像素）。
+const TAB_BAR_HEIGHT: f32 = 26.0;
+const TAB_HORIZONTAL_PADDING: f32 = 10.0;
+const TAB_SPACING: f32 = 2.0;
+const TAB_SEPARATOR_HEIGHT: f32 = 1.0;
+const TAB_UNDERLINE_HEIGHT: f32 = 2.0;
+/// 模拟加粗时第二遍文字的微小偏移量（像素）。
+const TAB_BOLD_OFFSET: f32 = 0.4;
+/// 页签栏右端“速度”按钮的右侧留白（像素）。
+const TAB_CLOSE_MARGIN: f32 = 4.0;
+/// 页签图标边长与图标-文字间距（像素）。
+const TAB_ICON_SIZE: f32 = 14.0;
+const TAB_ICON_GAP: f32 = 4.0;
+/// 速度面板高度（像素）。
+const SPEED_STRIP_HEIGHT: f32 = 64.0;
 
 /// 文件优先级下拉框选项（按展示顺序）。
 const PRIORITY_OPTIONS: [FilePriority; 4] = [
@@ -56,6 +71,8 @@ pub enum DetailsAction {
         id: TorrentId,
         priorities: Vec<FilePriority>,
     },
+    /// 点击页签栏右端关闭按钮：隐藏详情面板（保留选择集）。
+    ClosePanel,
 }
 
 /// 常规页签复制按钮的页内反馈状态。
@@ -109,11 +126,11 @@ fn adaptive_column_width(
     widest.clamp(min_width, max_width)
 }
 
-/// 空态文案水平居中展示（文案保持与既有空态常量完全一致）。
-fn centered_empty(ui: &mut egui::Ui, text: &str) {
+/// 空态文案水平居中展示（文案保持与既有空态常量完全一致），使用弱文本色。
+fn centered_empty(ui: &mut egui::Ui, text: &str, palette: &QbtPalette) {
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         ui.add_space(LIST_ROW_HEIGHT / 2.0);
-        ui.label(text);
+        ui.label(egui::RichText::new(text).color(palette.weak_text));
         ui.add_space(LIST_ROW_HEIGHT / 2.0);
     });
 }
@@ -233,37 +250,262 @@ fn build_batch_priority_action(
     }
 }
 
+/// 详情页签对应的彩色图标。
+fn tab_icon(tab: DetailTab) -> Icon {
+    match tab {
+        DetailTab::General => Icon::DetailsGeneral,
+        DetailTab::Trackers => Icon::DetailsTracker,
+        DetailTab::Peers => Icon::DetailsPeers,
+        DetailTab::HttpSources => Icon::DetailsHttp,
+        DetailTab::Files => Icon::DetailsFiles,
+        DetailTab::Pieces => Icon::DetailsFiles,
+    }
+}
+
+/// qBittorrent 风格页签栏：浅灰整行底色 + 带图标的圆角页签按钮（选中高亮、底部 accent 下划线）
+/// + 右端“速度”按钮（切换速度面板）。返回 `true` 表示本帧点击了“速度”按钮。
+fn show_tab_bar(
+    ui: &mut egui::Ui,
+    tab: &mut DetailTab,
+    speed_open: &mut bool,
+    palette: &QbtPalette,
+) -> bool {
+    let full_width = ui.available_width();
+    let (bar_rect, _) = ui.allocate_exact_size(
+        egui::vec2(full_width, TAB_BAR_HEIGHT + TAB_SEPARATOR_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(bar_rect, 0.0, palette.details_tab_bg);
+    // 页签栏底部整体 1px 分隔线。
+    let separator_rect = egui::Rect::from_min_max(
+        egui::pos2(bar_rect.left(), bar_rect.bottom() - TAB_SEPARATOR_HEIGHT),
+        bar_rect.max,
+    );
+    ui.painter().rect_filled(separator_rect, 0.0, palette.border);
+
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let mut x = bar_rect.left() + 4.0;
+    let tab_top = bar_rect.top() + 2.0;
+    let tab_height = TAB_BAR_HEIGHT - 2.0;
+    for candidate in DetailTab::ALL {
+        let label = candidate.label();
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            font_id.clone(),
+            egui::Color32::PLACEHOLDER,
+        );
+        let width = TAB_HORIZONTAL_PADDING * 2.0
+            + TAB_ICON_SIZE
+            + TAB_ICON_GAP
+            + galley.size().x;
+        let tab_rect = egui::Rect::from_min_size(
+            egui::pos2(x, tab_top),
+            egui::vec2(width, tab_height),
+        );
+        let response = ui.interact(
+            tab_rect,
+            ui.scope_id().with(("details_tab", candidate)),
+            egui::Sense::click(),
+        );
+        let selected = *tab == candidate;
+        let painter = ui.painter_at(tab_rect);
+        let fill = if selected {
+            palette.details_tab_selected_bg
+        } else if response.hovered() {
+            palette.hover_bg
+        } else {
+            palette.base_bg
+        };
+        painter.rect_filled(tab_rect, egui::CornerRadius::same(3), fill);
+        painter.rect_stroke(
+            tab_rect,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        if selected {
+            let underline = egui::Rect::from_min_max(
+                egui::pos2(tab_rect.left() + 2.0, tab_rect.bottom() - TAB_UNDERLINE_HEIGHT),
+                egui::pos2(tab_rect.right() - 2.0, tab_rect.bottom()),
+            );
+            painter.rect_filled(underline, 0.0, palette.accent);
+        }
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                tab_rect.left() + TAB_HORIZONTAL_PADDING,
+                tab_rect.center().y - TAB_ICON_SIZE / 2.0,
+            ),
+            egui::vec2(TAB_ICON_SIZE, TAB_ICON_SIZE),
+        );
+        icons::paint_colored_icon(&painter, icon_rect, tab_icon(candidate), true);
+        let text_color = palette.text;
+        let text_pos = egui::pos2(
+            icon_rect.right() + TAB_ICON_GAP,
+            tab_rect.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(text_pos, galley.clone(), text_color);
+        if selected {
+            // 默认字体无独立粗体字形，用微小偏移的第二遍绘制模拟加粗。
+            painter.galley(
+                text_pos + egui::vec2(TAB_BOLD_OFFSET, 0.0),
+                galley,
+                text_color,
+            );
+        }
+        if response.clicked() {
+            *tab = candidate;
+        }
+        x += width + TAB_SPACING;
+    }
+
+    // 右端“速度”按钮（柱状图图标 + 文本），点击切换速度面板。
+    let speed_label = strings::DETAILS_SPEED_BUTTON;
+    let speed_galley = ui.painter().layout_no_wrap(
+        speed_label.to_owned(),
+        font_id,
+        egui::Color32::PLACEHOLDER,
+    );
+    let speed_width =
+        TAB_HORIZONTAL_PADDING * 2.0 + TAB_ICON_SIZE + TAB_ICON_GAP + speed_galley.size().x;
+    let speed_rect = egui::Rect::from_min_size(
+        egui::pos2(bar_rect.right() - speed_width - TAB_CLOSE_MARGIN, tab_top),
+        egui::vec2(speed_width, tab_height),
+    );
+    let speed_response = ui.interact(
+        speed_rect,
+        ui.scope_id().with("details_speed_toggle"),
+        egui::Sense::click(),
+    );
+    let speed_response = speed_response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(strings::DETAILS_SPEED_TITLE);
+    let speed_painter = ui.painter_at(speed_rect);
+    let speed_fill = if *speed_open {
+        palette.pressed_bg
+    } else if speed_response.hovered() {
+        palette.hover_bg
+    } else {
+        palette.base_bg
+    };
+    speed_painter.rect_filled(speed_rect, egui::CornerRadius::same(3), speed_fill);
+    speed_painter.rect_stroke(
+        speed_rect,
+        egui::CornerRadius::same(3),
+        egui::Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    let speed_icon_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            speed_rect.left() + TAB_HORIZONTAL_PADDING,
+            speed_rect.center().y - TAB_ICON_SIZE / 2.0,
+        ),
+        egui::vec2(TAB_ICON_SIZE, TAB_ICON_SIZE),
+    );
+    icons::paint_colored_icon(&speed_painter, speed_icon_rect, Icon::Speed, true);
+    speed_painter.galley(
+        egui::pos2(
+            speed_icon_rect.right() + TAB_ICON_GAP,
+            speed_rect.center().y - speed_galley.size().y / 2.0,
+        ),
+        speed_galley,
+        palette.text,
+    );
+    if speed_response.clicked() {
+        *speed_open = !*speed_open;
+        return true;
+    }
+    false
+}
+
+/// 速度面板：展开时显示当前上下行速率（无数据时显示空态文案）。
+fn show_speed_strip(
+    ui: &mut egui::Ui,
+    status: Option<&TorrentStatus>,
+    palette: &QbtPalette,
+) {
+    let width = ui.available_width();
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, SPEED_STRIP_HEIGHT), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, palette.panel_bg);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(0),
+        egui::Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    let has_data = status.is_some_and(|status| {
+        status.download_rate > 0
+            || status.upload_rate > 0
+            || status.downloaded > 0
+            || status.uploaded > 0
+    });
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let title_pos = egui::pos2(rect.left() + 8.0, rect.top() + 6.0);
+    painter.text(
+        title_pos,
+        egui::Align2::LEFT_TOP,
+        strings::DETAILS_SPEED_TITLE,
+        font_id.clone(),
+        palette.text,
+    );
+    let line_pos = egui::pos2(rect.left() + 8.0, rect.top() + 28.0);
+    if has_data {
+        let status = status.expect("has_data implies status");
+        let text = format!(
+            "{}: {}    {}: {}",
+            strings::DETAILS_SPEED_DOWNLOAD,
+            format::format_rate(status.download_rate),
+            strings::DETAILS_SPEED_UPLOAD,
+            format::format_rate(status.upload_rate),
+        );
+        painter.text(line_pos, egui::Align2::LEFT_TOP, text, font_id, palette.text);
+    } else {
+        painter.text(
+            line_pos,
+            egui::Align2::LEFT_TOP,
+            strings::DETAILS_SPEED_EMPTY,
+            font_id,
+            palette.weak_text,
+        );
+    }
+}
+
 /// 渲染整个详情面板，返回本帧用户产生的动作（若有）。
 pub fn show_details_panel(
     ui: &mut egui::Ui,
     details: Option<&TorrentDetails>,
     status: Option<&TorrentStatus>,
     tab: &mut DetailTab,
+    speed_open: &mut bool,
 ) -> Option<DetailsAction> {
-    ui.horizontal_wrapped(|ui| {
-        for candidate in DetailTab::ALL {
-            ui.selectable_value(tab, candidate, candidate.label());
-        }
-    });
-    ui.separator();
+    let palette = theme::current(ui);
+    let _ = show_tab_bar(ui, tab, speed_open, &palette);
+    if *speed_open {
+        show_speed_strip(ui, status, &palette);
+    }
     match *tab {
         DetailTab::General => {
             show_scrolled(ui, "details_scroll_general", |ui| {
-                show_general_tab(ui, details, status);
+                show_general_tab(ui, details, status, &palette);
             });
             None
         }
         DetailTab::Peers => {
-            show_peers_tab(ui, details);
+            show_peers_tab(ui, details, &palette);
             None
         }
         DetailTab::Trackers => {
-            show_trackers_tab(ui, details);
+            show_trackers_tab(ui, details, &palette);
             None
         }
-        DetailTab::Files => show_files_tab(ui, details),
+        DetailTab::HttpSources => {
+            centered_empty(ui, strings::NO_HTTP_SOURCES, &palette);
+            None
+        }
+        DetailTab::Files => show_files_tab(ui, details, &palette),
         DetailTab::Pieces => {
-            show_pieces_tab(ui, details, status);
+            show_pieces_tab(ui, details, status, &palette);
             None
         }
     }
@@ -284,9 +526,19 @@ fn or_empty(value: Option<String>) -> String {
     value.unwrap_or_else(|| strings::EMPTY_VALUE.to_owned())
 }
 
+/// 占位符使用弱文本色，真实值使用正文色。
+fn value_color(palette: &QbtPalette, value: &str) -> egui::Color32 {
+    if value == strings::EMPTY_VALUE {
+        palette.weak_text
+    } else {
+        palette.text
+    }
+}
+
 /// 常规页签一行的固定两列骨架：标签列与值列宽度由调用方统一测量，保证各行对齐。
 fn general_row_shell(
     ui: &mut egui::Ui,
+    palette: &QbtPalette,
     label_width: f32,
     value_width: f32,
     label: &str,
@@ -299,7 +551,7 @@ fn general_row_shell(
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_width(label_width);
-                ui.label(label);
+                ui.label(egui::RichText::new(label).color(palette.weak_text));
             },
         );
         ui.allocate_ui_with_layout(
@@ -316,13 +568,17 @@ fn general_row_shell(
 /// 普通文本行：值超长时截断，hover 显示全文（占位符不弹提示）。
 fn general_text_row(
     ui: &mut egui::Ui,
+    palette: &QbtPalette,
     label_width: f32,
     value_width: f32,
     label: &str,
     value: &str,
 ) {
-    general_row_shell(ui, label_width, value_width, label, |ui, _| {
-        let response = ui.add(egui::Label::new(value).truncate());
+    let color = value_color(palette, value);
+    general_row_shell(ui, palette, label_width, value_width, label, |ui, _| {
+        let response = ui.add(
+            egui::Label::new(egui::RichText::new(value).color(color)).truncate(),
+        );
         if value != strings::EMPTY_VALUE {
             response.on_hover_text(value);
         }
@@ -337,8 +593,10 @@ enum CopySlot {
 }
 
 /// 带一键复制按钮的文本行：复制后在按钮旁短暂显示“已复制”，不依赖 app.rs toast。
+#[allow(clippy::too_many_arguments)]
 fn general_copy_row(
     ui: &mut egui::Ui,
+    palette: &QbtPalette,
     label_width: f32,
     value_width: f32,
     label: &str,
@@ -354,7 +612,8 @@ fn general_copy_row(
         CopySlot::InfoHash => copy_feedback_visible(feedback.hash_copied_at, now),
         CopySlot::SavePath => copy_feedback_visible(feedback.path_copied_at, now),
     };
-    general_row_shell(ui, label_width, value_width, label, |ui, value_width| {
+    let color = value_color(palette, value);
+    general_row_shell(ui, palette, label_width, value_width, label, |ui, value_width| {
         let button_width = measure_button_width(ui, strings::DETAILS_COPY_BUTTON);
         let feedback_width = if copied {
             measure_text_width(ui, strings::DETAILS_COPIED) + CELL_TEXT_PADDING
@@ -368,7 +627,9 @@ fn general_copy_row(
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_width(text_width);
-                let response = ui.add(egui::Label::new(value).truncate());
+                let response = ui.add(
+                    egui::Label::new(egui::RichText::new(value).color(color)).truncate(),
+                );
                 if has_value {
                     response.on_hover_text(value);
                 }
@@ -376,7 +637,13 @@ fn general_copy_row(
         );
         if has_value {
             let button = ui
-                .button(strings::DETAILS_COPY_BUTTON)
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(strings::DETAILS_COPY_BUTTON).color(palette.text),
+                    )
+                    .small()
+                    .frame(false),
+                )
                 .on_hover_text(hint);
             if button.clicked() {
                 ui.ctx().copy_text(value.to_owned());
@@ -392,7 +659,7 @@ fn general_copy_row(
             }
         }
         if copied {
-            ui.label(strings::DETAILS_COPIED);
+            ui.label(egui::RichText::new(strings::DETAILS_COPIED).color(palette.success));
         }
     });
 }
@@ -400,12 +667,13 @@ fn general_copy_row(
 /// 错误信息行：在值列宽度内自动换行，同时 hover 显示完整原文，避免被截断后无法查看。
 fn general_error_row(
     ui: &mut egui::Ui,
+    palette: &QbtPalette,
     label_width: f32,
     value_width: f32,
     error: &str,
 ) {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
-    let color = ui.visuals().error_fg_color;
+    let color = palette.error;
     let galley = ui
         .painter()
         .layout(error.to_owned(), font_id, color, value_width);
@@ -417,7 +685,7 @@ fn general_error_row(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_width(label_width);
-                ui.label(strings::DETAILS_LABEL_ERROR);
+                ui.label(egui::RichText::new(strings::DETAILS_LABEL_ERROR).color(palette.weak_text));
             },
         );
         ui.allocate_ui_with_layout(
@@ -434,14 +702,11 @@ fn general_error_row(
     });
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { strings::YES } else { strings::NO }
-}
-
 fn show_general_tab(
     ui: &mut egui::Ui,
     details: Option<&TorrentDetails>,
     status: Option<&TorrentStatus>,
+    palette: &QbtPalette,
 ) {
     let name = status
         .map(|status| status.name.as_str())
@@ -555,9 +820,10 @@ fn show_general_tab(
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        general_text_row(ui, label_width, value_width, strings::DETAILS_LABEL_NAME, &name);
+        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_NAME, &name);
         general_copy_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_INFO_HASH,
@@ -568,9 +834,10 @@ fn show_general_tab(
             feedback_id,
             now,
         );
-        general_text_row(ui, label_width, value_width, strings::DETAILS_LABEL_STATE, &state);
+        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_STATE, &state);
         general_copy_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_SAVE_PATH,
@@ -583,6 +850,7 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_TOTAL_SIZE,
@@ -590,6 +858,7 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_DOWNLOADED,
@@ -597,6 +866,7 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_UPLOADED,
@@ -604,6 +874,7 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_SELECTED_SIZE,
@@ -611,6 +882,7 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_SELECTED_DOWNLOADED,
@@ -618,6 +890,7 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_DOWNLOAD_RATE,
@@ -625,53 +898,98 @@ fn show_general_tab(
         );
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_UPLOAD_RATE,
             &upload_rate,
         );
-        general_text_row(ui, label_width, value_width, strings::DETAILS_LABEL_RATIO, &ratio);
-        general_text_row(ui, label_width, value_width, strings::DETAILS_LABEL_PIECES, &pieces);
+        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_RATIO, &ratio);
+        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_PIECES, &pieces);
         general_text_row(
             ui,
+            palette,
             label_width,
             value_width,
             strings::DETAILS_LABEL_SEEDS_PEERS,
             &seeds_peers,
         );
         if let Some(error) = error {
-            general_error_row(ui, label_width, value_width, error);
+            general_error_row(ui, palette, label_width, value_width, error);
         }
     });
 }
 
-fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+fn header_cell(ui: &mut egui::Ui, width: f32, text: &str, palette: &QbtPalette) {
     ui.allocate_ui_with_layout(
         egui::vec2(width, LIST_HEADER_HEIGHT),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_width(width);
-            ui.add(egui::Label::new(egui::RichText::new(text).strong()).truncate());
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).strong().color(palette.text))
+                    .truncate(),
+            );
         },
     );
 }
 
-fn header_row(ui: &mut egui::Ui, widths: &[f32], headers: &[&str]) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
-        for (width, header) in widths.iter().zip(headers.iter()) {
-            header_cell(ui, *width, header);
-        }
-    });
+/// 绘制表头行：底色 palette.header_bg，底部 1px palette.border 分隔线。
+fn header_row(ui: &mut egui::Ui, palette: &QbtPalette, widths: &[f32], headers: &[&str]) {
+    let row_width = ui.available_width();
+    let row_rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_width, LIST_HEADER_HEIGHT));
+    ui.painter().rect_filled(row_rect, 0.0, palette.header_bg);
+    let border_rect = egui::Rect::from_min_max(
+        egui::pos2(row_rect.left(), row_rect.bottom() - 1.0),
+        egui::pos2(row_rect.right(), row_rect.bottom()),
+    );
+    ui.painter().rect_filled(border_rect, 0.0, palette.border);
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_width, LIST_HEADER_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+            for (width, header) in widths.iter().zip(headers.iter()) {
+                header_cell(ui, *width, header, palette);
+            }
+        },
+    );
 }
 
-fn text_cell(ui: &mut egui::Ui, width: f32, text: &str) -> egui::Response {
+/// 绘制斑马纹数据行背景（奇偶交替 base_bg / alt_row_bg），并在其上提供横向单元格布局。
+fn striped_row(
+    ui: &mut egui::Ui,
+    palette: &QbtPalette,
+    row_index: usize,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let row_width = ui.available_width();
+    let row_rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_width, LIST_ROW_HEIGHT));
+    let fill = if row_index % 2 == 0 {
+        palette.base_bg
+    } else {
+        palette.alt_row_bg
+    };
+    ui.painter().rect_filled(row_rect, 0.0, fill);
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_width, LIST_ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+            add_contents(ui);
+        },
+    );
+}
+
+fn text_cell(ui: &mut egui::Ui, width: f32, text: &str, color: egui::Color32) -> egui::Response {
     ui.allocate_ui_with_layout(
         egui::vec2(width, LIST_ROW_HEIGHT),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_width(width);
-            ui.add(egui::Label::new(text).truncate());
+            ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate());
         },
     )
     .response
@@ -682,69 +1000,175 @@ fn list_content_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() - LIST_SCROLLBAR_RESERVE).max(200.0)
 }
 
-fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
+/// 节点“连接”列文案：种子 / 用户。
+fn peer_connection_label(is_seed: bool) -> &'static str {
+    if is_seed {
+        strings::PEERS_CONNECTION_SEED
+    } else {
+        strings::PEERS_CONNECTION_PEER
+    }
+}
+
+/// 节点“标志”列简写（uTP、加密、来源、阻塞），并给出完整说明用于悬停提示。
+fn peer_flags(peer: &crate::session::PeerDetails) -> (String, String) {
+    let mut short = String::new();
+    let mut full: Vec<&str> = Vec::new();
+    if matches!(peer.transport, crate::session::Transport::Utp) {
+        short.push('u');
+        full.push("uTP");
+    }
+    if peer.encrypted {
+        short.push('E');
+        full.push("加密");
+    }
+    match peer.source {
+        crate::session::PeerSource::Dht => {
+            short.push('D');
+            full.push("DHT");
+        }
+        crate::session::PeerSource::Pex => {
+            short.push('X');
+            full.push("PEX");
+        }
+        crate::session::PeerSource::Lsd => {
+            short.push('L');
+            full.push("LSD");
+        }
+        crate::session::PeerSource::Inbound => {
+            short.push('I');
+            full.push("入站");
+        }
+        crate::session::PeerSource::WebSeed => {
+            short.push('W');
+            full.push("Web 种子");
+        }
+        crate::session::PeerSource::Tracker => {}
+    }
+    if peer.is_choked {
+        short.push('K');
+        full.push("对方阻塞我");
+    }
+    if peer.am_choking {
+        short.push('C');
+        full.push("我阻塞对方");
+    }
+    if short.is_empty() {
+        short.push_str(strings::EMPTY_VALUE);
+    }
+    (short, full.join(" · "))
+}
+
+fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: &QbtPalette) {
     let Some(peers) = details
         .map(|details| details.peers.as_slice())
         .filter(|peers| !peers.is_empty())
     else {
-        centered_empty(ui, strings::NO_PEERS);
+        centered_empty(ui, strings::NO_PEERS, palette);
         return;
     };
     let content_width = list_content_width(ui);
-    // 各固定列按内容（含表头）测量自适应；地址列为弹性列，吃掉剩余宽度。
+    // 列顺序对齐 qBittorrent：国家/地区、IP/地址、端口、连接、标志、客户端、（弹性空列）、
+    // 进度、下载速度、上传速度。固定列按内容自适应，地址列与空列分摊剩余宽度。
+    let country_width = adaptive_column_width(
+        ui,
+        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
+        strings::PEERS_COL_COUNTRY,
+        76.0,
+        120.0,
+    );
+    let port_width = adaptive_column_width(
+        ui,
+        peers.iter().map(|peer| peer.addr.port().to_string()),
+        strings::PEERS_COL_PORT,
+        44.0,
+        72.0,
+    );
+    let connection_width = adaptive_column_width(
+        ui,
+        peers
+            .iter()
+            .map(|peer| peer_connection_label(peer.is_seed).to_owned()),
+        strings::PEERS_COL_CONNECTION,
+        44.0,
+        80.0,
+    );
+    let flags_width = adaptive_column_width(
+        ui,
+        peers.iter().map(|peer| peer_flags(peer).0),
+        strings::PEERS_COL_FLAGS,
+        48.0,
+        100.0,
+    );
+    let client_width = adaptive_column_width(
+        ui,
+        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
+        strings::PEERS_COL_CLIENT,
+        72.0,
+        140.0,
+    );
     let progress_width = adaptive_column_width(
         ui,
         peers
             .iter()
             .map(|peer| strings::peer_progress(peer.pieces_have, peer.total_pieces)),
         strings::PEERS_COL_PROGRESS,
-        80.0,
-        200.0,
+        76.0,
+        180.0,
     );
-    let seed_width = adaptive_column_width(
+    let down_width = adaptive_column_width(
         ui,
-        peers.iter().map(|peer| yes_no(peer.is_seed).to_owned()),
-        strings::PEERS_COL_SEED,
-        48.0,
-        96.0,
+        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
+        strings::PEERS_COL_DOWN_SPEED,
+        60.0,
+        110.0,
     );
-    let choked_width = adaptive_column_width(
+    let up_width = adaptive_column_width(
         ui,
-        peers.iter().map(|peer| yes_no(peer.is_choked).to_owned()),
-        strings::PEERS_COL_CHOKED_BY_PEER,
-        72.0,
-        160.0,
+        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
+        strings::PEERS_COL_UP_SPEED,
+        60.0,
+        110.0,
     );
-    let choking_width = adaptive_column_width(
-        ui,
-        peers.iter().map(|peer| yes_no(peer.am_choking).to_owned()),
-        strings::PEERS_COL_CHOKING_PEER,
-        72.0,
-        160.0,
-    );
-    let fixed_sum = progress_width
-        + seed_width
-        + choked_width
-        + choking_width
-        + LIST_COLUMN_GAP * 4.0;
-    let addr_width = (content_width - fixed_sum)
-        .clamp(COLUMN_MIN_WIDTH, COLUMN_MAX_WIDTH * 2.0);
+    let fixed_sum = country_width
+        + port_width
+        + connection_width
+        + flags_width
+        + client_width
+        + progress_width
+        + down_width
+        + up_width
+        + LIST_COLUMN_GAP * 9.0;
+    let flex_width = (content_width - fixed_sum).clamp(COLUMN_MIN_WIDTH, COLUMN_MAX_WIDTH * 2.0);
+    let addr_width = (flex_width * 0.6).max(COLUMN_MIN_WIDTH);
+    let blank_width = (flex_width - addr_width).max(0.0);
     let widths = [
+        country_width,
         addr_width,
+        port_width,
+        connection_width,
+        flags_width,
+        client_width,
+        blank_width,
         progress_width,
-        seed_width,
-        choked_width,
-        choking_width,
+        down_width,
+        up_width,
     ];
+    ui.spacing_mut().item_spacing.y = 0.0;
     header_row(
         ui,
+        palette,
         &widths,
         &[
+            strings::PEERS_COL_COUNTRY,
             strings::PEERS_COL_ADDR,
+            strings::PEERS_COL_PORT,
+            strings::PEERS_COL_CONNECTION,
+            strings::PEERS_COL_FLAGS,
+            strings::PEERS_COL_CLIENT,
+            "",
             strings::PEERS_COL_PROGRESS,
-            strings::PEERS_COL_SEED,
-            strings::PEERS_COL_CHOKED_BY_PEER,
-            strings::PEERS_COL_CHOKING_PEER,
+            strings::PEERS_COL_DOWN_SPEED,
+            strings::PEERS_COL_UP_SPEED,
         ],
     );
     egui::ScrollArea::vertical()
@@ -755,27 +1179,46 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
                 let Some(peer) = peers.get(position) else {
                     continue;
                 };
-                let addr = peer.addr.to_string();
+                let ip = peer.addr.ip().to_string();
+                let port = peer.addr.port().to_string();
                 let progress = strings::peer_progress(peer.pieces_have, peer.total_pieces);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+                let (flags_short, flags_full) = peer_flags(peer);
+                striped_row(ui, palette, position, |ui| {
+                    text_cell(ui, widths[0], strings::EMPTY_VALUE, palette.weak_text);
                     // 地址截断后 hover 显示完整地址。
-                    text_cell(ui, widths[0], &addr).on_hover_text(addr.clone());
-                    text_cell(ui, widths[1], &progress);
-                    text_cell(ui, widths[2], yes_no(peer.is_seed));
-                    text_cell(ui, widths[3], yes_no(peer.is_choked));
-                    text_cell(ui, widths[4], yes_no(peer.am_choking));
+                    text_cell(ui, widths[1], &ip, palette.text)
+                        .on_hover_text(peer.addr.to_string());
+                    text_cell(ui, widths[2], &port, palette.text);
+                    text_cell(
+                        ui,
+                        widths[3],
+                        peer_connection_label(peer.is_seed),
+                        if peer.is_seed {
+                            palette.success
+                        } else {
+                            palette.text
+                        },
+                    );
+                    let flags_response = text_cell(ui, widths[4], &flags_short, palette.text);
+                    if !flags_full.is_empty() {
+                        flags_response.on_hover_text(flags_full);
+                    }
+                    text_cell(ui, widths[5], strings::EMPTY_VALUE, palette.weak_text);
+                    text_cell(ui, widths[6], "", palette.text);
+                    text_cell(ui, widths[7], &progress, palette.text);
+                    text_cell(ui, widths[8], strings::EMPTY_VALUE, palette.weak_text);
+                    text_cell(ui, widths[9], strings::EMPTY_VALUE, palette.weak_text);
                 });
             }
         });
 }
 
-fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
+fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: &QbtPalette) {
     let Some(trackers) = details
         .map(|details| details.trackers.as_slice())
         .filter(|trackers| !trackers.is_empty())
     else {
-        centered_empty(ui, strings::NO_TRACKERS);
+        centered_empty(ui, strings::NO_TRACKERS, palette);
         return;
     };
     let content_width = list_content_width(ui);
@@ -794,12 +1237,13 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
         96.0,
         260.0,
     );
-    let message_width =
-        message_natural.min((content_width * TRACKER_MESSAGE_MAX_RATIO).max(96.0));
+    let message_width = message_natural.min((content_width * TRACKER_MESSAGE_MAX_RATIO).max(96.0));
     let url_width = (content_width - message_width - LIST_COLUMN_GAP).max(120.0);
     let widths = [url_width, message_width];
+    ui.spacing_mut().item_spacing.y = 0.0;
     header_row(
         ui,
+        palette,
         &widths,
         &[strings::TRACKER_COL_URL, strings::TRACKER_COL_MESSAGE],
     );
@@ -816,12 +1260,12 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
                 } else {
                     tracker.message.as_str()
                 };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+                striped_row(ui, palette, position, |ui| {
                     // 地址与状态消息截断后 hover 显示全文。
-                    text_cell(ui, widths[0], tracker.url.as_str())
+                    text_cell(ui, widths[0], tracker.url.as_str(), palette.text)
                         .on_hover_text(tracker.url.clone());
-                    let message_response = text_cell(ui, widths[1], message);
+                    let message_response =
+                        text_cell(ui, widths[1], message, value_color(palette, message));
                     if !tracker.message.is_empty() {
                         message_response.on_hover_text(tracker.message.clone());
                     }
@@ -830,13 +1274,17 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) {
         });
 }
 
-fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option<DetailsAction> {
+fn show_files_tab(
+    ui: &mut egui::Ui,
+    details: Option<&TorrentDetails>,
+    palette: &QbtPalette,
+) -> Option<DetailsAction> {
     let Some(details) = details else {
-        centered_empty(ui, strings::NO_FILES);
+        centered_empty(ui, strings::NO_FILES, palette);
         return None;
     };
     if details.files.is_empty() {
-        centered_empty(ui, strings::NO_FILES);
+        centered_empty(ui, strings::NO_FILES, palette);
         return None;
     }
 
@@ -845,7 +1293,7 @@ fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option
     let mut batch_action: Option<DetailsAction> = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
-        ui.label(strings::FILES_BATCH_TITLE);
+        ui.label(egui::RichText::new(strings::FILES_BATCH_TITLE).color(palette.weak_text));
         for priority in PRIORITY_OPTIONS {
             let priority_label = format::file_priority_label(priority);
             let batch_label = match priority {
@@ -855,7 +1303,10 @@ fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option
                 FilePriority::High => strings::FILES_BATCH_HIGH,
             };
             let button = ui
-                .button(batch_label)
+                .add(
+                    egui::Button::new(egui::RichText::new(batch_label).color(palette.text))
+                        .small(),
+                )
                 .on_hover_text(strings::files_batch_hint(priority_label));
             if button.clicked() {
                 batch_action = Some(build_batch_priority_action(details, priority));
@@ -872,8 +1323,10 @@ fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option
         (content_width - size_width - downloaded_width - priority_width - LIST_COLUMN_GAP * 3.0)
             .max(80.0);
     let widths = [path_width, size_width, downloaded_width, priority_width];
+    ui.spacing_mut().item_spacing.y = 0.0;
     header_row(
         ui,
+        palette,
         &widths,
         &[
             strings::FILES_COL_PATH,
@@ -895,14 +1348,13 @@ fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option
                 let downloaded = format::format_size(file.downloaded);
                 let progress = strings::file_progress(&downloaded, file.downloaded, file.length);
                 let mut selected = file.priority;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
+                striped_row(ui, palette, position, |ui| {
                     // 路径截断后 hover 显示完整路径。
-                    text_cell(ui, widths[0], file.path.as_str())
+                    text_cell(ui, widths[0], file.path.as_str(), palette.text)
                         .on_hover_text(file.path.clone());
-                    text_cell(ui, widths[1], &size);
+                    text_cell(ui, widths[1], &size, palette.text);
                     // 已下载列 hover 显示精确字节数与百分比。
-                    text_cell(ui, widths[2], &progress).on_hover_text(
+                    text_cell(ui, widths[2], &progress, palette.text).on_hover_text(
                         strings::file_downloaded_tooltip(file.downloaded, file.length),
                     );
                     ui.allocate_ui_with_layout(
@@ -938,30 +1390,38 @@ fn show_files_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>) -> Option
     Some(build_priority_action(details, position, priority))
 }
 
-fn piece_cell_color(ratio: f32) -> egui::Color32 {
+fn piece_cell_color(palette: &QbtPalette, ratio: f32) -> egui::Color32 {
     let t = ratio.clamp(0.0, 1.0);
     let mix = |from: u8, to: u8| -> u8 {
         let value = f32::from(from) + (f32::from(to) - f32::from(from)) * t;
         value.round().clamp(0.0, 255.0) as u8
     };
+    let empty = palette.border;
+    let full = palette.accent;
     egui::Color32::from_rgb(
-        mix(PIECE_EMPTY_COLOR.r(), PIECE_FULL_COLOR.r()),
-        mix(PIECE_EMPTY_COLOR.g(), PIECE_FULL_COLOR.g()),
-        mix(PIECE_EMPTY_COLOR.b(), PIECE_FULL_COLOR.b()),
+        mix(empty.r(), full.r()),
+        mix(empty.g(), full.g()),
+        mix(empty.b(), full.b()),
     )
 }
 
 /// 分片图例中的一个色块 + 文案。
-fn legend_swatch(ui: &mut egui::Ui, color: egui::Color32, label: &str) {
+fn legend_swatch(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    label: &str,
+    palette: &QbtPalette,
+) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 1.0, color);
-    ui.label(label);
+    ui.label(egui::RichText::new(label).color(palette.text));
 }
 
 fn show_pieces_tab(
     ui: &mut egui::Ui,
     details: Option<&TorrentDetails>,
     status: Option<&TorrentStatus>,
+    palette: &QbtPalette,
 ) {
     let pieces = details
         .map(|details| details.pieces_owned.as_slice())
@@ -970,26 +1430,39 @@ fn show_pieces_tab(
         // 空态文案居中，文案与既有常量保持一致。
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             if let Some(status) = status {
-                ui.label(strings::pieces_summary(
-                    status.completed_pieces as usize,
-                    status.total_pieces as usize,
-                ));
+                ui.label(
+                    egui::RichText::new(strings::pieces_summary(
+                        status.completed_pieces as usize,
+                        status.total_pieces as usize,
+                    ))
+                    .color(palette.text),
+                );
             }
-            ui.label(strings::NO_PIECE_MAP);
+            ui.label(egui::RichText::new(strings::NO_PIECE_MAP).color(palette.weak_text));
         });
         return;
     }
     let completed = pieces.iter().filter(|&&is_owned| is_owned).count();
-    ui.label(strings::pieces_summary(completed, pieces.len()));
+    ui.label(egui::RichText::new(strings::pieces_summary(completed, pieces.len())).color(palette.text));
     ui.add_space(4.0);
 
     // 颜色图例：未完成 / 部分完成 / 已完成，与色块配色一致。
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(strings::PIECE_LEGEND_TITLE);
-        legend_swatch(ui, PIECE_EMPTY_COLOR, strings::PIECE_LEGEND_EMPTY);
-        legend_swatch(ui, piece_cell_color(0.5), strings::PIECE_LEGEND_PARTIAL);
-        legend_swatch(ui, PIECE_FULL_COLOR, strings::PIECE_LEGEND_FULL);
+        ui.label(egui::RichText::new(strings::PIECE_LEGEND_TITLE).color(palette.weak_text));
+        legend_swatch(
+            ui,
+            palette.border,
+            strings::PIECE_LEGEND_EMPTY,
+            palette,
+        );
+        legend_swatch(
+            ui,
+            piece_cell_color(palette, 0.5),
+            strings::PIECE_LEGEND_PARTIAL,
+            palette,
+        );
+        legend_swatch(ui, palette.accent, strings::PIECE_LEGEND_FULL, palette);
     });
     ui.add_space(4.0);
 
@@ -1014,6 +1487,8 @@ fn show_pieces_tab(
                 egui::Sense::hover(),
             );
             let painter = ui.painter_at(rect);
+            // 分片网格容器底色。
+            painter.rect_filled(rect, 0.0, palette.base_bg);
             for (index, group) in groups.iter().enumerate() {
                 let column = index % columns;
                 let row = index / columns;
@@ -1023,7 +1498,7 @@ fn show_pieces_tab(
                 );
                 let cell_rect =
                     egui::Rect::from_min_size(min, egui::vec2(PIECE_CELL_SIZE, PIECE_CELL_SIZE));
-                painter.rect_filled(cell_rect, 1.0, piece_cell_color(group.ratio));
+                painter.rect_filled(cell_rect, 1.0, piece_cell_color(palette, group.ratio));
                 // 每个色块注册独立 hover 区域，提示对应分片序号/区间与完成情况。
                 let cell_response = ui.interact(
                     cell_rect,
@@ -1133,7 +1608,7 @@ mod tests {
         details: Option<&TorrentDetails>,
         status: Option<&TorrentStatus>,
         tab: &mut DetailTab,
-    ) -> (Option<DetailsAction>, Vec<String>, Vec<egui::Color32>) {
+    ) -> (Option<DetailsAction>, Vec<String>, Vec<egui::Color32>, QbtPalette) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -1142,8 +1617,11 @@ mod tests {
             ..Default::default()
         };
         let mut action = None;
+        let mut palette = theme::palette(true);
         let output = ctx.run_ui(input, |ui| {
-            action = show_details_panel(ui, details, status, tab);
+            palette = theme::current(ui);
+            let mut speed_open = false;
+            action = show_details_panel(ui, details, status, tab, &mut speed_open);
         });
         let mut texts = Vec::new();
         let mut fills = Vec::new();
@@ -1152,7 +1630,7 @@ mod tests {
             collect_rect_fills(&clipped.shape, &mut fills);
         }
         output.drop_without_applying_deltas();
-        (action, texts, fills)
+        (action, texts, fills, palette)
     }
 
     fn render_panel(
@@ -1194,11 +1672,13 @@ mod tests {
         }
     }
 
-    /// 单帧渲染结果：动作、文本、文本矩形与平台命令（如剪贴板）。
+    /// 单帧渲染结果：动作、文本、文本矩形、填充色、调色板与平台命令（如剪贴板）。
     struct FrameResult {
         action: Option<DetailsAction>,
         texts: Vec<String>,
         text_rects: Vec<(String, egui::Rect)>,
+        fills: Vec<egui::Color32>,
+        palette: QbtPalette,
         commands: Vec<egui::OutputCommand>,
     }
 
@@ -1219,14 +1699,19 @@ mod tests {
             ..Default::default()
         };
         let mut action = None;
+        let mut palette = theme::palette(true);
         let output = ctx.run_ui(input, |ui| {
-            action = show_details_panel(ui, details, status, tab);
+            palette = theme::current(ui);
+            let mut speed_open = false;
+            action = show_details_panel(ui, details, status, tab, &mut speed_open);
         });
         let mut texts = Vec::new();
         let mut text_rects = Vec::new();
+        let mut fills = Vec::new();
         for clipped in &output.shapes {
             collect_shape_text(&clipped.shape, &mut texts);
             collect_text_rects(&clipped.shape, &mut text_rects);
+            collect_rect_fills(&clipped.shape, &mut fills);
         }
         let commands = output.platform_output.commands.clone();
         output.drop_without_applying_deltas();
@@ -1234,6 +1719,8 @@ mod tests {
             action,
             texts,
             text_rects,
+            fills,
+            palette,
             commands,
         }
     }
@@ -1360,12 +1847,18 @@ mod tests {
         assert_eq!(priorities, vec![FilePriority::Normal, FilePriority::High]);
 
         let DetailsAction::SetFilePriorities { priorities, .. } =
-            build_priority_action(&details, 0, FilePriority::Skip);
+            build_priority_action(&details, 0, FilePriority::Skip)
+        else {
+            panic!("expected SetFilePriorities action");
+        };
         assert_eq!(priorities, vec![FilePriority::Skip, FilePriority::Low]);
 
         // 越界位置不 panic 且保持当前优先级。
         let DetailsAction::SetFilePriorities { priorities, .. } =
-            build_priority_action(&details, 99, FilePriority::High);
+            build_priority_action(&details, 99, FilePriority::High)
+        else {
+            panic!("expected SetFilePriorities action");
+        };
         assert_eq!(priorities, vec![FilePriority::Normal, FilePriority::Low]);
     }
 
@@ -1419,23 +1912,25 @@ mod tests {
         // 每个页签顶部都显示 5 个页签按钮。
         for tab in DetailTab::ALL {
             let mut current = tab;
-            let (action, texts, _) =
+            let (action, texts, _, _) =
                 render_panel_with_text(&ctx, Some(&details), Some(&status), &mut current);
             assert!(action.is_none());
             for label in [
                 strings::DETAILS_TAB_GENERAL,
-                strings::DETAILS_TAB_PEERS,
                 strings::DETAILS_TAB_TRACKERS,
+                strings::DETAILS_TAB_PEERS,
+                strings::DETAILS_TAB_HTTP_SOURCES,
                 strings::DETAILS_TAB_FILES,
-                strings::DETAILS_TAB_PIECES,
             ] {
                 assert_has(&texts, label);
             }
+            assert_has(&texts, strings::DETAILS_SPEED_BUTTON);
         }
 
         // 常规页签：标签与真实值。
         let mut tab = DetailTab::General;
-        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        let (_, texts, _, _) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
             strings::DETAILS_LABEL_NAME,
             "sample",
@@ -1471,24 +1966,36 @@ mod tests {
 
         // Peers 页签：列头、地址、进度与是否值。
         let mut tab = DetailTab::Peers;
-        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        let (_, texts, _, _) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
+            strings::PEERS_COL_COUNTRY,
             strings::PEERS_COL_ADDR,
+            strings::PEERS_COL_PORT,
+            strings::PEERS_COL_CONNECTION,
+            strings::PEERS_COL_FLAGS,
+            strings::PEERS_COL_CLIENT,
             strings::PEERS_COL_PROGRESS,
-            strings::PEERS_COL_SEED,
-            strings::PEERS_COL_CHOKED_BY_PEER,
-            strings::PEERS_COL_CHOKING_PEER,
-            "127.0.0.1:6881",
+            strings::PEERS_COL_DOWN_SPEED,
+            strings::PEERS_COL_UP_SPEED,
+            "127.0.0.1",
+            "6881",
+            strings::PEERS_CONNECTION_PEER,
             "2/4 (50.0%)",
-            strings::NO,
-            strings::YES,
         ] {
             assert_has(&texts, expected);
         }
 
+        // HTTP 源页签：暂无 HTTP 源空态提示。
+        let mut tab = DetailTab::HttpSources;
+        let (_, texts, _, _) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        assert_has(&texts, strings::NO_HTTP_SOURCES);
+
         // Trackers 页签：URL 与 message。
         let mut tab = DetailTab::Trackers;
-        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        let (_, texts, _, _) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
             strings::TRACKER_COL_URL,
             strings::TRACKER_COL_MESSAGE,
@@ -1500,7 +2007,8 @@ mod tests {
 
         // 文件页签：路径、大小、已下载/百分比与优先级文案。
         let mut tab = DetailTab::Files;
-        let (_, texts, _) = render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        let (_, texts, _, _) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
             strings::FILES_COL_PATH,
             strings::FILES_COL_SIZE,
@@ -1518,18 +2026,18 @@ mod tests {
             assert_has(&texts, expected);
         }
 
-        // 分片页签：摘要文本 + 已拥有/未拥有色块均已绘制。
+        // 分片页签：摘要文本 + 已拥有/未拥有色块均已按主题配色绘制。
         let mut tab = DetailTab::Pieces;
-        let (_, texts, fills) =
+        let (_, texts, fills, palette) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         assert_has(&texts, &strings::pieces_summary(3, 4));
         let full_cells = fills
             .iter()
-            .filter(|&&fill| fill == PIECE_FULL_COLOR)
+            .filter(|&&fill| fill == palette.accent)
             .count();
         let empty_cells = fills
             .iter()
-            .filter(|&&fill| fill == PIECE_EMPTY_COLOR)
+            .filter(|&&fill| fill == palette.border)
             .count();
         assert!(full_cells >= 3, "expected >=3 full cells, got {full_cells}");
         assert!(
@@ -1543,7 +2051,7 @@ mod tests {
         let ctx = egui::Context::default();
         for tab in DetailTab::ALL {
             let mut current = tab;
-            let (_, texts, _) = render_panel_with_text(&ctx, None, None, &mut current);
+            let (_, texts, _, _) = render_panel_with_text(&ctx, None, None, &mut current);
             match tab {
                 DetailTab::General => {
                     assert_has(&texts, strings::DETAILS_LABEL_NAME);
@@ -1552,6 +2060,7 @@ mod tests {
                 }
                 DetailTab::Peers => assert_has(&texts, strings::NO_PEERS),
                 DetailTab::Trackers => assert_has(&texts, strings::NO_TRACKERS),
+                DetailTab::HttpSources => assert_has(&texts, strings::NO_HTTP_SOURCES),
                 DetailTab::Files => assert_has(&texts, strings::NO_FILES),
                 DetailTab::Pieces => assert_has(&texts, strings::NO_PIECE_MAP),
             }
@@ -1572,16 +2081,17 @@ mod tests {
         for (tab, expected) in [
             (DetailTab::Peers, strings::NO_PEERS),
             (DetailTab::Trackers, strings::NO_TRACKERS),
+            (DetailTab::HttpSources, strings::NO_HTTP_SOURCES),
             (DetailTab::Files, strings::NO_FILES),
             (DetailTab::Pieces, strings::NO_PIECE_MAP),
         ] {
             let mut current = tab;
-            let (_, texts, _) =
+            let (_, texts, _, _) =
                 render_panel_with_text(&ctx, Some(&magnet), Some(&magnet_status), &mut current);
             assert_has(&texts, expected);
         }
         let mut pieces_tab = DetailTab::Pieces;
-        let (_, texts, _) =
+        let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&magnet), Some(&magnet_status), &mut pieces_tab);
         assert_has(&texts, &strings::pieces_summary(0, 0));
     }
@@ -1622,7 +2132,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let mut tab = DetailTab::Files;
-        let (action, texts, _) =
+        let (action, texts, _, _) =
             render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
         assert!(action.is_none());
         assert_has(&texts, strings::FILES_COL_PRIORITY);
@@ -1631,13 +2141,13 @@ mod tests {
         assert_lacks(&texts, "big/file-1999.bin");
 
         tab = DetailTab::Peers;
-        let (_, texts, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
+        let (_, texts, _, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
         assert_has(&texts, strings::PEERS_COL_ADDR);
-        assert_has(&texts, "10.0.0.0:6881");
-        assert_lacks(&texts, "10.0.1.243:6881");
+        assert_has(&texts, "10.0.0.0");
+        assert_lacks(&texts, "10.0.1.243");
 
         tab = DetailTab::Trackers;
-        let (_, texts, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
+        let (_, texts, _, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
         assert_has(&texts, strings::TRACKER_COL_URL);
         assert_has(&texts, "udp://tracker-000.example:80/announce");
         assert_lacks(&texts, "udp://tracker-299.example:80/announce");
@@ -1669,12 +2179,145 @@ mod tests {
             DetailTab::ALL.map(DetailTab::label),
             [
                 strings::DETAILS_TAB_GENERAL,
-                strings::DETAILS_TAB_PEERS,
                 strings::DETAILS_TAB_TRACKERS,
+                strings::DETAILS_TAB_PEERS,
+                strings::DETAILS_TAB_HTTP_SOURCES,
                 strings::DETAILS_TAB_FILES,
-                strings::DETAILS_TAB_PIECES,
             ]
         );
+    }
+
+    #[test]
+    fn general_tab_shows_seeding_label_for_completed_state() {
+        let ctx = egui::Context::default();
+        let details = sample_details(TorrentId(41));
+        let mut status = sample_status(TorrentId(41));
+        status.state = crate::session::TorrentState::Completed;
+        let mut tab = DetailTab::General;
+        let (_, texts, _, _) =
+            render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
+        assert_has(&texts, strings::STATE_SEEDING);
+        assert_lacks(&texts, strings::STATE_COMPLETED);
+    }
+
+    #[test]
+    fn tab_click_switches_selected_tab() {
+        let ctx = egui::Context::default();
+        let details = sample_details(TorrentId(42));
+        let status = sample_status(TorrentId(42));
+        let mut tab = DetailTab::General;
+
+        // 预热两帧，获取页签文本矩形；点击 Tracker 页签文本中心。
+        let _ = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
+        let warm = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
+        let trackers_rect = find_text_rect(&warm.text_rects, strings::DETAILS_TAB_TRACKERS)
+            .expect("trackers tab label should be laid out");
+        let frame = click_at(
+            &ctx,
+            Some(&details),
+            Some(&status),
+            &mut tab,
+            trackers_rect.center(),
+        );
+        assert_eq!(tab, DetailTab::Trackers);
+        assert!(frame.action.is_none());
+        assert_has(&frame.texts, strings::TRACKER_COL_URL);
+
+        // 再点击节点页签，确认可继续切换。
+        let warm = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
+        let peers_rect = find_text_rect(&warm.text_rects, strings::DETAILS_TAB_PEERS)
+            .expect("peers tab label should be laid out");
+        let _ = click_at(
+            &ctx,
+            Some(&details),
+            Some(&status),
+            &mut tab,
+            peers_rect.center(),
+        );
+        assert_eq!(tab, DetailTab::Peers);
+    }
+
+    #[test]
+    fn tab_bar_paints_selected_background_and_accent_underline_in_both_themes() {
+        for (preference, dark_mode) in [
+            (egui::ThemePreference::Dark, true),
+            (egui::ThemePreference::Light, false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(preference);
+            let palette = theme::palette(dark_mode);
+            let details = sample_details(TorrentId(43));
+            let status = sample_status(TorrentId(43));
+            let mut tab = DetailTab::General;
+            let _ = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
+            let frame = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
+            assert_eq!(frame.palette, palette, "theme {preference:?}");
+            // 页签栏整行底色、选中页签高亮底色与 2px accent 下划线均已绘制。
+            assert!(
+                frame.fills.iter().any(|&fill| fill == palette.details_tab_bg),
+                "missing tab bar background for {preference:?}"
+            );
+            assert!(
+                frame
+                    .fills
+                    .iter()
+                    .any(|&fill| fill == palette.details_tab_selected_bg),
+                "missing selected tab background for {preference:?}"
+            );
+            assert!(
+                frame.fills.iter().any(|&fill| fill == palette.accent),
+                "missing accent underline for {preference:?}"
+            );
+            // 双主题下其余页签渲染均不 panic。
+            for candidate in DetailTab::ALL {
+                let mut current = candidate;
+                let (action, texts, _, _) =
+                    render_panel_with_text(&ctx, Some(&details), Some(&status), &mut current);
+                assert!(action.is_none());
+                assert_has(&texts, strings::DETAILS_TAB_GENERAL);
+            }
+        }
+    }
+
+    #[test]
+    fn list_tabs_paint_header_and_zebra_row_backgrounds() {
+        let ctx = egui::Context::default();
+        let mut details = sample_details(TorrentId(44));
+        details.peers.push(PeerDetails {
+            addr: "127.0.0.1:6882".parse().expect("valid socket addr"),
+            pieces_have: 4,
+            total_pieces: 4,
+            is_seed: true,
+            is_choked: true,
+            am_choking: false,
+            ..Default::default()
+        });
+        details.trackers.push(TrackerDetails {
+            url: "udp://tracker2.example:80/announce".to_owned(),
+            message: String::new(),
+        });
+        let status = sample_status(TorrentId(44));
+        for tab in [DetailTab::Peers, DetailTab::Trackers, DetailTab::Files] {
+            let mut current = tab;
+            let frame = run_frame(&ctx, Some(&details), Some(&status), &mut current, vec![]);
+            let palette = frame.palette;
+            assert!(
+                frame.fills.iter().any(|&fill| fill == palette.header_bg),
+                "missing header background on {tab:?}"
+            );
+            assert!(
+                frame.fills.iter().any(|&fill| fill == palette.border),
+                "missing header border on {tab:?}"
+            );
+            assert!(
+                frame.fills.iter().any(|&fill| fill == palette.base_bg),
+                "missing base row background on {tab:?}"
+            );
+            assert!(
+                frame.fills.iter().any(|&fill| fill == palette.alt_row_bg),
+                "missing alternating row background on {tab:?}"
+            );
+        }
     }
 
     #[test]
@@ -1682,7 +2325,10 @@ mod tests {
         let details = sample_details(TorrentId(11));
         for priority in PRIORITY_OPTIONS {
             let DetailsAction::SetFilePriorities { id, priorities } =
-                build_batch_priority_action(&details, priority);
+                build_batch_priority_action(&details, priority)
+            else {
+                panic!("expected SetFilePriorities action");
+            };
             assert_eq!(id, TorrentId(11));
             assert_eq!(priorities.len(), details.files.len());
             assert!(
@@ -1866,5 +2512,182 @@ mod tests {
         assert!(range.contains("分片 #1–#8"), "range={range}");
         assert!(range.contains("已完成 7/8"), "range={range}");
         assert!(range.contains("87.5%"), "range={range}");
+    }
+
+    #[test]
+    fn speed_button_toggles_speed_strip_and_renders_rates() {
+        let ctx = egui::Context::default();
+        let details = sample_details(TorrentId(51));
+        let status = sample_status(TorrentId(51));
+        let mut tab = DetailTab::General;
+        let mut speed_open = false;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+
+        // 初始关闭：速度面板不渲染。
+        let mut texts = Vec::new();
+        let mut text_rects = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run_ui(input.clone(), |ui| {
+                show_details_panel(ui, Some(&details), Some(&status), &mut tab, &mut speed_open);
+            });
+            texts.clear();
+            text_rects.clear();
+            for clipped in &output.shapes {
+                collect_shape_text(&clipped.shape, &mut texts);
+                collect_text_rects(&clipped.shape, &mut text_rects);
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(!speed_open);
+        assert_has(&texts, strings::DETAILS_SPEED_BUTTON);
+        assert_lacks(&texts, strings::DETAILS_SPEED_TITLE);
+        assert_lacks(&texts, strings::DETAILS_SPEED_EMPTY);
+
+        // 点击“速度”按钮：展开速度面板并显示上下行速率。
+        let speed_rect =
+            find_text_rect(&text_rects, strings::DETAILS_SPEED_BUTTON).expect("speed button rect");
+        let pos = speed_rect.center();
+        let events = [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ];
+        for event in events {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events: event,
+                    ..input.clone()
+                },
+                |ui| {
+                    show_details_panel(
+                        ui,
+                        Some(&details),
+                        Some(&status),
+                        &mut tab,
+                        &mut speed_open,
+                    );
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert!(speed_open, "clicking 速度 should open the speed strip");
+        let output = ctx.run_ui(input.clone(), |ui| {
+            show_details_panel(ui, Some(&details), Some(&status), &mut tab, &mut speed_open);
+        });
+        let mut open_texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut open_texts);
+        }
+        output.drop_without_applying_deltas();
+        assert_has(&open_texts, strings::DETAILS_SPEED_TITLE);
+        let line = format!(
+            "{}: {}    {}: {}",
+            strings::DETAILS_SPEED_DOWNLOAD,
+            format::format_rate(status.download_rate),
+            strings::DETAILS_SPEED_UPLOAD,
+            format::format_rate(status.upload_rate),
+        );
+        assert_has(&open_texts, &line);
+
+        // 再次点击关闭速度面板。
+        for event in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events: event,
+                    ..input.clone()
+                },
+                |ui| {
+                    show_details_panel(
+                        ui,
+                        Some(&details),
+                        Some(&status),
+                        &mut tab,
+                        &mut speed_open,
+                    );
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert!(!speed_open, "second click should close the speed strip");
+
+        // 无速度数据时展开显示空态文案。
+        let mut idle = status.clone();
+        idle.download_rate = 0;
+        idle.upload_rate = 0;
+        idle.downloaded = 0;
+        idle.uploaded = 0;
+        let mut open = true;
+        let output = ctx.run_ui(input, |ui| {
+            show_details_panel(ui, Some(&details), Some(&idle), &mut tab, &mut open);
+        });
+        let mut idle_texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut idle_texts);
+        }
+        output.drop_without_applying_deltas();
+        assert_has(&idle_texts, strings::DETAILS_SPEED_TITLE);
+        assert_has(&idle_texts, strings::DETAILS_SPEED_EMPTY);
+    }
+
+    #[test]
+    fn peer_flags_and_connection_labels_cover_seed_and_transport_variants() {
+        assert_eq!(peer_connection_label(true), strings::PEERS_CONNECTION_SEED);
+        assert_eq!(peer_connection_label(false), strings::PEERS_CONNECTION_PEER);
+
+        let peer = PeerDetails {
+            addr: "10.0.0.1:51413".parse().expect("valid socket addr"),
+            transport: crate::session::Transport::Utp,
+            encrypted: true,
+            source: crate::session::PeerSource::Dht,
+            is_choked: true,
+            am_choking: true,
+            ..Default::default()
+        };
+        let (short, full) = peer_flags(&peer);
+        assert!(short.contains('u'), "short={short}");
+        assert!(short.contains('E'), "short={short}");
+        assert!(short.contains('D'), "short={short}");
+        assert!(short.contains('K'), "short={short}");
+        assert!(short.contains('C'), "short={short}");
+        assert!(full.contains("uTP"), "full={full}");
+
+        let bare = PeerDetails {
+            addr: "10.0.0.2:51413".parse().expect("valid socket addr"),
+            source: crate::session::PeerSource::Tracker,
+            ..Default::default()
+        };
+        let (short, full) = peer_flags(&bare);
+        assert_eq!(short, strings::EMPTY_VALUE);
+        assert!(full.is_empty());
     }
 }

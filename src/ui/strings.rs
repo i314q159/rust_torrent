@@ -29,17 +29,22 @@ pub const TOOLBAR_RECHECK_HINT: &str = "重新校验选中的任务";
 // ---- 过滤侧栏 ----
 pub const FILTERS_TITLE: &str = "筛选";
 pub const FILTER_ALL: &str = "全部";
-pub const FILTER_DOWNLOADING: &str = "下载中";
-pub const FILTER_CHECKING: &str = "校验中";
-pub const FILTER_COMPLETED: &str = "已完成";
-pub const FILTER_PAUSED: &str = "已暂停";
+pub const FILTER_DOWNLOADING: &str = "下载";
+pub const FILTER_CHECKING: &str = "正在检查";
+pub const FILTER_COMPLETED: &str = "完成";
+pub const FILTER_PAUSED: &str = "暂停";
 pub const FILTER_FAILED: &str = "错误";
+pub const FILTER_STOPPED: &str = "已停止";
+pub const FILTER_UPLOAD_PAUSED: &str = "上传已暂停";
+pub const FILTER_DOWNLOAD_PAUSED: &str = "下载已暂停";
+pub const FILTER_MOVING: &str = "正在移动";
 
 // ---- 任务状态名 ----
 pub const STATE_QUEUED: &str = "排队中";
 pub const STATE_DOWNLOADING: &str = "下载中";
 pub const STATE_CHECKING: &str = "校验中";
 pub const STATE_COMPLETED: &str = "已完成";
+pub const STATE_SEEDING: &str = "做种中";
 pub const STATE_PAUSED: &str = "已暂停";
 pub const STATE_FAILED: &str = "错误";
 
@@ -51,10 +56,11 @@ pub const PRIORITY_HIGH: &str = "高";
 
 // ---- 任务表头与空态 ----
 pub const COL_NAME: &str = "名称";
-pub const COL_SIZE: &str = "大小";
+pub const COL_SIZE: &str = "选定大小";
 pub const COL_PROGRESS: &str = "进度";
 pub const COL_STATE: &str = "状态";
-pub const COL_PEERS: &str = "种子/连接";
+pub const COL_SEEDS: &str = "做种数";
+pub const COL_PEERS: &str = "用户";
 pub const COL_DOWN_SPEED: &str = "下载速度";
 pub const COL_UP_SPEED: &str = "上传速度";
 pub const COL_ETA: &str = "剩余时间";
@@ -81,12 +87,14 @@ pub const DISMISS: &str = "关闭";
 pub const TOAST_DISMISS: &str = "×";
 
 // ---- 详情页签（任务 6 使用） ----
-pub const DETAILS_TAB_GENERAL: &str = "常规";
-pub const DETAILS_TAB_PEERS: &str = "节点";
+pub const DETAILS_TAB_GENERAL: &str = "普通";
+pub const DETAILS_TAB_PEERS: &str = "用户";
 pub const DETAILS_TAB_TRACKERS: &str = "Tracker";
-pub const DETAILS_TAB_FILES: &str = "文件";
+pub const DETAILS_TAB_FILES: &str = "内容";
 pub const DETAILS_TAB_PIECES: &str = "分片";
+pub const DETAILS_TAB_HTTP_SOURCES: &str = "HTTP 源";
 pub const NO_PEERS: &str = "暂无已连接节点";
+pub const NO_HTTP_SOURCES: &str = "暂无 HTTP 源";
 pub const NO_TRACKERS: &str = "暂无 Tracker";
 
 // ---- 详情面板：常规页签 ----
@@ -107,8 +115,17 @@ pub const DETAILS_LABEL_SEEDS_PEERS: &str = "种子/连接";
 pub const DETAILS_LABEL_ERROR: &str = "错误信息";
 
 // ---- 详情面板：节点页签 ----
-pub const PEERS_COL_ADDR: &str = "地址";
+pub const PEERS_COL_COUNTRY: &str = "国家/地区";
+pub const PEERS_COL_ADDR: &str = "IP/地址";
+pub const PEERS_COL_PORT: &str = "端口";
+pub const PEERS_COL_CONNECTION: &str = "连接";
+pub const PEERS_COL_FLAGS: &str = "标志";
+pub const PEERS_COL_CLIENT: &str = "客户端";
+pub const PEERS_COL_DOWN_SPEED: &str = "下载速度";
+pub const PEERS_COL_UP_SPEED: &str = "上传速度";
 pub const PEERS_COL_PROGRESS: &str = "进度";
+pub const PEERS_CONNECTION_SEED: &str = "种子";
+pub const PEERS_CONNECTION_PEER: &str = "用户";
 pub const PEERS_COL_SEED: &str = "种子";
 pub const PEERS_COL_CHOKED_BY_PEER: &str = "对方阻塞我";
 pub const PEERS_COL_CHOKING_PEER: &str = "我阻塞对方";
@@ -284,20 +301,23 @@ pub fn filter_count_label(label: &str, count: usize) -> String {
     format!("{label} ({count})")
 }
 
-/// 状态栏整行文本：下载/上传速率、连接数、种子连接数与任务数。
+/// 状态栏整行文本：下载/上传速率、DHT 节点、连接数、种子连接数与任务数。
 pub fn status_bar_line(
     download_rate: &str,
     upload_rate: &str,
+    dht_nodes: usize,
     connected_peers: usize,
     connected_seeds: usize,
     torrent_count: usize,
 ) -> String {
     format!(
-        "{}: {}  {}: {}  {}: {}  {}: {}  {}: {}",
+        "{}: {}  {}: {}  {}: {}  {}: {}  {}: {}  {}: {}",
         STATUS_DOWNLOAD,
         download_rate,
         STATUS_UPLOAD,
         upload_rate,
+        STATUS_DHT_NODES,
+        dht_nodes,
         STATUS_PEERS,
         connected_peers,
         STATUS_SEEDS,
@@ -467,6 +487,11 @@ pub const TRAY_CREATE_FAILED_RECOVERY_HINT: &str =
 pub const DETAILS_PANEL_TITLE: &str = "任务详情";
 pub const DETAILS_PANEL_CLOSE: &str = "关闭";
 pub const DETAILS_PANEL_CLOSE_HINT: &str = "关闭详情面板，保留当前选择；切换选中任务后自动重新展开";
+pub const DETAILS_SPEED_BUTTON: &str = "速度";
+pub const DETAILS_SPEED_TITLE: &str = "传输速度";
+pub const DETAILS_SPEED_DOWNLOAD: &str = "下载速度";
+pub const DETAILS_SPEED_UPLOAD: &str = "上传速度";
+pub const DETAILS_SPEED_EMPTY: &str = "暂无速度数据";
 
 // P1-01 建议 3：工具栏按钮的快捷键提示后缀（与既有按钮说明拼接，不改既有文案）。
 pub const SHORTCUT_HINT_SPACE: &str = "快捷键：Space（开始/暂停）";
@@ -596,3 +621,103 @@ pub fn table_progress_tooltip(percent: f32, downloaded: &str, total: &str) -> St
 /// 失败任务状态列前缀符号（与错误色配合，避免仅靠颜色编码区分失败状态）。
 pub const TABLE_STATE_FAILED_PREFIX: &str = "●";
 
+// ===========================================================================
+// qBittorrent 风格主窗口（菜单栏 / 图标工具栏 / 筛选侧栏 / 搜索筛选行 / 状态栏 / 关于）
+// ===========================================================================
+
+// ---- 菜单栏 ----
+pub const MENU_FILE: &str = "文件(F)";
+pub const MENU_EDIT: &str = "编辑(E)";
+pub const MENU_VIEW: &str = "视图(V)";
+pub const MENU_TOOLS: &str = "工具(T)";
+pub const MENU_HELP: &str = "帮助(H)";
+pub const MENU_FILE_ADD_FILE: &str = "添加 Torrent 文件…";
+pub const MENU_FILE_ADD_LINK: &str = "添加 Torrent 链接…";
+pub const MENU_FILE_EXIT: &str = "退出";
+pub const MENU_EDIT_RESUME: &str = "开始";
+pub const MENU_EDIT_PAUSE: &str = "暂停";
+pub const MENU_EDIT_RECHECK: &str = "重新校验";
+pub const MENU_EDIT_DELETE: &str = "删除";
+pub const MENU_EDIT_SELECT_ALL: &str = "全选";
+pub const MENU_EDIT_SELECT_NONE: &str = "全不选";
+pub const MENU_VIEW_TOOLBAR: &str = "顶部工具栏";
+pub const MENU_VIEW_STATUSBAR: &str = "状态栏";
+pub const MENU_VIEW_FILTERS: &str = "筛选侧边栏";
+pub const MENU_VIEW_SEARCH: &str = "搜索筛选";
+pub const MENU_VIEW_DETAILS: &str = "任务详情";
+pub const MENU_TOOLS_OPTIONS: &str = "选项…";
+pub const MENU_HELP_ABOUT: &str = "关于…";
+
+// ---- 关于对话框 ----
+pub const ABOUT_DIALOG_TITLE: &str = "关于";
+pub const ABOUT_DESCRIPTION: &str = "基于 Rust 与 egui 构建的 BitTorrent 客户端";
+pub const DIALOG_CLOSE: &str = "关闭";
+
+// ---- 图标工具栏 ----
+pub const TOOLBAR_ADD_LINK: &str = "添加 Torrent 链接";
+pub const TOOLBAR_ADD_FILE: &str = "添加 Torrent 文件";
+pub const TOOLBAR_ADD_LINK_HINT: &str = "添加磁力链接或 HTTP(S) Torrent 地址";
+pub const TOOLBAR_ADD_FILE_HINT: &str = "选择本地 .torrent 文件并添加";
+
+// ---- 筛选侧栏（状态/类别/标签/Tracker 分组） ----
+pub const FILTER_SECTION_STATUS: &str = "状态";
+pub const FILTER_SECTION_CATEGORIES: &str = "类别";
+pub const FILTER_SECTION_TAGS: &str = "标签";
+pub const FILTER_SECTION_TRACKERS: &str = "TRACKER";
+pub const FILTER_SEEDING: &str = "做种";
+pub const FILTER_RESUMED: &str = "正运行";
+pub const FILTER_ACTIVE: &str = "活动";
+pub const FILTER_INACTIVE: &str = "空闲";
+pub const FILTER_CATEGORIES_ALL: &str = "全部";
+pub const FILTER_CATEGORIES_UNCATEGORIZED: &str = "未分类";
+pub const FILTER_TAGS_ALL: &str = "全部";
+pub const FILTER_TAGS_UNTAGGED: &str = "无标签";
+pub const FILTER_TRACKERS_ALL: &str = "全部";
+pub const FILTER_TRACKERS_MISSING: &str = "缺少 Tracker";
+pub const FILTER_TRACKERS_ERROR: &str = "Tracker 错误";
+pub const FILTER_TRACKERS_OTHER_ERROR: &str = "其他错误";
+pub const FILTER_TRACKERS_WARNING: &str = "警告";
+
+// ---- 搜索筛选行 ----
+pub const SEARCH_FILTER_HINT: &str = "过滤 Torrent...";
+pub const SEARCH_FILTER_CLEAR: &str = "清空搜索";
+pub const SEARCH_FIELD_LABEL: &str = "过滤依据:";
+pub const SEARCH_FIELD_NAME: &str = "名称";
+pub const SEARCH_FIELD_HASH: &str = "哈希";
+pub const SEARCH_LOCK_HINT: &str = "锁定筛选";
+
+// ---- 状态栏补充 ----
+pub const STATUS_CONNECTED: &str = "已连接";
+pub const STATUS_DISCONNECTED: &str = "未连接";
+pub const STATUS_DHT_NODES: &str = "DHT 节点";
+pub const STATUS_PORT_MAPPINGS: &str = "端口映射";
+
+
+// ---- 主窗口页签（传输 / RSS） ----
+pub const TAB_TRANSFER: &str = "传输";
+pub const TAB_RSS: &str = "RSS";
+pub const RSS_EMPTY: &str = "暂无 RSS 订阅";
+
+// ---- 从 URL 下载对话框 ----
+pub const URL_DIALOG_TITLE: &str = "从 URL 下载";
+pub const URL_DIALOG_LABEL: &str = "添加 torrent 链接";
+pub const URL_DIALOG_HINT: &str = "每一行一个链接（支持 HTTP 链接、磁力链接和哈希值）";
+pub const URL_DIALOG_DOWNLOAD: &str = "下载";
+pub const URL_DIALOG_EMPTY: &str = "请输入至少一个链接";
+pub const URL_DIALOG_INVALID: &str = "无效的链接";
+pub const URL_DIALOG_ADDED: &str = "正在添加链接…";
+
+/// 主窗口页签计数标签，如 `传输 (3)`。
+pub fn tab_count_label(label: &str, count: usize) -> String {
+    format!("{label} ({count})")
+}
+
+/// 状态栏 DHT 节点文本，如 `DHT: 7 节点`。
+pub fn dht_nodes_label(nodes: usize) -> String {
+    format!("DHT: {nodes} 节点")
+}
+
+/// URL 对话框逐行校验失败文案。
+pub fn url_dialog_invalid(line: &str) -> String {
+    format!("{URL_DIALOG_INVALID}: {line}")
+}

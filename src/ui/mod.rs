@@ -5,15 +5,22 @@
 pub mod app;
 pub mod details;
 pub mod dialogs;
+pub mod filter_bar;
 pub mod format;
 pub mod icon;
+mod icons;
 pub mod i18n;
 pub mod instance;
 pub mod integration;
+pub mod menubar;
 pub mod paths;
+pub mod sidebar;
 pub mod state;
+pub mod statusbar;
 pub mod strings;
 pub mod table;
+pub mod theme;
+pub mod toolbar;
 pub mod tray;
 mod window_geometry;
 

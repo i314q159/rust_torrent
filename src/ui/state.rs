@@ -1,4 +1,5 @@
-//! 任务列表纯逻辑：过滤、排序与多选状态（不依赖 egui，可独立单元测试）。
+//! 任务列表纯逻辑：qBittorrent 风格筛选（状态/类别/标签/搜索）、排序与多选状态
+//! （不依赖 egui，可独立单元测试）。
 
 use std::collections::BTreeSet;
 
@@ -7,13 +8,14 @@ use crate::session::{SessionSnapshot, TorrentId, TorrentState, TorrentStatus};
 use super::format;
 use super::strings;
 
-/// 可排序的列。
+/// 可排序的列（与 qBittorrent 默认传输列表列一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortColumn {
     Name,
     Size,
     Progress,
     State,
+    Seeds,
     Peers,
     DownSpeed,
     UpSpeed,
@@ -52,75 +54,214 @@ pub fn next_sort(current: Option<SortSpec>, column: SortColumn) -> SortSpec {
     }
 }
 
-/// 状态过滤项。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilterState {
-    All,
-    Downloading,
-    Checking,
-    Completed,
-    Paused,
-    Failed,
+/// 搜索筛选依据（工具栏“过滤依据”下拉）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SearchField {
+    #[default]
+    Name,
+    Hash,
 }
 
-impl FilterState {
-    /// 侧栏按顺序展示的全部过滤项。
-    pub const ALL: [FilterState; 6] = [
-        FilterState::All,
-        FilterState::Downloading,
-        FilterState::Checking,
-        FilterState::Completed,
-        FilterState::Paused,
-        FilterState::Failed,
-    ];
+impl SearchField {
+    pub const ALL: [SearchField; 2] = [SearchField::Name, SearchField::Hash];
 
-    /// 过滤项中文文案。
     pub fn label(self) -> &'static str {
         match self {
-            FilterState::All => strings::FILTER_ALL,
-            FilterState::Downloading => strings::FILTER_DOWNLOADING,
-            FilterState::Checking => strings::FILTER_CHECKING,
-            FilterState::Completed => strings::FILTER_COMPLETED,
-            FilterState::Paused => strings::FILTER_PAUSED,
-            FilterState::Failed => strings::FILTER_FAILED,
-        }
-    }
-
-    /// 任务是否属于该过滤项；`Downloading` 同时包含 `Queued` 与 `Downloading`。
-    pub fn matches(self, status: &TorrentStatus) -> bool {
-        match self {
-            FilterState::All => true,
-            FilterState::Downloading => matches!(
-                status.state,
-                TorrentState::Queued | TorrentState::Downloading
-            ),
-            FilterState::Checking => status.state == TorrentState::Checking,
-            FilterState::Completed => status.state == TorrentState::Completed,
-            FilterState::Paused => status.state == TorrentState::Paused,
-            FilterState::Failed => status.state == TorrentState::Failed,
+            SearchField::Name => strings::SEARCH_FIELD_NAME,
+            SearchField::Hash => strings::SEARCH_FIELD_HASH,
         }
     }
 }
 
-/// 详情面板页签。
+/// qBittorrent 风格的传输列表状态筛选（左侧栏“状态”分组，共 14 项）。
+///
+/// 与 qBittorrent 的筛选语义对齐：
+/// - `Downloading`：排队/下载中/校验中的运行任务；
+/// - `Seeding`：已完成并处于做种态（`TorrentState::Completed`）；
+/// - `Completed`：进度已达 100%（含已暂停的完成任务）；
+/// - `Resumed`：未暂停的运行任务（排队/下载中/校验中/做种中）；
+/// - `Stopped`：已停止（暂停态）；
+/// - `Active` / `Inactive`：当前是否有上下行流量（速率 > 0 / == 0）；
+/// - `Paused`：已暂停；
+/// - `UploadPaused` / `DownloadPaused`：暂停态中已完成 / 未完成的任务；
+/// - `Checking`：正在校验；
+/// - `Moving`：正在移动（当前会话模型无移动态，始终不匹配）；
+/// - `Errored`：错误状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Downloading,
+    Seeding,
+    Completed,
+    Resumed,
+    Stopped,
+    Active,
+    Inactive,
+    Paused,
+    UploadPaused,
+    DownloadPaused,
+    Checking,
+    Moving,
+    Errored,
+}
+
+impl StatusFilter {
+    /// 侧栏“状态”分组按顺序展示的全部过滤项（与 qBittorrent 中文界面一致）。
+    pub const ALL: [StatusFilter; 14] = [
+        StatusFilter::All,
+        StatusFilter::Downloading,
+        StatusFilter::Seeding,
+        StatusFilter::Completed,
+        StatusFilter::Resumed,
+        StatusFilter::Stopped,
+        StatusFilter::Active,
+        StatusFilter::Inactive,
+        StatusFilter::Paused,
+        StatusFilter::UploadPaused,
+        StatusFilter::DownloadPaused,
+        StatusFilter::Checking,
+        StatusFilter::Moving,
+        StatusFilter::Errored,
+    ];
+
+    /// 过滤项文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusFilter::All => strings::FILTER_ALL,
+            StatusFilter::Downloading => strings::FILTER_DOWNLOADING,
+            StatusFilter::Seeding => strings::FILTER_SEEDING,
+            StatusFilter::Completed => strings::FILTER_COMPLETED,
+            StatusFilter::Resumed => strings::FILTER_RESUMED,
+            StatusFilter::Stopped => strings::FILTER_STOPPED,
+            StatusFilter::Active => strings::FILTER_ACTIVE,
+            StatusFilter::Inactive => strings::FILTER_INACTIVE,
+            StatusFilter::Paused => strings::FILTER_PAUSED,
+            StatusFilter::UploadPaused => strings::FILTER_UPLOAD_PAUSED,
+            StatusFilter::DownloadPaused => strings::FILTER_DOWNLOAD_PAUSED,
+            StatusFilter::Checking => strings::FILTER_CHECKING,
+            StatusFilter::Moving => strings::FILTER_MOVING,
+            StatusFilter::Errored => strings::FILTER_FAILED,
+        }
+    }
+
+    /// 任务是否命中该状态筛选。
+    pub fn matches(self, status: &TorrentStatus) -> bool {
+        match self {
+            StatusFilter::All => true,
+            StatusFilter::Downloading => matches!(
+                status.state,
+                TorrentState::Queued | TorrentState::Downloading | TorrentState::Checking
+            ),
+            StatusFilter::Seeding => status.state == TorrentState::Completed,
+            StatusFilter::Completed => download_complete(status),
+            StatusFilter::Resumed => matches!(
+                status.state,
+                TorrentState::Queued
+                    | TorrentState::Downloading
+                    | TorrentState::Checking
+                    | TorrentState::Completed
+            ),
+            StatusFilter::Stopped => status.state == TorrentState::Paused,
+            StatusFilter::Active => is_active(status),
+            StatusFilter::Inactive => !is_active(status),
+            StatusFilter::Paused => status.state == TorrentState::Paused,
+            StatusFilter::UploadPaused => {
+                status.state == TorrentState::Paused && download_complete(status)
+            }
+            StatusFilter::DownloadPaused => {
+                status.state == TorrentState::Paused && !download_complete(status)
+            }
+            StatusFilter::Checking => status.state == TorrentState::Checking,
+            StatusFilter::Moving => false,
+            StatusFilter::Errored => status.state == TorrentState::Failed,
+        }
+    }
+}
+
+/// 是否已下载完成：状态为 `Completed`，或总长度非 0 且已下载不少于总长度。
+fn download_complete(status: &TorrentStatus) -> bool {
+    status.state == TorrentState::Completed
+        || (status.total_length > 0 && status.downloaded >= status.total_length)
+}
+
+/// 当前是否有传输活动（上下行速率任一大于 0）。
+fn is_active(status: &TorrentStatus) -> bool {
+    status.download_rate > 0 || status.upload_rate > 0
+}
+
+/// 左侧栏“类别”分组筛选项。
+///
+/// 当前会话快照尚未携带类别元数据，所有任务均视为“未分类”，因此两项在可见任务上等价；
+/// 保留该模型以便后续接入任务类别后直接生效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CategoryFilter {
+    #[default]
+    All,
+    Uncategorized,
+}
+
+impl CategoryFilter {
+    pub const ALL: [CategoryFilter; 2] = [CategoryFilter::All, CategoryFilter::Uncategorized];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CategoryFilter::All => strings::FILTER_CATEGORIES_ALL,
+            CategoryFilter::Uncategorized => strings::FILTER_CATEGORIES_UNCATEGORIZED,
+        }
+    }
+
+    /// 当前快照无类别字段：所有任务都视为未分类，两种选择均匹配全部任务。
+    pub fn matches(self, _status: &TorrentStatus) -> bool {
+        true
+    }
+}
+
+/// 左侧栏“标签”分组筛选项（当前快照无标签元数据，语义同 [`CategoryFilter`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TagFilter {
+    #[default]
+    All,
+    Untagged,
+}
+
+impl TagFilter {
+    pub const ALL: [TagFilter; 2] = [TagFilter::All, TagFilter::Untagged];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TagFilter::All => strings::FILTER_TAGS_ALL,
+            TagFilter::Untagged => strings::FILTER_TAGS_UNTAGGED,
+        }
+    }
+
+    /// 当前快照无标签字段：所有任务都视为无标签，两种选择均匹配全部任务。
+    pub fn matches(self, _status: &TorrentStatus) -> bool {
+        true
+    }
+}
+
+/// 详情面板页签（顺序与 qBittorrent 中文界面一致：普通、Tracker、用户、HTTP 源、内容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DetailTab {
     #[default]
     General,
     Peers,
     Trackers,
+    HttpSources,
     Files,
+    /// 分片进度页签（保留为可渲染页签，不在默认页签栏中展示）。
     Pieces,
 }
 
 impl DetailTab {
-    /// 按展示顺序排列的全部页签。
+    /// 按展示顺序排列的全部页签（与 qBittorrent 详情页签顺序一致）。
     pub const ALL: [DetailTab; 5] = [
         DetailTab::General,
-        DetailTab::Peers,
         DetailTab::Trackers,
+        DetailTab::Peers,
+        DetailTab::HttpSources,
         DetailTab::Files,
-        DetailTab::Pieces,
     ];
 
     /// 页签中文文案。
@@ -129,17 +270,63 @@ impl DetailTab {
             DetailTab::General => strings::DETAILS_TAB_GENERAL,
             DetailTab::Peers => strings::DETAILS_TAB_PEERS,
             DetailTab::Trackers => strings::DETAILS_TAB_TRACKERS,
+            DetailTab::HttpSources => strings::DETAILS_TAB_HTTP_SOURCES,
             DetailTab::Files => strings::DETAILS_TAB_FILES,
             DetailTab::Pieces => strings::DETAILS_TAB_PIECES,
         }
     }
 }
 
-/// 过滤并按指定列排序任务快照，返回借用视图。
+/// 传输列表的组合筛选条件：状态 + 类别 + 标签 + 搜索文本。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TorrentFilter {
+    pub status: StatusFilter,
+    pub category: CategoryFilter,
+    pub tag: TagFilter,
+    /// 搜索文本（不区分大小写的子串匹配，空白视为不过滤）。
+    pub query: String,
+    /// 搜索依据：名称（默认）或信息哈希。
+    pub field: SearchField,
+}
+
+impl TorrentFilter {
+    /// 任务是否同时满足全部筛选条件。
+    pub fn matches(&self, status: &TorrentStatus) -> bool {
+        self.status.matches(status)
+            && self.category.matches(status)
+            && self.tag.matches(status)
+            && query_matches(&self.query, self.field, status)
+    }
+
+    /// 是否处于默认筛选（无任何过滤）。
+    pub fn is_default(&self) -> bool {
+        self.status == StatusFilter::All
+            && self.category == CategoryFilter::All
+            && self.tag == TagFilter::All
+            && self.query.trim().is_empty()
+    }
+}
+
+/// 搜索文本匹配：不区分大小写；`Name` 依据匹配任务名称，`Hash` 依据匹配 BitTorrent v2 信息哈希。
+pub fn query_matches(query: &str, field: SearchField, status: &TorrentStatus) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    match field {
+        SearchField::Name => status.name.to_lowercase().contains(&query),
+        SearchField::Hash => status
+            .info_hash_v2
+            .as_deref()
+            .is_some_and(|hash| hash.to_lowercase().contains(&query)),
+    }
+}
+
+/// 按筛选条件过滤并按指定列排序任务快照，返回借用视图。
 /// 无排序时保持 id 升序；排序列值相等时始终以 id 升序打破平局（不随方向反转）。
 pub fn filtered_sorted<'a>(
     snapshot: &'a SessionSnapshot,
-    filter: FilterState,
+    filter: &TorrentFilter,
     sort: Option<SortSpec>,
 ) -> Vec<&'a TorrentStatus> {
     let mut rows: Vec<&TorrentStatus> = snapshot
@@ -171,8 +358,8 @@ fn compare_column(column: SortColumn, a: &TorrentStatus, b: &TorrentStatus) -> s
         SortColumn::State => {
             format::state_label(a.state).cmp(format::state_label(b.state))
         }
-        SortColumn::Peers => (a.connected_seeds, a.connected_peers)
-            .cmp(&(b.connected_seeds, b.connected_peers)),
+        SortColumn::Seeds => a.connected_seeds.cmp(&b.connected_seeds),
+        SortColumn::Peers => a.connected_peers.cmp(&b.connected_peers),
         SortColumn::DownSpeed => a.download_rate.cmp(&b.download_rate),
         SortColumn::UpSpeed => a.upload_rate.cmp(&b.upload_rate),
         SortColumn::Eta => eta_key(a).total_cmp(&eta_key(b)),
@@ -422,50 +609,91 @@ mod tests {
     }
 
     #[test]
-    fn filter_matches_each_state() {
-        let cases = [
-            (TorrentState::Queued, [true, true, false, false, false, false]),
-            (
-                TorrentState::Downloading,
-                [true, true, false, false, false, false],
-            ),
-            (
-                TorrentState::Checking,
-                [true, false, true, false, false, false],
-            ),
-            (
-                TorrentState::Completed,
-                [true, false, false, true, false, false],
-            ),
-            (
-                TorrentState::Paused,
-                [true, false, false, false, true, false],
-            ),
-            (
-                TorrentState::Failed,
-                [true, false, false, false, false, true],
-            ),
+    fn status_filter_matches_each_state() {
+        let mut complete = status(1, TorrentState::Completed, "done");
+        complete.downloaded = complete.total_length;
+        // 顺序：All, Downloading, Seeding, Completed, Resumed, Stopped, Active, Inactive,
+        //       Paused, UploadPaused, DownloadPaused, Checking, Moving, Errored
+        let cases: [(TorrentStatus, [bool; 14]); 6] = [
+            (status(2, TorrentState::Queued, "q"), [true, true, false, false, true, false, false, true, false, false, false, false, false, false]),
+            (status(3, TorrentState::Downloading, "d"), [true, true, false, false, true, false, false, true, false, false, false, false, false, false]),
+            (status(4, TorrentState::Checking, "c"), [true, true, false, false, true, false, false, true, false, false, false, true, false, false]),
+            (complete.clone(), [true, false, true, true, true, false, false, true, false, false, false, false, false, false]),
+            (status(5, TorrentState::Paused, "p"), [true, false, false, false, false, true, false, true, true, false, true, false, false, false]),
+            (status(6, TorrentState::Failed, "f"), [true, false, false, false, false, false, false, true, false, false, false, false, false, true]),
         ];
-        for (state, expected) in cases {
-            let item = status(1, state, "x");
-            for (index, filter) in FilterState::ALL.iter().enumerate() {
+        for (item, expected) in cases {
+            for (index, filter) in StatusFilter::ALL.iter().enumerate() {
                 assert_eq!(
                     filter.matches(&item),
                     expected[index],
-                    "state={state:?} filter={filter:?}"
+                    "state={:?} filter={filter:?}",
+                    item.state
                 );
             }
         }
+        // 已暂停但下载进度已满：同时命中 Completed 与 UploadPaused，不命中 Seeding/DownloadPaused。
+        let mut paused_done = status(7, TorrentState::Paused, "paused-done");
+        paused_done.total_length = 100;
+        paused_done.downloaded = 100;
+        assert!(StatusFilter::Completed.matches(&paused_done));
+        assert!(StatusFilter::UploadPaused.matches(&paused_done));
+        assert!(!StatusFilter::DownloadPaused.matches(&paused_done));
+        assert!(!StatusFilter::Seeding.matches(&paused_done));
+        // 未完成的暂停任务命中 DownloadPaused。
+        let paused_partial = status(8, TorrentState::Paused, "paused-partial");
+        assert!(StatusFilter::DownloadPaused.matches(&paused_partial));
+        assert!(!StatusFilter::UploadPaused.matches(&paused_partial));
+    }
+
+    #[test]
+    fn active_inactive_and_stopped_filters_use_rates_and_state() {
+        let mut active = status(1, TorrentState::Downloading, "active");
+        active.download_rate = 10;
+        let mut seeding = status(2, TorrentState::Completed, "seeding");
+        seeding.upload_rate = 5;
+        let idle = status(5, TorrentState::Paused, "idle");
+
+        assert!(StatusFilter::Active.matches(&active));
+        assert!(StatusFilter::Active.matches(&seeding));
+        assert!(!StatusFilter::Active.matches(&idle));
+        assert!(StatusFilter::Inactive.matches(&idle));
+        assert!(StatusFilter::Stopped.matches(&idle));
+        assert!(!StatusFilter::Stopped.matches(&active));
+        // 当前会话模型没有“正在移动”状态：始终不匹配任何任务。
+        assert!(StatusFilter::ALL
+            .iter()
+            .all(|filter| *filter != StatusFilter::Moving || !filter.matches(&active)));
     }
 
     #[test]
     fn filter_labels_come_from_strings() {
-        assert_eq!(FilterState::All.label(), strings::FILTER_ALL);
-        assert_eq!(FilterState::Downloading.label(), strings::FILTER_DOWNLOADING);
-        assert_eq!(FilterState::Checking.label(), strings::FILTER_CHECKING);
-        assert_eq!(FilterState::Completed.label(), strings::FILTER_COMPLETED);
-        assert_eq!(FilterState::Paused.label(), strings::FILTER_PAUSED);
-        assert_eq!(FilterState::Failed.label(), strings::FILTER_FAILED);
+        assert_eq!(StatusFilter::All.label(), strings::FILTER_ALL);
+        assert_eq!(StatusFilter::Downloading.label(), strings::FILTER_DOWNLOADING);
+        assert_eq!(StatusFilter::Seeding.label(), strings::FILTER_SEEDING);
+        assert_eq!(StatusFilter::Completed.label(), strings::FILTER_COMPLETED);
+        assert_eq!(StatusFilter::Resumed.label(), strings::FILTER_RESUMED);
+        assert_eq!(StatusFilter::Stopped.label(), strings::FILTER_STOPPED);
+        assert_eq!(StatusFilter::Paused.label(), strings::FILTER_PAUSED);
+        assert_eq!(StatusFilter::UploadPaused.label(), strings::FILTER_UPLOAD_PAUSED);
+        assert_eq!(
+            StatusFilter::DownloadPaused.label(),
+            strings::FILTER_DOWNLOAD_PAUSED
+        );
+        assert_eq!(StatusFilter::Checking.label(), strings::FILTER_CHECKING);
+        assert_eq!(StatusFilter::Moving.label(), strings::FILTER_MOVING);
+        assert_eq!(StatusFilter::Active.label(), strings::FILTER_ACTIVE);
+        assert_eq!(StatusFilter::Inactive.label(), strings::FILTER_INACTIVE);
+        assert_eq!(StatusFilter::Errored.label(), strings::FILTER_FAILED);
+        assert_eq!(CategoryFilter::All.label(), strings::FILTER_CATEGORIES_ALL);
+        assert_eq!(
+            CategoryFilter::Uncategorized.label(),
+            strings::FILTER_CATEGORIES_UNCATEGORIZED
+        );
+        assert_eq!(TagFilter::All.label(), strings::FILTER_TAGS_ALL);
+        assert_eq!(TagFilter::Untagged.label(), strings::FILTER_TAGS_UNTAGGED);
+        assert_eq!(SearchField::Name.label(), strings::SEARCH_FIELD_NAME);
+        assert_eq!(SearchField::Hash.label(), strings::SEARCH_FIELD_HASH);
     }
 
     #[test]
@@ -478,33 +706,88 @@ mod tests {
         c.total_length = 20;
         let d = status(4, TorrentState::Paused, "d");
         let e = status(5, TorrentState::Failed, "e");
-        let f = status(6, TorrentState::Checking, "f");
-        let snap = snapshot(vec![a, b, c, d, e, f]);
+        let snap = snapshot(vec![a, b, c, d, e]);
 
+        let by = |status: StatusFilter| TorrentFilter {
+            status,
+            ..Default::default()
+        };
         assert_eq!(
-            ids(&filtered_sorted(&snap, FilterState::All, None)),
-            vec![1, 2, 3, 4, 5, 6]
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), None)),
+            vec![1, 2, 3, 4, 5]
         );
         assert_eq!(
-            ids(&filtered_sorted(&snap, FilterState::Downloading, None)),
+            ids(&filtered_sorted(&snap, &by(StatusFilter::Downloading), None)),
             vec![1, 2]
         );
         assert_eq!(
-            ids(&filtered_sorted(&snap, FilterState::Checking, None)),
-            vec![6]
-        );
-        assert_eq!(
-            ids(&filtered_sorted(&snap, FilterState::Completed, None)),
+            ids(&filtered_sorted(&snap, &by(StatusFilter::Seeding), None)),
             vec![3]
         );
         assert_eq!(
-            ids(&filtered_sorted(&snap, FilterState::Paused, None)),
+            ids(&filtered_sorted(&snap, &by(StatusFilter::Paused), None)),
             vec![4]
         );
         assert_eq!(
-            ids(&filtered_sorted(&snap, FilterState::Failed, None)),
+            ids(&filtered_sorted(&snap, &by(StatusFilter::Errored), None)),
             vec![5]
         );
+    }
+
+    #[test]
+    fn query_filters_by_name_and_hash_case_insensitively() {
+        let mut alpha = status(1, TorrentState::Downloading, "Alpha.Movie");
+        alpha.info_hash_v2 = Some("ABCDEF0123456789".to_owned());
+        let beta = status(2, TorrentState::Downloading, "beta-linux");
+        let snap = snapshot(vec![alpha, beta]);
+
+        let with_query = |query: &str| TorrentFilter {
+            query: query.to_owned(),
+            ..Default::default()
+        };
+        let with_hash_query = |query: &str| TorrentFilter {
+            query: query.to_owned(),
+            field: SearchField::Hash,
+            ..Default::default()
+        };
+        // 默认按名称过滤：名称匹配、大小写不敏感；哈希不参与名称过滤。
+        assert_eq!(ids(&filtered_sorted(&snap, &with_query("alpha"), None)), vec![1]);
+        assert_eq!(ids(&filtered_sorted(&snap, &with_query("LINUX"), None)), vec![2]);
+        assert!(filtered_sorted(&snap, &with_query("abcdef01"), None).is_empty());
+        assert_eq!(ids(&filtered_sorted(&snap, &with_query("  "), None)), vec![1, 2]);
+        assert!(filtered_sorted(&snap, &with_query("nomatch"), None).is_empty());
+        // 按哈希过滤：仅匹配 info_hash_v2，名称不参与。
+        assert_eq!(ids(&filtered_sorted(&snap, &with_hash_query("abcdef01"), None)), vec![1]);
+        assert!(filtered_sorted(&snap, &with_hash_query("alpha"), None).is_empty());
+        assert_eq!(ids(&filtered_sorted(&snap, &with_hash_query("  "), None)), vec![1, 2]);
+
+        // 组合筛选：状态 + 查询取交集。
+        let combined = TorrentFilter {
+            status: StatusFilter::Downloading,
+            query: "beta".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(ids(&filtered_sorted(&snap, &combined, None)), vec![2]);
+        assert!(!combined.is_default());
+        assert!(TorrentFilter::default().is_default());
+    }
+
+    #[test]
+    fn category_and_tag_filters_keep_all_rows_for_current_snapshot() {
+        let snap = snapshot(vec![
+            status(1, TorrentState::Downloading, "a"),
+            status(2, TorrentState::Completed, "b"),
+        ]);
+        for category in CategoryFilter::ALL {
+            for tag in TagFilter::ALL {
+                let filter = TorrentFilter {
+                    category,
+                    tag,
+                    ..Default::default()
+                };
+                assert_eq!(ids(&filtered_sorted(&snap, &filter, None)), vec![1, 2]);
+            }
+        }
     }
 
     #[test]
@@ -518,12 +801,18 @@ mod tests {
             column: SortColumn::Name,
             direction: SortDirection::Ascending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, asc)), vec![2, 1, 3]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), asc)),
+            vec![2, 1, 3]
+        );
         let desc = Some(SortSpec {
             column: SortColumn::Name,
             direction: SortDirection::Descending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, desc)), vec![3, 1, 2]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), desc)),
+            vec![3, 1, 2]
+        );
     }
 
     #[test]
@@ -549,19 +838,28 @@ mod tests {
             column: SortColumn::Size,
             direction: SortDirection::Ascending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, size_asc)), vec![1, 2, 3]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), size_asc)),
+            vec![1, 2, 3]
+        );
 
         let speed_desc = Some(SortSpec {
             column: SortColumn::DownSpeed,
             direction: SortDirection::Descending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, speed_desc)), vec![1, 3, 2]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), speed_desc)),
+            vec![1, 3, 2]
+        );
 
         let progress_asc = Some(SortSpec {
             column: SortColumn::Progress,
             direction: SortDirection::Ascending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, progress_asc)), vec![3, 2, 1]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), progress_asc)),
+            vec![3, 2, 1]
+        );
     }
 
     #[test]
@@ -577,7 +875,7 @@ mod tests {
                 direction,
             });
             assert_eq!(
-                ids(&filtered_sorted(&snap, FilterState::All, spec)),
+                ids(&filtered_sorted(&snap, &TorrentFilter::default(), spec)),
                 vec![2, 5, 9]
             );
         }
@@ -603,16 +901,22 @@ mod tests {
             column: SortColumn::Eta,
             direction: SortDirection::Ascending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, asc)), vec![3, 2, 1]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), asc)),
+            vec![3, 2, 1]
+        );
         let desc = Some(SortSpec {
             column: SortColumn::Eta,
             direction: SortDirection::Descending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, desc)), vec![1, 2, 3]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), desc)),
+            vec![1, 2, 3]
+        );
     }
 
     #[test]
-    fn sort_by_ratio_and_peers() {
+    fn sort_by_ratio_seeds_and_peers() {
         let mut inf = status(1, TorrentState::Downloading, "inf");
         inf.uploaded = 10;
         inf.downloaded = 0;
@@ -632,13 +936,28 @@ mod tests {
             column: SortColumn::Ratio,
             direction: SortDirection::Ascending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, ratio_asc)), vec![3, 2, 1]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), ratio_asc)),
+            vec![3, 2, 1]
+        );
+
+        let seeds_asc = Some(SortSpec {
+            column: SortColumn::Seeds,
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), seeds_asc)),
+            vec![1, 3, 2]
+        );
 
         let peers_asc = Some(SortSpec {
             column: SortColumn::Peers,
             direction: SortDirection::Ascending,
         });
-        assert_eq!(ids(&filtered_sorted(&snap, FilterState::All, peers_asc)), vec![1, 3, 2]);
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), peers_asc)),
+            vec![2, 3, 1]
+        );
     }
 
     #[test]

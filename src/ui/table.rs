@@ -11,6 +11,7 @@ use super::state::{
     keyboard_target_index, next_sort,
 };
 use super::strings;
+use super::theme::{self, QbtPalette};
 
 /// 数据行内部高度（不含 cell margin）。
 const ROW_HEIGHT: f32 = 24.0;
@@ -19,20 +20,22 @@ const HEADER_HEIGHT: f32 = 22.0;
 /// 表头排序箭头与标题之间的固定间距（箭头作为独立小部件，不占用标题文本宽度）。
 const HEADER_ARROW_GAP: f32 = 2.0;
 
-// 列宽（内部宽度，不含 cell margin）。配合 `cell_margin(2, 2)`：
-// 固定列合计 502 + 名称列最小 92 + 9 列水平内边距 36 = 630 px，
-// 可完整放入 800 px 最小窗口（侧栏 150 + 中央面板边距 16 后剩 634 px）；
-// 默认 1120 px 窗口下名称列约 416 px。
-const COL_NAME_MIN_WIDTH: f32 = 92.0;
-const COL_SIZE_WIDTH: f32 = 68.0;
-const COL_PROGRESS_WIDTH: f32 = 62.0;
-const COL_STATE_WIDTH: f32 = 48.0;
-const COL_PEERS_WIDTH: f32 = 66.0;
-const COL_DOWN_SPEED_WIDTH: f32 = 70.0;
-const COL_UP_SPEED_WIDTH: f32 = 70.0;
-const COL_ETA_WIDTH: f32 = 70.0;
-const COL_RATIO_WIDTH: f32 = 48.0;
-/// 单元格内边距：水平 4 / 垂直 4（比默认 symmetric(4, 2) 更紧凑，为 9 列腾出空间）。
+// 列宽（内部宽度，不含 cell margin）。按 qBittorrent 默认 10 列顺序：
+// 名称、大小、进度、状态、种子、连接、下载速度、上传速度、剩余时间、分享率。
+// 固定列合计 474 + 名称列最小 84 + 10 列水平内边距 40 = 598 px，
+// 可在最小窗口（800 px，中央列表约 624 px 可用宽度）完整容纳；
+// 624 px 宽时名称列实际约 108 px。
+const COL_NAME_MIN_WIDTH: f32 = 84.0;
+const COL_SIZE_WIDTH: f32 = 52.0;
+const COL_PROGRESS_WIDTH: f32 = 66.0;
+const COL_STATE_WIDTH: f32 = 62.0;
+const COL_SEEDS_WIDTH: f32 = 38.0;
+const COL_PEERS_WIDTH: f32 = 38.0;
+const COL_DOWN_SPEED_WIDTH: f32 = 62.0;
+const COL_UP_SPEED_WIDTH: f32 = 62.0;
+const COL_ETA_WIDTH: f32 = 52.0;
+const COL_RATIO_WIDTH: f32 = 42.0;
+/// 单元格内边距：水平 2 / 垂直 2（紧凑布局，为 10 列腾出空间）。
 const CELL_MARGIN: egui::Margin = egui::Margin::symmetric(2, 2);
 
 /// 表格交互产生的动作；由 `TorrentApp` 转换为会话命令。
@@ -45,16 +48,41 @@ pub enum TableAction {
 }
 
 /// 各列表头文案与对应排序列（顺序与 `columns` 一致）。
-const COLUMNS: [(&str, SortColumn); 9] = [
+const COLUMNS: [(&str, SortColumn); 10] = [
     (strings::COL_NAME, SortColumn::Name),
     (strings::COL_SIZE, SortColumn::Size),
     (strings::COL_PROGRESS, SortColumn::Progress),
     (strings::COL_STATE, SortColumn::State),
+    (strings::COL_SEEDS, SortColumn::Seeds),
     (strings::COL_PEERS, SortColumn::Peers),
     (strings::COL_DOWN_SPEED, SortColumn::DownSpeed),
     (strings::COL_UP_SPEED, SortColumn::UpSpeed),
     (strings::COL_ETA, SortColumn::Eta),
     (strings::COL_RATIO, SortColumn::Ratio),
+];
+
+/// 右键菜单条目顺序（qBittorrent 风格：开始/暂停/重新校验 → 删除 → 复制名称 → 全选）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextMenuEntry {
+    Resume,
+    Pause,
+    Recheck,
+    Separator,
+    Remove,
+    CopyName,
+    SelectAll,
+}
+
+const CONTEXT_MENU_LAYOUT: [ContextMenuEntry; 9] = [
+    ContextMenuEntry::Resume,
+    ContextMenuEntry::Pause,
+    ContextMenuEntry::Recheck,
+    ContextMenuEntry::Separator,
+    ContextMenuEntry::Remove,
+    ContextMenuEntry::Separator,
+    ContextMenuEntry::CopyName,
+    ContextMenuEntry::Separator,
+    ContextMenuEntry::SelectAll,
 ];
 
 /// 渲染任务表格（空结果时显示默认空提示）。
@@ -111,210 +139,284 @@ pub fn show_task_table_with_empty_hint(
     // 表格整体包在独立 scope 中：取得表格矩形用于“点击表格外取消键盘焦点”判定，
     // 同时让表格样式覆盖只作用于本表格，不污染中央面板其余控件。
     let scope_response = ui.scope(|ui| {
+        let palette = theme::current(ui);
         let current_sort = *sort;
 
-        // 表头底色、行悬停/选中填充均显式派生自当前主题，保证浅/深主题下可读且不硬编码颜色。
+        // 表头底色、斑马纹、悬停/选中填充、边框均显式取自当前主题调色板，
+        // 保证浅/深主题下可读且不污染 scope 之外的面板控件。
         let mut table_style = ui.visuals().table;
-        table_style.header_fill = ui.visuals().widgets.noninteractive.bg_fill;
-        table_style.selected_row_fill = Some(ui.visuals().selection.bg_fill);
-        table_style.hovered_row_fill = Some(ui.visuals().table_hovered_row_fill());
+        table_style.striped = true;
+        table_style.stripe_fill = Some(palette.alt_row_bg);
+        table_style.header_fill = palette.header_bg;
+        table_style.hovered_row_fill = Some(palette.hover_bg);
+        table_style.selected_row_fill = Some(palette.accent);
+        table_style.outer_stroke = egui::Stroke::new(1.0, palette.border);
+        table_style.header_stroke = egui::Stroke::new(1.0, palette.border);
+        table_style.row_stroke = egui::Stroke::new(1.0, palette.alt_row_bg);
+        table_style.column_stroke = egui::Stroke::NONE;
         ui.style_mut().visuals.table = table_style;
 
-        let builder = TableBuilder::new(ui)
-            .id_salt("task_table")
-            .striped(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .cell_margin(CELL_MARGIN)
-            .column(Column::remainder().at_least(COL_NAME_MIN_WIDTH).clip(true))
-            .column(Column::exact(COL_SIZE_WIDTH))
-            .column(Column::exact(COL_PROGRESS_WIDTH))
-            .column(Column::exact(COL_STATE_WIDTH))
-            .column(Column::exact(COL_PEERS_WIDTH))
-            .column(Column::exact(COL_DOWN_SPEED_WIDTH))
-            .column(Column::exact(COL_UP_SPEED_WIDTH))
-            .column(Column::exact(COL_ETA_WIDTH))
-            .column(Column::exact(COL_RATIO_WIDTH));
-
-        let table = builder.header(HEADER_HEIGHT, |mut header| {
-            for (title, column) in COLUMNS {
-                let (_, response) = header.col(|ui| {
-                    paint_header_hover(ui);
-                    // 右对齐布局：排序箭头作为固定宽度小部件贴单元格右侧绘制，
-                    // 标题占剩余宽度并截断，避免状态/分享率/种子连接等窄列把箭头裁切。
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if let Some(direction) =
-                                sort_direction_for(current_sort, column)
-                            {
-                                let arrow_response = ui.add(egui::Label::new(
-                                    egui::RichText::new(sort_arrow_glyph(direction)).strong(),
-                                ));
-                                #[cfg(test)]
-                                if capture_rects {
-                                    probe::push_header_arrow(column, arrow_response.rect);
-                                }
-                                // 非测试构建下箭头响应无需读取，显式忽略以避免未使用告警。
-                                #[cfg(not(test))]
-                                let _ = &arrow_response;
-                                ui.add_space(HEADER_ARROW_GAP);
-                            }
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(title).strong())
-                                    .truncate(),
-                            );
-                        },
-                    );
-                });
-                header_rects.push(response.rect);
-                #[cfg(test)]
-                if capture_rects {
-                    probe::push_header(column, response.rect);
-                }
-                if response.clicked() {
-                    header_clicks.push(column);
-                }
-                response.on_hover_text(strings::TABLE_HEADER_SORT_HINT);
-            }
-        });
-
-        table.body(|body| {
-            body.rows(ROW_HEIGHT, rows.len(), |mut row| {
-                let index = row.index();
-                let Some(status) = rows.get(index) else {
-                    return;
-                };
-                row.set_selected(selection.contains(status.id));
-
-                row.col(|ui| {
-                    let name_response = ui.add(
-                        egui::Label::new(status.name.as_str())
-                            .truncate()
-                            .show_tooltip_when_elided(false),
-                    );
-                    if name_is_truncated(&name_response) {
-                        name_response.on_hover_text(status.name.clone());
-                    }
-                });
-                row.col(|ui| {
-                    ui.label(format::format_size(status.total_length));
-                });
-                let (_, progress_response) = row.col(|ui| {
-                    ui.add(
-                        egui::ProgressBar::new(format::progress_fraction(status))
-                            .show_percentage(),
-                    );
-                });
-                let progress_percent = format::progress_fraction(status) * 100.0;
-                progress_response.on_hover_text(strings::table_progress_tooltip(
-                    progress_percent,
-                    &format::format_size(status.downloaded),
-                    &format::format_size(status.total_length),
-                ));
-                let (_, state_response) = row.col(|ui| {
-                    // 失败任务用主题错误色 + 前缀符号，避免仅靠颜色编码；错误详情仍走悬停提示。
-                    let mut state_label = egui::RichText::new(state_cell_text(status.state));
-                    if let Some(color) = state_text_color(status.state, ui.visuals()) {
-                        state_label = state_label.color(color);
-                    }
-                    ui.label(state_label);
-                });
-                if status.state == TorrentState::Failed
-                    && let Some(error) = status.error.as_deref().filter(|error| !error.is_empty())
-                {
-                    state_response.on_hover_text(error.to_owned());
-                }
-                row.col(|ui| {
-                    ui.label(format!(
-                        "{}/{}",
-                        status.connected_seeds, status.connected_peers
-                    ));
-                });
-                row.col(|ui| {
-                    ui.label(rate_text(status.download_rate));
-                });
-                row.col(|ui| {
-                    ui.label(rate_text(status.upload_rate));
-                });
-                row.col(|ui| {
-                    let remaining = status
-                        .selected_length
-                        .saturating_sub(status.selected_downloaded);
-                    ui.label(format::format_eta(remaining, status.download_rate));
-                });
-                row.col(|ui| {
-                    ui.label(format::format_ratio(status.uploaded, status.downloaded));
-                });
-
-                let response = row.response();
-                row_rects.push(response.rect);
-                #[cfg(test)]
-                if capture_rects {
-                    probe::push_row(status.id, response.rect);
-                }
-                if response.double_clicked() {
-                    selection.click(status.id, &visible_order, SelectModifiers::default());
-                } else if response.clicked() {
-                    selection.click(status.id, &visible_order, select_modifiers);
-                }
-                if response.secondary_clicked() {
-                    // 先更新选择集，使本帧弹出的菜单与移除目标反映右键行。
-                    selection.right_click(status.id, &visible_order);
-                }
-                response.context_menu(|ui| {
-                    if ui.button(strings::TABLE_MENU_SELECT_ALL).clicked() {
-                        selection.select_all(&visible_order);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(strings::CTX_RESUME).clicked() {
-                        ui.close();
-                        // 多选时对整个选择集逐个下发 Resume（不新增 TableAction 变体）。
-                        for id in context_menu_targets(selection) {
-                            actions.push(TableAction::Resume(id));
-                        }
-                    }
-                    if ui.button(strings::CTX_PAUSE).clicked() {
-                        ui.close();
-                        // 多选时对整个选择集逐个下发 Pause（不新增 TableAction 变体）。
-                        for id in context_menu_targets(selection) {
-                            actions.push(TableAction::Pause(id));
-                        }
-                    }
-                    if ui.button(strings::CTX_RECHECK).clicked() {
-                        ui.close();
-                        // 多选时对整个选择集逐个下发 Recheck。
-                        for id in context_menu_targets(selection) {
-                            actions.push(TableAction::Recheck(id));
-                        }
-                    }
-                    if ui.button(strings::TABLE_MENU_COPY_NAME).clicked() {
-                        ui.ctx().copy_text(status.name.clone());
-                        ui.close();
-                    }
-                    ui.separator();
-                    let remove_label = remove_menu_label(selection.len());
-                    if ui.button(remove_label).clicked() {
-                        ui.close();
-                        let ids = context_menu_targets(selection);
-                        actions.push(TableAction::Remove(ids));
-                    }
-                });
-            });
-        });
-
-        // 空结果：表头仍在上方可排序，下方居中显示调用方提供的提示文案。
-        if rows.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(16.0);
-                ui.label(empty_hint);
-            });
-            #[cfg(test)]
-            if capture_rects {
-                probe::push_empty_hint(empty_hint.to_owned());
-            }
+        // 表格内正文色 / 选中行文本色（egui_extras 对选中行使用 `selection.stroke.color`
+        // 作为 override_text_color，因此这里同步设置即可让 Label 与 ProgressBar 文本统一）。
+        // 同时禁用 Label 文本选择交互，避免单元格文字吞掉表头/整行点击。
+        {
+            let visuals = ui.visuals_mut();
+            visuals.override_text_color = Some(palette.text);
+            visuals.extreme_bg_color = palette.base_bg;
+            visuals.selection.bg_fill = palette.accent;
+            visuals.selection.stroke = egui::Stroke::new(1.0, palette.accent_text);
+            visuals.error_fg_color = palette.error;
         }
+        ui.style_mut().interaction.selectable_labels = false;
+
+        // 列表底色铺满当前可用面板区域，避免任务较少时下方露出面板灰底。
+        let list_bg_rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(list_bg_rect, 0.0, palette.base_bg);
+
+        // 表格主体再包一层无内边距 base_bg Frame，确保偶数行（无斑马纹）也显示列表底色。
+        egui::Frame::new().fill(palette.base_bg).show(ui, |ui| {
+            let builder = TableBuilder::new(ui)
+                .id_salt("task_table")
+                .striped(true)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .cell_margin(CELL_MARGIN)
+                .column(Column::remainder().at_least(COL_NAME_MIN_WIDTH).clip(true))
+                .column(Column::exact(COL_SIZE_WIDTH))
+                .column(Column::exact(COL_PROGRESS_WIDTH))
+                .column(Column::exact(COL_STATE_WIDTH))
+                .column(Column::exact(COL_SEEDS_WIDTH))
+                .column(Column::exact(COL_PEERS_WIDTH))
+                .column(Column::exact(COL_DOWN_SPEED_WIDTH))
+                .column(Column::exact(COL_UP_SPEED_WIDTH))
+                .column(Column::exact(COL_ETA_WIDTH))
+                .column(Column::exact(COL_RATIO_WIDTH));
+
+            let table = builder.header(HEADER_HEIGHT, |mut header| {
+                for (title, column) in COLUMNS {
+                    let (_, response) = header.col(|ui| {
+                        paint_header_hover(ui);
+                        // 右对齐布局：排序箭头作为固定宽度小部件贴单元格右侧绘制，
+                        // 标题占剩余宽度并截断，避免种子/连接/分享率等窄列把箭头裁切。
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if let Some(direction) =
+                                    sort_direction_for(current_sort, column)
+                                {
+                                    let arrow_response = ui.add(egui::Label::new(
+                                        egui::RichText::new(sort_arrow_glyph(direction))
+                                            .strong()
+                                            .color(palette.text),
+                                    ));
+                                    #[cfg(test)]
+                                    if capture_rects {
+                                        probe::push_header_arrow(column, arrow_response.rect);
+                                    }
+                                    // 非测试构建下箭头响应无需读取，显式忽略以避免未使用告警。
+                                    #[cfg(not(test))]
+                                    let _ = &arrow_response;
+                                    ui.add_space(HEADER_ARROW_GAP);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(title)
+                                            .strong()
+                                            .color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    });
+                    header_rects.push(response.rect);
+                    #[cfg(test)]
+                    if capture_rects {
+                        probe::push_header(column, response.rect);
+                    }
+                    if response.clicked() {
+                        header_clicks.push(column);
+                    }
+                    response.on_hover_text(strings::TABLE_HEADER_SORT_HINT);
+                }
+            });
+
+            table.body(|body| {
+                body.rows(ROW_HEIGHT, rows.len(), |mut row| {
+                    let index = row.index();
+                    let Some(status) = rows.get(index) else {
+                        return;
+                    };
+                    let selected = selection.contains(status.id);
+                    row.set_selected(selected);
+
+                    row.col(|ui| {
+                        let name_response = ui.add(
+                            egui::Label::new(status.name.as_str())
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                        );
+                        if name_is_truncated(&name_response) {
+                            name_response.on_hover_text(status.name.clone());
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(format::format_size(status.selected_length));
+                    });
+                    let progress = format::progress_fraction(status);
+                    let (_, progress_response) = row.col(|ui| {
+                        // 进度条轨道用列表底色；选中行文字为 accent_text，
+                        // 轨道/填充改用同色系深浅蓝，保证白字在进度条上仍清晰可读。
+                        ui.visuals_mut().extreme_bg_color = if selected {
+                            palette.accent.gamma_multiply(0.55)
+                        } else {
+                            palette.base_bg
+                        };
+                        let fill = if selected {
+                            palette.accent.gamma_multiply(0.85)
+                        } else {
+                            palette.accent
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(progress)
+                                .show_percentage()
+                                .fill(fill)
+                                .desired_height(14.0),
+                        );
+                    });
+                    let progress_percent = progress * 100.0;
+                    progress_response.on_hover_text(strings::table_progress_tooltip(
+                        progress_percent,
+                        &format::format_size(status.downloaded),
+                        &format::format_size(status.total_length),
+                    ));
+                    let (_, state_response) = row.col(|ui| {
+                        // 失败任务用主题错误色 + 前缀符号，避免仅靠颜色编码；错误详情仍走悬停提示。
+                        // 选中行由选中文本色统一覆盖，保持 accent 底上的可读性。
+                        let mut state_label = egui::RichText::new(state_cell_text(status.state));
+                        if !selected
+                            && let Some(color) = state_text_color(status.state, &palette)
+                        {
+                            state_label = state_label.color(color);
+                        }
+                        ui.label(state_label);
+                    });
+                    if status.state == TorrentState::Failed
+                        && let Some(error) =
+                            status.error.as_deref().filter(|error| !error.is_empty())
+                    {
+                        state_response.on_hover_text(error.to_owned());
+                    }
+                    row.col(|ui| {
+                        ui.label(connected_count_text(status.connected_seeds));
+                    });
+                    row.col(|ui| {
+                        ui.label(connected_count_text(status.connected_peers));
+                    });
+                    row.col(|ui| {
+                        ui.label(rate_text(status.download_rate));
+                    });
+                    row.col(|ui| {
+                        ui.label(rate_text(status.upload_rate));
+                    });
+                    row.col(|ui| {
+                        let remaining = status
+                            .selected_length
+                            .saturating_sub(status.selected_downloaded);
+                        ui.label(format::format_eta(remaining, status.download_rate));
+                    });
+                    row.col(|ui| {
+                        ui.label(format::format_ratio(status.uploaded, status.downloaded));
+                    });
+
+                    let response = row.response();
+                    row_rects.push(response.rect);
+                    #[cfg(test)]
+                    if capture_rects {
+                        probe::push_row(status.id, response.rect);
+                    }
+                    if response.double_clicked() {
+                        selection.click(status.id, &visible_order, SelectModifiers::default());
+                    } else if response.clicked() {
+                        selection.click(status.id, &visible_order, select_modifiers);
+                    }
+                    if response.secondary_clicked() {
+                        // 先更新选择集，使本帧弹出的菜单与移除目标反映右键行。
+                        selection.right_click(status.id, &visible_order);
+                    }
+                    response.context_menu(|ui| {
+                        for entry in CONTEXT_MENU_LAYOUT {
+                            match entry {
+                                ContextMenuEntry::Resume => {
+                                    if ui.button(strings::CTX_RESUME).clicked() {
+                                        ui.close();
+                                        // 多选时对整个选择集逐个下发 Resume（不新增 TableAction 变体）。
+                                        actions.extend(context_menu_actions(
+                                            selection,
+                                            TableAction::Resume,
+                                        ));
+                                    }
+                                }
+                                ContextMenuEntry::Pause => {
+                                    if ui.button(strings::CTX_PAUSE).clicked() {
+                                        ui.close();
+                                        // 多选时对整个选择集逐个下发 Pause（不新增 TableAction 变体）。
+                                        actions.extend(context_menu_actions(
+                                            selection,
+                                            TableAction::Pause,
+                                        ));
+                                    }
+                                }
+                                ContextMenuEntry::Recheck => {
+                                    if ui.button(strings::CTX_RECHECK).clicked() {
+                                        ui.close();
+                                        // 多选时对整个选择集逐个下发 Recheck。
+                                        actions.extend(context_menu_actions(
+                                            selection,
+                                            TableAction::Recheck,
+                                        ));
+                                    }
+                                }
+                                ContextMenuEntry::Separator => {
+                                    ui.separator();
+                                }
+                                ContextMenuEntry::Remove => {
+                                    let remove_label = remove_menu_label(selection.len());
+                                    if ui.button(remove_label).clicked() {
+                                        ui.close();
+                                        actions.push(context_menu_remove_action(selection));
+                                    }
+                                }
+                                ContextMenuEntry::CopyName => {
+                                    if ui.button(strings::TABLE_MENU_COPY_NAME).clicked() {
+                                        ui.ctx().copy_text(status.name.clone());
+                                        ui.close();
+                                    }
+                                }
+                                ContextMenuEntry::SelectAll => {
+                                    if ui.button(strings::TABLE_MENU_SELECT_ALL).clicked() {
+                                        selection.select_all(&visible_order);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+            // 空结果：表头仍在上方可排序，下方居中显示调用方提供的提示文案。
+            if rows.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(empty_hint);
+                });
+                #[cfg(test)]
+                if capture_rects {
+                    probe::push_empty_hint(empty_hint.to_owned());
+                }
+            }
+        });
     });
 
     // 依据本帧指针按下位置维护表格键盘焦点，并处理“点击表格空白区域清空选择”。
@@ -378,14 +480,35 @@ fn state_cell_text(state: TorrentState) -> String {
 }
 
 /// 失败状态使用主题错误色，其余状态返回 `None`（沿用默认文本色）。
-fn state_text_color(state: TorrentState, visuals: &egui::Visuals) -> Option<egui::Color32> {
-    (state == TorrentState::Failed).then_some(visuals.error_fg_color)
+fn state_text_color(state: TorrentState, palette: &QbtPalette) -> Option<egui::Color32> {
+    (state == TorrentState::Failed).then_some(palette.error)
+}
+
+/// 种子 / 连接列的数量文本：仅显示当前已连接数量，不编造未知的总数。
+fn connected_count_text(count: usize) -> String {
+    count.to_string()
 }
 
 /// 右键菜单“开始/暂停/删除”作用的目标 id：
 /// 右键未选中行时 `right_click` 已先把选择收敛为该行；多选时返回整个选择集。
 fn context_menu_targets(selection: &SelectionState) -> Vec<TorrentId> {
     selection.iter().copied().collect()
+}
+
+/// 把同一类菜单动作套用到当前右键选区中的全部任务（多选时逐个下发）。
+fn context_menu_actions(
+    selection: &SelectionState,
+    action: fn(TorrentId) -> TableAction,
+) -> Vec<TableAction> {
+    context_menu_targets(selection)
+        .into_iter()
+        .map(action)
+        .collect()
+}
+
+/// 右键菜单“删除”：携带当前整个选区，由确认流程统一处理。
+fn context_menu_remove_action(selection: &SelectionState) -> TableAction {
+    TableAction::Remove(context_menu_targets(selection))
 }
 
 /// 判断一次主键点击是否落在表格空白区域（表格矩形内、且不在任何行/表头响应上）。
@@ -691,7 +814,7 @@ mod tests {
 
     #[test]
     fn failed_state_text_has_prefix_and_error_color() {
-        let visuals = egui::Visuals::default();
+        let palette = theme::palette(false);
         let failed_text = state_cell_text(TorrentState::Failed);
         assert!(
             failed_text.starts_with(strings::TABLE_STATE_FAILED_PREFIX),
@@ -699,22 +822,97 @@ mod tests {
         );
         assert!(failed_text.contains(strings::STATE_FAILED));
         assert_eq!(
-            state_text_color(TorrentState::Failed, &visuals),
-            Some(visuals.error_fg_color)
+            state_text_color(TorrentState::Failed, &palette),
+            Some(palette.error)
         );
 
         let downloading_text = state_cell_text(TorrentState::Downloading);
         assert_eq!(downloading_text, strings::STATE_DOWNLOADING);
         assert_eq!(
-            state_text_color(TorrentState::Downloading, &visuals),
+            state_text_color(TorrentState::Downloading, &palette),
             None
         );
 
         let checking_text = state_cell_text(TorrentState::Checking);
         assert_eq!(checking_text, strings::STATE_CHECKING);
         assert_eq!(
-            state_text_color(TorrentState::Checking, &visuals),
+            state_text_color(TorrentState::Checking, &palette),
             None
+        );
+
+        // Completed 在 qBittorrent 风格下显示为“做种中”。
+        assert_eq!(state_cell_text(TorrentState::Completed), strings::STATE_SEEDING);
+    }
+
+    #[test]
+    fn connected_count_text_renders_plain_numbers() {
+        assert_eq!(connected_count_text(0), "0");
+        assert_eq!(connected_count_text(7), "7");
+        assert_eq!(connected_count_text(13), "13");
+    }
+
+    #[test]
+    fn context_menu_layout_matches_qbittorrent_order() {
+        use ContextMenuEntry::{
+            CopyName, Pause, Recheck, Remove, Resume, SelectAll, Separator,
+        };
+        assert_eq!(
+            CONTEXT_MENU_LAYOUT,
+            [
+                Resume,
+                Pause,
+                Recheck,
+                Separator,
+                Remove,
+                Separator,
+                CopyName,
+                Separator,
+                SelectAll,
+            ]
+        );
+    }
+
+    #[test]
+    fn context_menu_actions_apply_to_whole_multi_selection() {
+        let mut selection = SelectionState::new();
+        let visible = vec![TorrentId(1), TorrentId(2), TorrentId(3)];
+        selection.click(TorrentId(1), &visible, SelectModifiers::default());
+        selection.click(
+            TorrentId(3),
+            &visible,
+            SelectModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            context_menu_actions(&selection, TableAction::Resume),
+            vec![
+                TableAction::Resume(TorrentId(1)),
+                TableAction::Resume(TorrentId(3)),
+            ]
+        );
+        assert_eq!(
+            context_menu_actions(&selection, TableAction::Pause),
+            vec![
+                TableAction::Pause(TorrentId(1)),
+                TableAction::Pause(TorrentId(3)),
+            ]
+        );
+        assert_eq!(
+            context_menu_actions(&selection, TableAction::Recheck),
+            vec![
+                TableAction::Recheck(TorrentId(1)),
+                TableAction::Recheck(TorrentId(3)),
+            ]
+        );
+        assert_eq!(
+            context_menu_targets(&selection),
+            vec![TorrentId(1), TorrentId(3)]
+        );
+        assert_eq!(
+            context_menu_remove_action(&selection),
+            TableAction::Remove(vec![TorrentId(1), TorrentId(3)])
         );
     }
 
@@ -1188,6 +1386,57 @@ mod tests {
         selection.iter().copied().collect()
     }
 
+    fn collect_text_shapes(
+        shape: &egui::epaint::Shape,
+        out: &mut Vec<(String, egui::Rect, egui::Color32)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                out.push((
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect(),
+                    text.fallback_color,
+                ));
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_shapes(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn output_text_shapes(
+        output: &egui::FullOutput,
+    ) -> Vec<(String, egui::Rect, egui::Color32)> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_shapes(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 渲染一帧并返回该帧绘制出的文字形状（文本、矩形、实际/回退颜色）。
+    fn render_frame_texts(
+        ctx: &egui::Context,
+        rows: &[TorrentStatus],
+        selection: &mut SelectionState,
+        sort: &mut Option<SortSpec>,
+        screen: egui::Rect,
+    ) -> Vec<(String, egui::Rect, egui::Color32)> {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            let _ = show_task_table(ui, rows, selection, sort);
+        });
+        let texts = output_text_shapes(&output);
+        output.drop_without_applying_deltas();
+        texts
+    }
+
     #[test]
     fn keyboard_navigation_moves_extends_jumps_and_selects_all() {
         let rows = vec![row(1, "alpha"), row(2, "beta"), row(3, "gamma")];
@@ -1524,15 +1773,16 @@ mod tests {
             hint,
         );
         let rects = probe::take().expect("rects");
-        // 空表仍渲染全部 9 个表头（两帧预热，每帧 9 条；取最后一帧校验有效矩形）。
-        assert_eq!(rects.headers.len(), 18);
-        let last_frame_headers: Vec<_> = rects.headers.iter().rev().take(9).collect();
-        assert_eq!(last_frame_headers.len(), 9);
+        // 空表仍渲染全部 10 个表头（两帧预热，每帧 10 条；取最后一帧校验有效矩形）。
+        assert_eq!(rects.headers.len(), 20);
+        let last_frame_headers: Vec<_> = rects.headers.iter().rev().take(10).collect();
+        assert_eq!(last_frame_headers.len(), 10);
         for column in [
             SortColumn::Name,
             SortColumn::Size,
             SortColumn::Progress,
             SortColumn::State,
+            SortColumn::Seeds,
             SortColumn::Peers,
             SortColumn::DownSpeed,
             SortColumn::UpSpeed,
@@ -1690,11 +1940,18 @@ mod tests {
     #[test]
     fn sort_arrow_stays_inside_narrow_header_cells() {
         let rows = vec![row(1, "alpha"), row(2, "beta")];
-        // 状态 48px、分享率 48px、种子/连接 66px 是最窄的三列，箭头必须落在表头单元格内。
+        // 10 列中最窄的种子/连接 38px、分享率 42px、大小/剩余时间 52px 等均需将箭头落在表头内。
         for column in [
+            SortColumn::Name,
+            SortColumn::Size,
+            SortColumn::Progress,
             SortColumn::State,
-            SortColumn::Ratio,
+            SortColumn::Seeds,
             SortColumn::Peers,
+            SortColumn::DownSpeed,
+            SortColumn::UpSpeed,
+            SortColumn::Eta,
+            SortColumn::Ratio,
         ] {
             let ctx = egui::Context::default();
             let mut selection = SelectionState::new();
@@ -1733,6 +1990,163 @@ mod tests {
                 arrow.center().y >= header.top() - 0.5
                     && arrow.center().y <= header.bottom() + 0.5,
                 "arrow vertically outside header {column:?}: {arrow:?} vs {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_624px_renders_all_ten_headers_in_order_without_overlap() {
+        let rows = vec![row(1, "alpha"), row(2, "beta")];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(624.0, 480.0));
+        let ctx = egui::Context::default();
+        let mut selection = SelectionState::new();
+        let mut sort = None;
+
+        probe::start();
+        let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+        let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+        let rects = probe::take().expect("rects");
+        let table_rect = rects.table_rect.expect("table rect");
+        assert!(
+            table_rect.right() <= screen.right() + 0.5,
+            "table rect must stay inside 624px screen: {table_rect:?}"
+        );
+        assert!(
+            table_rect.width() <= 624.0 + 0.5,
+            "table width should fit 624px: {table_rect:?}"
+        );
+        assert!(
+            rects.headers.len() >= COLUMNS.len() * 2,
+            "two warm-up frames should capture all headers"
+        );
+        let headers: Vec<(SortColumn, egui::Rect)> =
+            rects.headers[rects.headers.len() - COLUMNS.len()..].to_vec();
+        assert_eq!(headers.len(), 10);
+
+        for (index, (title, column)) in COLUMNS.iter().enumerate() {
+            let (actual_column, rect) = headers[index];
+            assert_eq!(
+                *column, actual_column,
+                "header order mismatch at column {index} ({title})"
+            );
+            assert!(
+                rect.width() >= 32.0,
+                "header {title} should be at least 32px wide: {rect:?}"
+            );
+            assert!(
+                rect.left() >= table_rect.left() - 0.5,
+                "header {title} starts left of table: {rect:?} vs {table_rect:?}"
+            );
+            assert!(
+                rect.right() <= table_rect.right() + 0.5,
+                "header {title} overflows table right edge: {rect:?} vs {table_rect:?}"
+            );
+            assert!(
+                rect.right() <= screen.right() + 0.5,
+                "header {title} overflows 624px screen: {rect:?}"
+            );
+            if let Some((prev_title, _)) = index.checked_sub(1).and_then(|prev| COLUMNS.get(prev)) {
+                let (_, prev_rect) = headers[index - 1];
+                assert!(
+                    prev_rect.right() <= rect.left() + 0.5,
+                    "header {prev_title} overlaps header {title}: {prev_rect:?} vs {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seeds_and_peers_columns_render_separate_connected_counts() {
+        const SEEDS: usize = 7;
+        const PEERS: usize = 13;
+        let mut status = row(1, "seeds-peers");
+        status.connected_seeds = SEEDS;
+        status.connected_peers = PEERS;
+        let rows = vec![status];
+        let ctx = egui::Context::default();
+        let mut selection = SelectionState::new();
+        let mut sort = None;
+        let screen = screen_rect();
+
+        probe::start();
+        let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+        let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+        let rects = probe::take().expect("rects");
+        let header_rect = |column: SortColumn| {
+            rects
+                .headers
+                .iter()
+                .rev()
+                .find(|(candidate, _)| *candidate == column)
+                .map(|(_, rect)| *rect)
+                .expect("header rect")
+        };
+        let seeds_header = header_rect(SortColumn::Seeds);
+        let peers_header = header_rect(SortColumn::Peers);
+
+        let texts = render_frame_texts(&ctx, &rows, &mut selection, &mut sort, screen);
+        let text_in_column = |value: &str, header: egui::Rect| {
+            texts.iter().any(|(text, rect, _)| {
+                text == value
+                    && rect.center().x >= header.left() - 0.5
+                    && rect.center().x <= header.right() + 0.5
+            })
+        };
+        assert!(
+            text_in_column(&SEEDS.to_string(), seeds_header),
+            "seeds column should render connected_seeds={SEEDS}; headers: {seeds_header:?}, texts: {texts:?}"
+        );
+        assert!(
+            text_in_column(&PEERS.to_string(), peers_header),
+            "peers column should render connected_peers={PEERS}; headers: {peers_header:?}, texts: {texts:?}"
+        );
+        assert!(!text_in_column(&SEEDS.to_string(), peers_header));
+        assert!(!text_in_column(&PEERS.to_string(), seeds_header));
+    }
+
+    #[test]
+    fn selected_row_labels_and_progress_text_use_accent_text() {
+        let rows = vec![row(1, "alpha"), row(2, "beta")];
+        let visible: Vec<TorrentId> = rows.iter().map(|status| status.id).collect();
+        for dark_mode in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark_mode {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let mut selection = SelectionState::new();
+            selection.click(TorrentId(1), &visible, SelectModifiers::default());
+            let mut sort = None;
+            let screen = screen_rect();
+
+            probe::start();
+            let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+            let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+            let rects = probe::take().expect("rects");
+            let row1 = row_rect_from(&rects.rows, 1);
+            let palette = theme::palette(dark_mode);
+            let texts = render_frame_texts(&ctx, &rows, &mut selection, &mut sort, screen);
+            let text_in_row = |value: &str| {
+                texts.iter().find(|(text, rect, _)| {
+                    text == value
+                        && rect.center().y >= row1.top() - 0.5
+                        && rect.center().y <= row1.bottom() + 0.5
+                })
+            };
+            let (_, _, name_color) = text_in_row("alpha").unwrap_or_else(|| {
+                panic!("selected row name label missing (dark_mode={dark_mode})")
+            });
+            assert_eq!(
+                *name_color, palette.accent_text,
+                "selected row Label should use accent_text (dark_mode={dark_mode})"
+            );
+            let (_, _, progress_color) = text_in_row("50%").unwrap_or_else(|| {
+                panic!("selected row progress text missing (dark_mode={dark_mode})")
+            });
+            assert_eq!(
+                *progress_color, palette.accent_text,
+                "selected row ProgressBar text should use accent_text (dark_mode={dark_mode})"
             );
         }
     }

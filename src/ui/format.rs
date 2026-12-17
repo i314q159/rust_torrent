@@ -77,13 +77,13 @@ pub fn progress_fraction(status: &TorrentStatus) -> f32 {
     (status.selected_downloaded as f64 / status.selected_length as f64).clamp(0.0, 1.0) as f32
 }
 
-/// 任务状态的中文文案。
+/// 任务状态的中文文案（`Completed` 沿用 qBittorrent 的“做种中”语义）。
 pub fn state_label(state: TorrentState) -> &'static str {
     match state {
         TorrentState::Queued => strings::STATE_QUEUED,
         TorrentState::Downloading => strings::STATE_DOWNLOADING,
         TorrentState::Checking => strings::STATE_CHECKING,
-        TorrentState::Completed => strings::STATE_COMPLETED,
+        TorrentState::Completed => strings::STATE_SEEDING,
         TorrentState::Paused => strings::STATE_PAUSED,
         TorrentState::Failed => strings::STATE_FAILED,
     }
@@ -217,7 +217,7 @@ mod tests {
         );
         assert_eq!(
             state_label(TorrentState::Completed),
-            strings::STATE_COMPLETED
+            strings::STATE_SEEDING
         );
         assert_eq!(state_label(TorrentState::Paused), strings::STATE_PAUSED);
         assert_eq!(state_label(TorrentState::Failed), strings::STATE_FAILED);

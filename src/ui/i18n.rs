@@ -48,7 +48,7 @@
 //! | `app_title` | `tmpl.app_title` | `{app_name}`, `{version}` |
 //! | `download_dir_hint` | `tmpl.download_dir_hint` | `{dir}` |
 //! | `filter_count_label` | `tmpl.filter_count_label` | `{label}`, `{count}` |
-//! | `status_bar_line` | `tmpl.status_bar_line` | `{download_rate}`, `{upload_rate}`, `{connected_peers}`, `{connected_seeds}`, `{torrent_count}` |
+//! | `status_bar_line` | `tmpl.status_bar_line` | `{download_rate}`, `{upload_rate}`, `{dht_nodes}`, `{connected_peers}`, `{connected_seeds}`, `{torrent_count}` |
 //! | `startup_open_error` | `tmpl.startup_open_error` | `{error}` |
 //! | `command_failed` | `tmpl.command_failed` | `{error}` |
 //! | `toast_completed` | `tmpl.toast_completed` | `{name}` |

@@ -20,13 +20,23 @@ use crate::session::{
 use super::details::{DetailsAction, show_details_panel};
 use super::dialogs::{
     AddDialogState, AddPrefill, DeleteConfirmOutcome, DeleteConfirmState, SettingsDialogState,
-    UiNotice, show_add_dialog, show_delete_confirm, show_settings_dialog,
+    UiNotice, UrlDialogState, show_add_dialog, show_delete_confirm, show_settings_dialog,
+    show_url_dialog,
 };
-use super::format;
+use super::icons::{self, Icon};
 use super::instance::{StartupInput, parse_startup_args};
-use super::state::{DetailTab, FilterState, SelectionState, SortSpec, filtered_sorted};
+use super::menubar::{self, MenuAction, ViewToggles};
+use super::sidebar;
+use super::state::{
+    DetailTab, SelectionState, SortSpec, TorrentFilter, filtered_sorted,
+};
+#[cfg(test)]
+use super::state::StatusFilter;
+use super::statusbar::{StatusBarStats, show_status_bar};
 use super::strings;
 use super::table::{TableAction, show_task_table_with_empty_hint};
+use super::theme;
+use super::toolbar::{ToolbarAction, ToolbarSearch, ToolbarState, show_toolbar};
 use super::tray::{self, TrayAction, TrayManager};
 use super::window_geometry::{WindowGeometry, WindowStore};
 
@@ -77,6 +87,32 @@ struct DetailsPending {
     receiver: oneshot::Receiver<Option<TorrentDetails>>,
 }
 
+/// 主窗口顶层页签：传输列表 / RSS 订阅。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MainTab {
+    #[default]
+    Transfer,
+    Rss,
+}
+
+impl MainTab {
+    pub const ALL: [MainTab; 2] = [MainTab::Transfer, MainTab::Rss];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MainTab::Transfer => strings::TAB_TRANSFER,
+            MainTab::Rss => strings::TAB_RSS,
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            MainTab::Transfer => Icon::TabTransfer,
+            MainTab::Rss => Icon::TabRss,
+        }
+    }
+}
+
 /// 桌面端主应用状态。
 pub struct TorrentApp {
     client: SessionClient,
@@ -87,13 +123,25 @@ pub struct TorrentApp {
     /// 启动错误与数据目录加载错误的合并列表（横幅展示）。
     startup_errors: Vec<String>,
     selection: SelectionState,
-    filter: FilterState,
+    filter: TorrentFilter,
     sort: Option<SortSpec>,
+    /// “视图”菜单控制各界面区域显隐（工具栏/状态栏/筛选侧栏/搜索筛选/任务详情）。
+    view_toggles: ViewToggles,
+    /// “关于”对话框是否打开。
+    about_open: bool,
     toasts: VecDeque<Toast>,
     /// 已发出但尚未收到回执的会话命令（pause/resume）。
     pending_ops: Vec<oneshot::Receiver<Result<(), SessionError>>>,
     /// 添加任务对话框状态。
     add_dialog: AddDialogState,
+    /// “从 URL 下载”对话框状态。
+    url_dialog: UrlDialogState,
+    /// 主窗口当前页签（传输 / RSS）。
+    active_tab: MainTab,
+    /// 工具栏搜索框是否锁定（切换筛选条件时保留搜索文本）。
+    search_locked: bool,
+    /// 详情面板“速度”面板是否展开。
+    details_speed_open: bool,
     /// 设置对话框状态。
     settings_dialog: SettingsDialogState,
     /// 删除确认模态框状态（`Some` 时每帧渲染）。
@@ -204,11 +252,17 @@ impl TorrentApp {
             settings,
             startup_errors: errors,
             selection: SelectionState::new(),
-            filter: FilterState::All,
+            filter: TorrentFilter::default(),
             sort: None,
+            view_toggles: ViewToggles::default(),
+            about_open: false,
             toasts: VecDeque::new(),
             pending_ops: Vec::new(),
             add_dialog,
+            url_dialog: UrlDialogState::default(),
+            active_tab: MainTab::Transfer,
+            search_locked: false,
+            details_speed_open: false,
             settings_dialog: SettingsDialogState::default(),
             delete_confirm: None,
             pending_remove: Vec::new(),
@@ -249,6 +303,8 @@ impl TorrentApp {
     /// 每帧渲染入口；由 `eframe::App::ui` 调用，也供无头测试直接驱动。
     pub fn render(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // 应用 qBittorrent 风格配色与紧凑度量（幂等；每帧应用以跟随系统深浅主题切换）。
+        theme::apply(&ctx);
         // 真实 GUI 中 eframe 在同一 pass 先调用 `App::logic`（已执行维护），这里跳过避免重复；
         // 无头测试直接调用 `render` 时维护逻辑仍每次执行。
         if self.maintenance_done_for_ui {
@@ -266,13 +322,25 @@ impl TorrentApp {
         self.expire_toasts();
         ctx.request_repaint_after(REPAINT_INTERVAL);
 
-        self.show_toolbar(ui);
+        // 菜单栏位于最顶部，其后依次为工具栏与错误横幅。
+        self.show_menu_bar(ui);
+        if self.view_toggles.toolbar {
+            self.show_toolbar(ui);
+        }
+        self.show_main_tabs(ui);
         self.show_error_banner(ui);
         // 先加状态栏再加详情面板：bottom 面板按添加顺序由外向内占据底部，
         // 因此状态栏贴底、详情面板位于其正上方。
-        self.show_status_bar(ui);
-        self.show_details(ui);
-        self.show_filter_sidebar(ui);
+        if self.view_toggles.status_bar {
+            self.show_status_bar(ui);
+        }
+        // 详情面板与筛选侧栏只属于“传输”页签；RSS 页签仅显示占位内容。
+        if self.active_tab == MainTab::Transfer {
+            self.show_details(ui);
+            if self.view_toggles.filters {
+                self.show_filter_sidebar(ui);
+            }
+        }
         self.show_central(ui);
         self.show_dialogs(&ctx);
         // 添加对话框关闭后（取消或提交成功）继续打开队列中的下一个启动输入。
@@ -583,7 +651,7 @@ impl TorrentApp {
 
     /// 将选择集裁剪到当前快照中同时存在且匹配当前过滤条件的任务 id。
     fn prune_selection_to_visible(&mut self) {
-        let filter = self.filter;
+        let filter = self.filter.clone();
         let visible: Vec<TorrentId> = self
             .snapshot
             .torrents
@@ -779,7 +847,7 @@ impl TorrentApp {
         }
         // Ctrl+A：全选当前过滤视图下的可见任务。
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
-            let visible: Vec<TorrentId> = filtered_sorted(&self.snapshot, self.filter, self.sort)
+            let visible: Vec<TorrentId> = filtered_sorted(&self.snapshot, &self.filter, self.sort)
                 .into_iter()
                 .map(|status| status.id)
                 .collect();
@@ -818,7 +886,11 @@ impl TorrentApp {
 
     /// 是否有任意模态/非模态对话框处于打开状态。
     fn any_dialog_open(&self) -> bool {
-        self.add_dialog.open || self.settings_dialog.open || self.delete_confirm.is_some()
+        self.add_dialog.open
+            || self.url_dialog.open
+            || self.settings_dialog.open
+            || self.delete_confirm.is_some()
+            || self.about_open
     }
 
     /// Space 切换：选中任务中存在运行态（排队/下载中）则全部暂停，否则全部开始
@@ -860,11 +932,12 @@ impl TorrentApp {
 
     /// 切换过滤条件，并把选择集裁剪到新过滤条件下仍可见的任务，
     /// 防止被过滤隐藏的任务继续通过工具栏/右键动作被操作。
-    fn set_filter(&mut self, filter: FilterState) {
-        if self.filter == filter {
+    #[cfg(test)]
+    fn set_filter(&mut self, filter: StatusFilter) {
+        if self.filter.status == filter {
             return;
         }
-        self.filter = filter;
+        self.filter.status = filter;
         self.prune_selection_to_visible();
     }
 
@@ -884,108 +957,196 @@ impl TorrentApp {
         }
     }
 
-    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                // 悬停时才解析生效下载目录（可能查询系统目录），避免每帧重复查找。
-                ui.strong(strings::app_title()).on_hover_ui(|ui| {
-                    let download_dir = format::effective_download_dir(&self.settings);
-                    ui.label(strings::download_dir_hint(&download_dir.display().to_string()));
-                });
-                ui.separator();
+    /// 渲染顶部菜单栏并派发本帧菜单动作。
+    fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
+        let has_selection = !self.selection.is_empty();
+        let ctx = ui.ctx().clone();
+        if let Some(action) =
+            menubar::show_menu_bar(ui, &mut self.view_toggles, has_selection)
+        {
+            self.handle_menu_action(&ctx, action);
+        }
+    }
+
+    /// 将菜单动作转换为会话命令、对话框开关或视图显隐切换。
+    fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::AddFile => {
+                self.add_dialog.open_new(&self.settings);
+            }
+            MenuAction::AddLink => {
+                self.url_dialog.open_new();
+            }
+            MenuAction::Exit => {
+                self.flush_window_geometry();
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+            MenuAction::Resume => {
                 let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
-                let has_selection = !selected.is_empty();
-                // P2-03：启用态按选中任务的实际状态推导，避免“全已完成时开始无反应、
-                // 暂停向引擎发无意义命令”。
-                let actions = selection_actions(&selected, &self.snapshot);
-                let count_line = if has_selection {
-                    Some(strings::selected_count_hint(selected.len()))
-                } else {
-                    None
-                };
-                let start_hint = toolbar_hint(
-                    strings::TOOLBAR_START_HINT,
-                    count_line.as_deref(),
-                    strings::SHORTCUT_HINT_SPACE,
-                );
-                let pause_hint = toolbar_hint(
-                    strings::TOOLBAR_PAUSE_HINT,
-                    count_line.as_deref(),
-                    strings::SHORTCUT_HINT_SPACE,
-                );
-                let delete_hint = toolbar_hint(
-                    strings::TOOLBAR_DELETE_HINT,
-                    count_line.as_deref(),
-                    strings::SHORTCUT_HINT_DELETE,
-                );
-                // 禁用态下 egui 只显示 on_disabled_hover_text 注册的提示，故两种都挂。
-                let start = ui
-                    .add_enabled(actions.can_resume, egui::Button::new(strings::TOOLBAR_START))
-                    .on_hover_text(start_hint.clone())
-                    .on_disabled_hover_text(start_hint);
-                if start.clicked() {
-                    self.resume_selected(&selected);
-                }
-                let pause = ui
-                    .add_enabled(actions.can_pause, egui::Button::new(strings::TOOLBAR_PAUSE))
-                    .on_hover_text(pause_hint.clone())
-                    .on_disabled_hover_text(pause_hint);
-                if pause.clicked() {
-                    self.pause_selected(&selected);
-                }
-                let recheck_hint = match count_line.as_deref() {
-                    Some(count_line) => {
-                        format!("{}\n{count_line}", strings::TOOLBAR_RECHECK_HINT)
-                    }
-                    None => strings::TOOLBAR_RECHECK_HINT.to_owned(),
-                };
-                let recheck = ui
-                    .add_enabled(
-                        actions.can_recheck,
-                        egui::Button::new(strings::TOOLBAR_RECHECK),
-                    )
-                    .on_hover_text(recheck_hint.clone())
-                    .on_disabled_hover_text(recheck_hint);
-                if recheck.clicked() {
-                    self.recheck_selected(&selected);
-                }
-                ui.separator();
-                let add_hint = format!(
-                    "{}\n{}",
-                    strings::TOOLBAR_ADD_HINT,
-                    strings::SHORTCUT_HINT_ADD
-                );
-                if ui
-                    .button(strings::TOOLBAR_ADD)
-                    .on_hover_text(add_hint)
-                    .clicked()
-                {
-                    self.add_dialog.open_new(&self.settings);
-                }
-                let delete = ui
-                    .add_enabled(has_selection, egui::Button::new(strings::TOOLBAR_DELETE))
-                    .on_hover_text(delete_hint.clone())
-                    .on_disabled_hover_text(delete_hint);
-                if delete.clicked() {
-                    self.record_pending_remove(selected.clone());
-                }
-                let settings_hint = format!(
-                    "{}\n{}",
-                    strings::TOOLBAR_SETTINGS_HINT,
-                    strings::SHORTCUT_HINT_SETTINGS
-                );
-                if ui
-                    .button(strings::TOOLBAR_SETTINGS)
-                    .on_hover_text(settings_hint)
-                    .clicked()
-                {
+                self.resume_selected(&selected);
+            }
+            MenuAction::Pause => {
+                let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
+                self.pause_selected(&selected);
+            }
+            MenuAction::Recheck => {
+                let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
+                self.recheck_selected(&selected);
+            }
+            MenuAction::Delete => {
+                let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
+                self.record_pending_remove(selected);
+            }
+            MenuAction::SelectAll => {
+                let visible: Vec<TorrentId> =
+                    filtered_sorted(&self.snapshot, &self.filter, self.sort)
+                        .into_iter()
+                        .map(|status| status.id)
+                        .collect();
+                self.selection.select_all(&visible);
+            }
+            MenuAction::SelectNone => self.selection.clear(),
+            MenuAction::ToggleToolbar => self.view_toggles.toolbar = !self.view_toggles.toolbar,
+            MenuAction::ToggleStatusBar => {
+                self.view_toggles.status_bar = !self.view_toggles.status_bar;
+            }
+            MenuAction::ToggleFilters => self.view_toggles.filters = !self.view_toggles.filters,
+            MenuAction::ToggleSearch => {
+                self.view_toggles.search_filter = !self.view_toggles.search_filter;
+            }
+            MenuAction::ToggleDetails => self.view_toggles.details = !self.view_toggles.details,
+            MenuAction::Options => {
+                // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
+                self.settings_dialog.reopen(&self.settings);
+            }
+            MenuAction::About => self.about_open = true,
+        }
+    }
+
+    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
+        let selected: Vec<TorrentId> = self.selection.iter().copied().collect();
+        let has_selection = !selected.is_empty();
+        // P2-03：启用态按选中任务的实际状态推导，避免“全已完成时开始无反应、
+        // 暂停向引擎发无意义命令”。
+        let actions = selection_actions(&selected, &self.snapshot);
+        let state = ToolbarState {
+            has_selection,
+            selection_count: selected.len(),
+            can_resume: actions.can_resume,
+            can_pause: actions.can_pause,
+        };
+        let mut search = ToolbarSearch {
+            visible: self.view_toggles.search_filter,
+            query: &mut self.filter.query,
+            field: &mut self.filter.field,
+            locked: &mut self.search_locked,
+        };
+        let output = show_toolbar(ui, state, &mut search);
+        if output.search_changed {
+            self.prune_selection_to_visible();
+        }
+        for action in output.actions {
+            match action {
+                ToolbarAction::AddLink => self.url_dialog.open_new(),
+                ToolbarAction::AddFile => self.add_dialog.open_new(&self.settings),
+                ToolbarAction::Delete => self.record_pending_remove(selected.clone()),
+                ToolbarAction::Resume => self.resume_selected(&selected),
+                ToolbarAction::Pause => self.pause_selected(&selected),
+                ToolbarAction::Settings => {
                     // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
                     self.settings_dialog.reopen(&self.settings);
                 }
+            }
+        }
+    }
+
+    /// 渲染工具栏下方的主窗口页签栏：“传输 (N)”与“RSS (0)”。
+    fn show_main_tabs(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::current(ui);
+        let counts = [
+            (MainTab::Transfer, self.snapshot.torrents.len()),
+            (MainTab::Rss, 0usize),
+        ];
+        let frame = egui::Frame::new()
+            .fill(palette.tab_bar_bg)
+            .inner_margin(egui::Margin::symmetric(6, 3));
+        let panel = egui::Panel::top("main_tabs")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                    for (tab, count) in counts {
+                        let label = strings::tab_count_label(tab.label(), count);
+                        let selected = self.active_tab == tab;
+                        let font_id = egui::TextStyle::Button.resolve(ui.style());
+                        let galley = ui.painter().layout_no_wrap(
+                            label,
+                            font_id,
+                            egui::Color32::PLACEHOLDER,
+                        );
+                        let width = 8.0 + 14.0 + 4.0 + galley.size().x + 10.0;
+                        let height = 24.0;
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(width, height),
+                            egui::Sense::click(),
+                        );
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let fill = if selected {
+                            palette.tab_selected_bg
+                        } else if response.hovered() {
+                            palette.hover_bg
+                        } else {
+                            palette.tab_inactive_bg
+                        };
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius {
+                                nw: 3,
+                                ne: 3,
+                                sw: 0,
+                                se: 0,
+                            },
+                            fill,
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius {
+                                nw: 3,
+                                ne: 3,
+                                sw: 0,
+                                se: 0,
+                            },
+                            egui::Stroke::new(1.0, palette.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + 8.0, rect.center().y - 7.0),
+                            egui::vec2(14.0, 14.0),
+                        );
+                        icons::paint_colored_icon(ui.painter(), icon_rect, tab.icon(), true);
+                        ui.painter().galley(
+                            egui::pos2(
+                                icon_rect.right() + 4.0,
+                                rect.center().y - galley.size().y / 2.0,
+                            ),
+                            galley,
+                            palette.text,
+                        );
+                        if response.clicked() {
+                            self.active_tab = tab;
+                        }
+                    }
+                });
             });
-            ui.add_space(2.0);
-        });
+        let rect = panel.response.rect;
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            egui::Stroke::new(1.0, palette.border),
+        );
     }
 
     fn show_error_banner(&mut self, ui: &mut egui::Ui) {
@@ -1036,26 +1197,33 @@ impl TorrentApp {
             .iter()
             .map(|status| status.connected_seeds)
             .sum();
-        let task_total = self.snapshot.torrents.len();
-        let line = strings::status_bar_line(
-            &format::format_rate(download_total),
-            &format::format_rate(upload_total),
-            peer_total,
-            seed_total,
-            task_total,
-        );
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(line);
-            });
-            ui.add_space(2.0);
-        });
+        let total_downloaded = self
+            .snapshot
+            .torrents
+            .iter()
+            .fold(0u64, |total, status| total.saturating_add(status.downloaded));
+        let total_uploaded = self
+            .snapshot
+            .torrents
+            .iter()
+            .fold(0u64, |total, status| total.saturating_add(status.uploaded));
+        let stats = StatusBarStats {
+            download_rate: download_total,
+            upload_rate: upload_total,
+            total_downloaded,
+            total_uploaded,
+            connected_peers: peer_total,
+            connected_seeds: seed_total,
+            torrent_count: self.snapshot.torrents.len(),
+            dht_nodes: self.snapshot.dht_nodes,
+            dht_status: self.snapshot.dht_status.clone(),
+        };
+        show_status_bar(ui, &stats);
     }
 
     fn show_details(&mut self, ui: &mut egui::Ui) {
-        // 用户手动关闭后整面板不渲染（选择集保留）；焦点变化时由 update_details 复位。
-        if self.details_hidden {
+        // 用户手动关闭或“视图”菜单隐藏后整面板不渲染（选择集保留）；焦点变化时由 update_details 复位。
+        if self.details_hidden || !self.view_toggles.details {
             return;
         }
         let Some(id) = self.details_id else {
@@ -1064,7 +1232,6 @@ impl TorrentApp {
         // 先在独立作用域内借用各字段完成渲染；闭包只捕获分离后的局部借用，
         // 返回的动作在本帧渲染结束后再处理，避免与 self 的可变借用冲突。
         let mut details_height = self.details_height;
-        let mut close_clicked = false;
         let action = {
             let status = self
                 .snapshot
@@ -1073,6 +1240,7 @@ impl TorrentApp {
                 .find(|status| status.id == id);
             let details = self.details.as_ref();
             let tab = &mut self.detail_tab;
+            let speed_open = &mut self.details_speed_open;
             let mut action = None;
             egui::Panel::bottom("details_panel")
                 .resizable(false)
@@ -1102,34 +1270,11 @@ impl TorrentApp {
                         details_height = DETAILS_PANEL_HEIGHT;
                     }
                     handle_response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-                    // 标题行：左侧标题，右侧“关闭”按钮（关闭后底部面板消失、表格区域变大）。
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.strong(strings::DETAILS_PANEL_TITLE);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button(strings::DETAILS_PANEL_CLOSE)
-                                        .on_hover_text(strings::DETAILS_PANEL_CLOSE_HINT)
-                                        .clicked()
-                                    {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
-                        },
-                    );
-                    action = show_details_panel(ui, details, status, tab);
+                    action = show_details_panel(ui, details, status, tab, speed_open);
                 });
             action
         };
         self.details_height = details_height;
-        if close_clicked {
-            self.close_details_panel();
-        }
         if let Some(action) = action {
             self.handle_details_action(action);
         }
@@ -1157,52 +1302,39 @@ impl TorrentApp {
                 let result = self.client.set_file_priorities(id, priorities);
                 self.track_command(result);
             }
+            DetailsAction::ClosePanel => self.close_details_panel(),
         }
     }
 
     fn show_filter_sidebar(&mut self, ui: &mut egui::Ui) {
-        #[cfg(test)]
-        let capture_rects = filter_probe::is_active();
-        egui::Panel::left("filters")
-            .resizable(false)
-            .default_size(150.0)
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.strong(strings::FILTERS_TITLE);
-                ui.separator();
-                for filter in FilterState::ALL {
-                    let count = self
-                        .snapshot
-                        .torrents
-                        .iter()
-                        .filter(|status| filter.matches(status))
-                        .count();
-                    let label = strings::filter_count_label(filter.label(), count);
-                    let response = ui.selectable_label(self.filter == filter, label);
-                    #[cfg(test)]
-                    if capture_rects {
-                        filter_probe::push(filter, response.rect);
-                    }
-                    if response.clicked() {
-                        self.set_filter(filter);
-                    }
-                }
-            });
+        if sidebar::show_filter_sidebar(ui, &self.snapshot, &mut self.filter) {
+            self.prune_selection_to_visible();
+        }
     }
 
     fn show_central(&mut self, ui: &mut egui::Ui) {
-        let rows_owned: Vec<TorrentStatus> = filtered_sorted(&self.snapshot, self.filter, self.sort)
-            .into_iter()
-            .cloned()
-            .collect();
-        // P2-02：区分“任务库为空”与“库里有任务但当前筛选无匹配”两种空态。
-        let empty_hint = if self.snapshot.torrents.is_empty() {
-            strings::EMPTY_TORRENT_LIST
-        } else {
-            strings::EMPTY_FILTERED_TORRENT_LIST
-        };
+        if self.active_tab == MainTab::Rss {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let palette = theme::current(ui);
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(strings::RSS_EMPTY).color(palette.weak_text));
+                });
+            });
+            return;
+        }
         let mut actions = Vec::new();
         egui::CentralPanel::default().show(ui, |ui| {
+            let rows_owned: Vec<TorrentStatus> =
+                filtered_sorted(&self.snapshot, &self.filter, self.sort)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+            // P2-02：区分“任务库为空”与“库里有任务但当前筛选无匹配”两种空态。
+            let empty_hint = if self.snapshot.torrents.is_empty() {
+                strings::EMPTY_TORRENT_LIST
+            } else {
+                strings::EMPTY_FILTERED_TORRENT_LIST
+            };
             actions = show_task_table_with_empty_hint(
                 ui,
                 &rows_owned,
@@ -1219,8 +1351,16 @@ impl TorrentApp {
     /// 渲染添加、设置与删除确认对话框，并把对话框产生的通知转为 toast；
     /// 设置保存生效后更新本地 `settings`（托盘与默认下载目录随后立即使用新值）。
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        menubar::show_about_dialog(ctx, &mut self.about_open);
         let mut notices: Vec<UiNotice> = Vec::new();
         show_add_dialog(ctx, &mut self.add_dialog, &self.client, &mut notices);
+        show_url_dialog(
+            ctx,
+            &mut self.url_dialog,
+            &self.client,
+            &self.settings,
+            &mut notices,
+        );
         if let Some(effective) = show_settings_dialog(
             ctx,
             &mut self.settings_dialog,
@@ -1361,42 +1501,6 @@ fn spawn_wake_tasks(
     });
 }
 
-/// 测试专用几何探针：记录左侧过滤项响应矩形，供无头指针点击测试定位。
-#[cfg(test)]
-pub(crate) mod filter_probe {
-    use std::cell::RefCell;
-
-    use eframe::egui::Rect;
-
-    use crate::ui::state::FilterState;
-
-    thread_local! {
-        static CAPTURE: RefCell<Option<Vec<(FilterState, Rect)>>> = const { RefCell::new(None) };
-    }
-
-    /// 开始捕获（每帧追加记录；读取时取每个过滤项最后一次记录）。
-    pub(crate) fn start() {
-        CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
-    }
-
-    /// 取出并停止捕获。
-    pub(crate) fn take() -> Option<Vec<(FilterState, Rect)>> {
-        CAPTURE.with(|capture| capture.borrow_mut().take())
-    }
-
-    pub(crate) fn is_active() -> bool {
-        CAPTURE.with(|capture| capture.borrow().is_some())
-    }
-
-    pub(crate) fn push(filter: FilterState, rect: Rect) {
-        CAPTURE.with(|capture| {
-            if let Some(entries) = capture.borrow_mut().as_mut() {
-                entries.push((filter, rect));
-            }
-        });
-    }
-}
-
 /// 关闭请求是否应被拦截并隐藏到托盘（退出流程中不拦截；托盘不可用时也不拦截，
 /// 避免窗口隐藏后没有任何恢复入口而“被困”）。
 fn should_hide_on_close(
@@ -1482,16 +1586,6 @@ fn toast_ttl(is_error: bool) -> Duration {
     }
 }
 
-/// 组装工具栏按钮的多行悬停提示：基础说明 + 可选选中数量行 + 快捷键行。
-fn toolbar_hint(base: &str, count_line: Option<&str>, shortcut: &str) -> String {
-    let mut lines = vec![base.to_owned()];
-    if let Some(count_line) = count_line {
-        lines.push(count_line.to_owned());
-    }
-    lines.push(shortcut.to_owned());
-    lines.join("\n")
-}
-
 /// 错误横幅配色：底色由当前主题的警告语义色低透明度派生，文字按深浅主题选择
 /// 高对比色，保证浅色/深色模式下都清晰可读。
 fn banner_colors(visuals: &egui::Visuals) -> (egui::Color32, egui::Color32) {
@@ -1542,7 +1636,7 @@ mod tests {
     use crate::session::{
         FileDetails, FilePriority, PeerDetails, Session, TorrentDetails, TrackerDetails,
     };
-    use crate::ui::state::{SelectModifiers, SortColumn, SortDirection};
+    use crate::ui::state::{SelectModifiers, SortColumn, SortDirection, StatusFilter};
     use crate::ui::table::TableAction;
     use crate::ui::window_geometry::{self, WindowStore};
 
@@ -1802,17 +1896,17 @@ mod tests {
         assert_eq!(app.snapshot.torrents.len(), 2000);
 
         let ctx = egui::Context::default();
-        let scenarios: [(FilterState, Option<SortSpec>); 3] = [
-            (FilterState::All, None),
+        let scenarios: [(StatusFilter, Option<SortSpec>); 3] = [
+            (StatusFilter::All, None),
             (
-                FilterState::Downloading,
+                StatusFilter::Downloading,
                 Some(SortSpec {
                     column: SortColumn::DownSpeed,
                     direction: SortDirection::Descending,
                 }),
             ),
             (
-                FilterState::All,
+                StatusFilter::All,
                 Some(SortSpec {
                     column: SortColumn::Name,
                     direction: SortDirection::Ascending,
@@ -1820,7 +1914,7 @@ mod tests {
             ),
         ];
         for (filter, sort) in scenarios {
-            app.filter = filter;
+            app.filter.status = filter;
             app.sort = sort;
             app.selection.clear();
             app.selection
@@ -1840,7 +1934,7 @@ mod tests {
             assert!(app.selection.contains(TorrentId(1999)));
         }
         // 多选 + shift 区间 + 全选场景。
-        app.set_filter(FilterState::All);
+        app.set_filter(StatusFilter::All);
         app.sort = None;
         app.selection.select_all(&ids);
         assert_eq!(app.selection.len(), 2000);
@@ -2052,7 +2146,7 @@ mod tests {
         let ctx = egui::Context::default();
 
         // 在 800×500 最小窗口下渲染两帧（首帧 Ui::response 的矩形为 NOTHING，第二帧才是真实
-        // 上一帧矩形），读取真实表头/行矩形，确认 9 列全部落在中央面板内。
+        // 上一帧矩形），读取真实表头/行矩形，确认 10 列全部落在中央面板内。
         super::super::table::probe::start();
         run_app_frame(&ctx, &mut app, Vec::new(), 800.0, 500.0);
         run_app_frame(&ctx, &mut app, Vec::new(), 800.0, 500.0);
@@ -2062,13 +2156,14 @@ mod tests {
             SortColumn::Size,
             SortColumn::Progress,
             SortColumn::State,
+            SortColumn::Seeds,
             SortColumn::Peers,
             SortColumn::DownSpeed,
             SortColumn::UpSpeed,
             SortColumn::Eta,
             SortColumn::Ratio,
         ];
-        let sidebar_outer = 150.0;
+        let sidebar_outer = 160.0;
         let central_right_margin = 8.0;
         let mut previous_right = sidebar_outer;
         for column in expected_columns {
@@ -2118,13 +2213,14 @@ mod tests {
         assert_eq!(app.selection.len(), 3);
 
         let ctx = egui::Context::default();
-        filter_probe::start();
+        super::super::sidebar::probe::start();
         run_app_frame(&ctx, &mut app, Vec::new(), 1120.0, 720.0);
-        let labels = filter_probe::take().expect("filter rects should be captured");
+        let labels =
+            super::super::sidebar::probe::take().expect("filter rects should be captured");
         let completed_pos = labels
             .iter()
             .rev()
-            .find(|(filter, _)| *filter == FilterState::Completed)
+            .find(|(filter, _)| *filter == StatusFilter::Completed)
             .map(|(_, rect)| rect.center())
             .expect("completed filter label rect");
 
@@ -2138,7 +2234,7 @@ mod tests {
             720.0,
         );
 
-        assert_eq!(app.filter, FilterState::Completed);
+        assert_eq!(app.filter.status, StatusFilter::Completed);
         let selected: Vec<TorrentId> = app.selection.iter().copied().collect();
         assert_eq!(selected, vec![TorrentId(1)]);
         // 被新过滤条件隐藏的任务已从选择集移除，工具栏/动作无法再作用于它们。
@@ -2168,7 +2264,7 @@ mod tests {
         assert_eq!(app.selection.len(), 4);
 
         // 切到“已暂停”：仅保留 id 3 的选择，锚点（原首行 1）与焦点（原末行 4）均被清理。
-        app.set_filter(FilterState::Paused);
+        app.set_filter(StatusFilter::Paused);
         assert_eq!(
             app.selection.iter().copied().collect::<Vec<_>>(),
             vec![TorrentId(3)]
@@ -2177,16 +2273,16 @@ mod tests {
         assert_eq!(app.selection.focus(), None);
 
         // 切到“错误”：id 3 也不可见，选择集清空。
-        app.set_filter(FilterState::Failed);
+        app.set_filter(StatusFilter::Errored);
         assert!(app.selection.is_empty());
 
         // 再次切回“全部”不会自动恢复之前被裁剪掉的选择。
-        app.set_filter(FilterState::All);
+        app.set_filter(StatusFilter::All);
         assert!(app.selection.is_empty());
 
         // 相同过滤条件重复设置不改变选择集。
         app.selection.select_all(&ids);
-        app.set_filter(FilterState::All);
+        app.set_filter(StatusFilter::All);
         assert_eq!(app.selection.len(), 4);
     }
 
@@ -2198,7 +2294,7 @@ mod tests {
             status(1, TorrentState::Downloading, "moving"),
             status(2, TorrentState::Downloading, "staying"),
         ]);
-        app.set_filter(FilterState::Downloading);
+        app.set_filter(StatusFilter::Downloading);
         let ids = [TorrentId(1), TorrentId(2)];
         app.selection.select_all(&ids);
         assert_eq!(app.selection.len(), 2);
@@ -2232,7 +2328,7 @@ mod tests {
         assert_eq!(app.selection.focus(), None);
 
         // “全部”过滤下保留所有仍存在的任务选择。
-        app.set_filter(FilterState::All);
+        app.set_filter(StatusFilter::All);
         app.selection.select_all(&[TorrentId(1)]);
         app.apply_snapshot(Arc::new(SessionSnapshot {
             torrents: vec![
@@ -3312,7 +3408,7 @@ mod tests {
         assert_eq!(app.selection.len(), 3);
 
         // 过滤到“下载中”后，Ctrl+A 只选当前可见任务。
-        app.set_filter(FilterState::Downloading);
+        app.set_filter(StatusFilter::Downloading);
         app.selection.clear();
         run_shortcut_frame(
             &mut app,
@@ -3794,5 +3890,399 @@ mod tests {
         assert_eq!(loaded.y, 90);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 渲染一帧并收集绘制文本（用于验证 qBittorrent 风格各区域的实际显示内容）。
+    fn collect_app_texts(
+        ctx: &egui::Context,
+        app: &mut TorrentApp,
+        width: f32,
+        height: f32,
+    ) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.render(ui));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    #[test]
+    fn qbt_chrome_renders_menu_filterbar_and_status_parts_toggleable() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Downloading, "one"),
+            status(2, TorrentState::Completed, "two"),
+        ]);
+        let ctx = egui::Context::default();
+        // 预热一帧完成布局，再收集第二帧文本。
+        let _ = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
+        let texts = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
+        let dht_label = strings::dht_nodes_label(0);
+        for expected in [
+            strings::MENU_FILE,
+            strings::MENU_EDIT,
+            strings::MENU_VIEW,
+            strings::MENU_TOOLS,
+            strings::MENU_HELP,
+            strings::FILTER_SECTION_TRACKERS,
+            dht_label.as_str(),
+            strings::SEARCH_FILTER_HINT,
+            strings::SEARCH_FIELD_LABEL,
+        ]
+        .map(str::to_owned)
+        .iter()
+        .map(String::as_str)
+        {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in rendered app texts: {texts:?}"
+            );
+        }
+        // 主窗口页签：“传输 (N)”与“RSS (0)”。
+        for expected in [
+            strings::tab_count_label(strings::TAB_TRANSFER, 2),
+            strings::tab_count_label(strings::TAB_RSS, 0),
+        ] {
+            assert!(
+                texts.iter().any(|text| *text == expected),
+                "missing tab label {expected:?} in rendered app texts"
+            );
+        }
+
+        // 视图开关关闭后对应区域不再渲染，菜单栏仍在。
+        app.view_toggles.search_filter = false;
+        app.view_toggles.status_bar = false;
+        app.view_toggles.filters = false;
+        let _ = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
+        let texts = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
+        for hidden in [
+            strings::SEARCH_FILTER_HINT,
+            dht_label.as_str(),
+            strings::FILTER_SECTION_TRACKERS,
+        ] {
+            assert!(
+                !texts.iter().any(|text| text == hidden),
+                "{hidden:?} should be hidden when its view toggle is off"
+            );
+        }
+        assert!(texts.iter().any(|text| text == strings::MENU_FILE));
+    }
+
+    #[test]
+    fn menu_actions_dispatch_to_app_state() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Paused, "paused"),
+            status(2, TorrentState::Downloading, "busy"),
+            status(3, TorrentState::Completed, "done"),
+        ]);
+        let ctx = egui::Context::default();
+
+        // 全选/全不选作用于当前可见任务。
+        app.handle_menu_action(&ctx, MenuAction::SelectAll);
+        assert_eq!(app.selection.len(), 3);
+        app.handle_menu_action(&ctx, MenuAction::SelectNone);
+        assert!(app.selection.is_empty());
+
+        // 开始/暂停/重新校验/删除对选中任务下发命令或打开确认。
+        app.handle_menu_action(&ctx, MenuAction::SelectAll);
+        let before = app.pending_ops.len();
+        app.handle_menu_action(&ctx, MenuAction::Resume);
+        assert_eq!(app.pending_ops.len(), before + 1);
+        app.handle_menu_action(&ctx, MenuAction::Pause);
+        assert_eq!(app.pending_ops.len(), before + 4);
+        app.handle_menu_action(&ctx, MenuAction::Recheck);
+        assert_eq!(app.pending_ops.len(), before + 7);
+        app.handle_menu_action(&ctx, MenuAction::Delete);
+        assert_eq!(
+            app.delete_confirm.as_ref().map(|state| state.ids.clone()),
+            Some(vec![TorrentId(1), TorrentId(2), TorrentId(3)])
+        );
+        app.delete_confirm = None;
+
+        // 添加文件/链接、选项、关于对话框与视图显隐切换。
+        app.add_dialog.open = false;
+        app.handle_menu_action(&ctx, MenuAction::AddFile);
+        assert!(app.add_dialog.open);
+        app.add_dialog.open = false;
+        app.url_dialog.open = false;
+        app.handle_menu_action(&ctx, MenuAction::AddLink);
+        assert!(app.url_dialog.open);
+        app.url_dialog.open = false;
+        app.settings_dialog.open = false;
+        app.handle_menu_action(&ctx, MenuAction::Options);
+        assert!(app.settings_dialog.open);
+        app.settings_dialog.open = false;
+        app.handle_menu_action(&ctx, MenuAction::About);
+        assert!(app.about_open);
+
+        let defaults = ViewToggles::default();
+        app.handle_menu_action(&ctx, MenuAction::ToggleToolbar);
+        assert_eq!(app.view_toggles.toolbar, !defaults.toolbar);
+        app.handle_menu_action(&ctx, MenuAction::ToggleStatusBar);
+        assert_eq!(app.view_toggles.status_bar, !defaults.status_bar);
+        app.handle_menu_action(&ctx, MenuAction::ToggleFilters);
+        assert_eq!(app.view_toggles.filters, !defaults.filters);
+        app.handle_menu_action(&ctx, MenuAction::ToggleSearch);
+        assert_eq!(app.view_toggles.search_filter, !defaults.search_filter);
+        app.handle_menu_action(&ctx, MenuAction::ToggleDetails);
+        assert_eq!(app.view_toggles.details, !defaults.details);
+
+        // 详情页签栏关闭动作隐藏详情面板。
+        assert!(!app.details_hidden);
+        app.handle_details_action(DetailsAction::ClosePanel);
+        assert!(app.details_hidden);
+
+        // 退出：置退出标志并请求关闭视口。
+        app.handle_menu_action(&ctx, MenuAction::Exit);
+        assert!(app.quitting);
+    }
+
+    /// 渲染一帧并收集绘制文本及其矩形（用于定位可点击文本并模拟指针交互）。
+    fn collect_app_text_rects(
+        ctx: &egui::Context,
+        app: &mut TorrentApp,
+        width: f32,
+        height: f32,
+    ) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.render(ui));
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        output.drop_without_applying_deltas();
+        rects
+    }
+
+    #[test]
+    fn main_tabs_switch_between_transfer_list_and_rss_placeholder() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+        let ctx = egui::Context::default();
+        assert_eq!(app.active_tab, MainTab::Transfer);
+        // 预热两帧建立页签栏布局。
+        let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == &strings::tab_count_label(strings::TAB_TRANSFER, 1)),
+            "missing transfer tab label: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == &strings::tab_count_label(strings::TAB_RSS, 0)),
+            "missing RSS tab label: {texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text == strings::RSS_EMPTY));
+
+        // 点击 RSS 页签：切换到 RSS 占位视图，隐藏任务表。
+        let rss_label = strings::tab_count_label(strings::TAB_RSS, 0);
+        let rss_pos = rects
+            .iter()
+            .rev()
+            .find(|(text, _)| *text == rss_label)
+            .map(|(_, rect)| rect.center())
+            .expect("RSS tab rect");
+        click_app_at(
+            &ctx,
+            &mut app,
+            rss_pos,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            1120.0,
+            720.0,
+        );
+        assert_eq!(app.active_tab, MainTab::Rss);
+        let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
+        assert!(texts.iter().any(|text| text == strings::RSS_EMPTY));
+        // 任务表头与任务行均不渲染（工具栏搜索字段“名称”与表头同名，故用列名/行名断言）。
+        assert!(!texts.iter().any(|text| text == strings::COL_SIZE));
+        assert!(!texts.iter().any(|text| text == "one"));
+
+        // 点击回“传输”页签：恢复任务表。
+        let transfer_label = strings::tab_count_label(strings::TAB_TRANSFER, 1);
+        let transfer_pos = rects
+            .iter()
+            .rev()
+            .find(|(text, _)| *text == transfer_label)
+            .map(|(_, rect)| rect.center())
+            .expect("transfer tab rect");
+        click_app_at(
+            &ctx,
+            &mut app,
+            transfer_pos,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            1120.0,
+            720.0,
+        );
+        assert_eq!(app.active_tab, MainTab::Transfer);
+        let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
+        assert!(texts.iter().any(|text| text == strings::COL_SIZE));
+        assert!(texts.iter().any(|text| text == "one"));
+        assert!(!texts.iter().any(|text| text == strings::RSS_EMPTY));
+    }
+
+    #[test]
+    fn toolbar_add_link_opens_url_dialog_and_add_file_opens_add_dialog() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(Vec::new());
+        let ctx = egui::Context::default();
+
+        // 预热一帧建立工具栏布局。
+        run_app_frame(&ctx, &mut app, Vec::new(), 1120.0, 720.0);
+        super::super::toolbar::probe::start();
+        run_app_frame(&ctx, &mut app, Vec::new(), 1120.0, 720.0);
+        let rects = super::super::toolbar::probe::take().expect("toolbar rects");
+        let pos_of = |target: ToolbarAction| {
+            rects
+                .iter()
+                .rev()
+                .find(|(action, _)| *action == target)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("missing toolbar button {target:?}"))
+        };
+
+        click_app_at(
+            &ctx,
+            &mut app,
+            pos_of(ToolbarAction::AddLink),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            1120.0,
+            720.0,
+        );
+        assert!(app.url_dialog.open, "AddLink should open the URL dialog");
+        assert!(!app.add_dialog.open);
+        app.url_dialog.open = false;
+
+        click_app_at(
+            &ctx,
+            &mut app,
+            pos_of(ToolbarAction::AddFile),
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            1120.0,
+            720.0,
+        );
+        assert!(app.add_dialog.open, "AddFile should open the add dialog");
+        assert!(!app.url_dialog.open);
+    }
+
+    #[test]
+    fn secondary_windows_open_centered_in_main_window() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+        let ctx = egui::Context::default();
+        let width = 1120.0;
+        let height = 720.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let assert_centered = |label: &str, rect: Option<egui::Rect>| {
+            let rect = rect.unwrap_or_else(|| panic!("{label} area rect missing"));
+            assert!(
+                (rect.center().x - screen.center().x).abs() <= 1.0
+                    && (rect.center().y - screen.center().y).abs() <= 1.0,
+                "{label} not centered: {rect:?} vs screen {screen:?}"
+            );
+        };
+
+        // 关于窗口。
+        app.about_open = true;
+        for _ in 0..5 {
+            run_app_frame(&ctx, &mut app, Vec::new(), width, height);
+        }
+        let about_id = super::super::menubar::about_dialog_id();
+        assert_centered("about", ctx.memory(|memory| memory.area_rect(about_id)));
+        app.about_open = false;
+        run_app_frame(&ctx, &mut app, Vec::new(), width, height);
+
+        // 从 URL 下载窗口。
+        app.url_dialog.open_new();
+        for _ in 0..4 {
+            run_app_frame(&ctx, &mut app, Vec::new(), width, height);
+        }
+        let url_id = super::super::dialogs::url_dialog_id();
+        assert_centered("url", ctx.memory(|memory| memory.area_rect(url_id)));
+        app.url_dialog.open = false;
+        run_app_frame(&ctx, &mut app, Vec::new(), width, height);
+
+        // 删除确认模态框。
+        app.delete_confirm = Some(DeleteConfirmState {
+            ids: vec![TorrentId(1)],
+            delete_files: false,
+        });
+        for _ in 0..4 {
+            run_app_frame(&ctx, &mut app, Vec::new(), width, height);
+        }
+        let delete_id = egui::Id::unique("rust_torrent_delete_confirm");
+        assert_centered(
+            "delete confirm",
+            ctx.memory(|memory| memory.area_rect(delete_id)),
+        );
+    }
+
+    #[test]
+    fn url_dialog_counts_as_open_dialog_for_shortcuts() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
+        app.url_dialog.open_new();
+        assert!(app.any_dialog_open());
+        let ctx = egui::Context::default();
+        // 对话框打开时 Ctrl+N 被忽略（不会叠加打开添加对话框）。
+        run_shortcut_frame(&mut app, &ctx, egui::Key::N, egui::Modifiers::COMMAND);
+        assert!(!app.add_dialog.open);
     }
 }
