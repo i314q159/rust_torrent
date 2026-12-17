@@ -22,35 +22,36 @@ const HEADER_ARROW_GAP: f32 = 2.0;
 
 // 列宽（内部宽度，不含 cell margin）。按 qBittorrent 默认 10 列顺序：
 // 名称、大小、进度、状态、种子、连接、下载速度、上传速度、剩余时间、分享率。
-// 固定列合计 474 + 名称列最小 84 + 10 列水平内边距 40 = 598 px，
-// 可在最小窗口（800 px，中央列表约 624 px 可用宽度）完整容纳；
-// 624 px 宽时名称列实际约 108 px。
+// 最小宽度按中文表头在 13px 字号下的完整显示宽度设定（拖拽分隔线时也不会截断表头）；
+// 默认宽度在最小宽度之上留出拖拽余量。最小宽度合计 562 + 10 列水平内边距 40 = 602 px，
+// 可在最小窗口（800 px，中央列表约 624 px 可用宽度）完整容纳。
 const COL_NAME_MIN_WIDTH: f32 = 84.0;
-const COL_SIZE_WIDTH: f32 = 52.0;
-const COL_PROGRESS_WIDTH: f32 = 66.0;
-const COL_STATE_WIDTH: f32 = 62.0;
-const COL_SEEDS_WIDTH: f32 = 38.0;
-const COL_PEERS_WIDTH: f32 = 38.0;
-const COL_DOWN_SPEED_WIDTH: f32 = 62.0;
-const COL_UP_SPEED_WIDTH: f32 = 62.0;
-const COL_ETA_WIDTH: f32 = 52.0;
-const COL_RATIO_WIDTH: f32 = 42.0;
+const COL_SIZE_WIDTH: f32 = 70.0;
+const COL_PROGRESS_WIDTH: f32 = 64.0;
+const COL_STATE_WIDTH: f32 = 64.0;
+const COL_SEEDS_WIDTH: f32 = 56.0;
+const COL_PEERS_WIDTH: f32 = 48.0;
+const COL_DOWN_SPEED_WIDTH: f32 = 72.0;
+const COL_UP_SPEED_WIDTH: f32 = 72.0;
+const COL_ETA_WIDTH: f32 = 70.0;
+const COL_RATIO_WIDTH: f32 = 54.0;
 /// 列数（与 [`COLUMNS`] 一致）；索引 0 为名称列，末尾为分享率列。
 const COLUMN_COUNT: usize = 10;
 /// 列分隔线拖拽手柄的水平命中半径（像素）。
 const RESIZE_HANDLE_HALF_WIDTH: f32 = 4.0;
-/// 各列最小宽度（内部宽度，不含 cell margin）：用户拖拽分隔线时不会把列压得更窄。
+/// 各列最小宽度（内部宽度，不含 cell margin）：用户拖拽分隔线时不会把列压得更窄，
+/// 且保证中文表头（选定大小/做种数/下载速度/上传速度/剩余时间/分享率）完整显示。
 const COLUMN_MIN_WIDTHS: [f32; COLUMN_COUNT] = [
-    COL_NAME_MIN_WIDTH,
-    40.0,
-    48.0,
-    44.0,
-    30.0,
-    30.0,
-    48.0,
-    48.0,
-    40.0,
-    34.0,
+    84.0, // 名称
+    60.0, // 选定大小
+    52.0, // 进度
+    54.0, // 状态
+    46.0, // 做种数
+    40.0, // 用户
+    60.0, // 下载速度
+    60.0, // 上传速度
+    60.0, // 剩余时间
+    46.0, // 分享率
 ];
 /// 各列默认宽度（内部宽度）；名称列实际宽度由剩余可用空间动态填充。
 const DEFAULT_COLUMN_WIDTHS: [f32; COLUMN_COUNT] = [
@@ -170,21 +171,26 @@ fn store_column_widths(ui: &egui::Ui, widths: [f32; COLUMN_COUNT]) {
         .data_mut(|data| data.insert_temp(column_widths_id(), widths));
 }
 
-/// 拖拽第 `boundary` 条列分隔线（位于第 `boundary` 列右侧）：左侧列宽按 `delta`
-/// 调整，并保持表格总宽不变——变宽时从最右列起依次压缩右侧各列（不窄于最小宽度），
-/// 变窄时把空出的宽度补给最后一列（分享率）。返回实际生效的宽度变化。
+/// 拖拽第 `boundary` 条列分隔线（位于第 `boundary` 列右侧）：按 Excel 习惯让分隔线
+/// 跟随指针——向左拖时左侧列收窄（不窄于最小宽度），空出的宽度补给右侧相邻列；
+/// 向右拖时左侧列变宽，从右侧相邻列起依次让出宽度（相邻列到最小宽度后由更右侧的列继续
+/// 让出，直到指针位置或右侧全部到达最小宽度）。拖拽过程中其余无关列宽保持不变。
+///
+/// 名称列（索引 0）是自适应剩余宽度的列：其宽度由 `fit_column_widths` 在下一帧重算，
+/// 因此向右拖时压缩右侧列即可让名称列变宽，向左拖时扩充右侧相邻列即可让名称列变窄。
+/// 返回实际生效的宽度变化（受各列最小宽度限制）。
 fn resize_column_widths(
     widths: &mut [f32; COLUMN_COUNT],
     boundary: usize,
     delta: f32,
 ) -> f32 {
-    if boundary + 1 >= COLUMN_COUNT || !delta.is_finite() {
+    if boundary + 1 >= COLUMN_COUNT || !delta.is_finite() || delta == 0.0 {
         return 0.0;
     }
-    if delta >= 0.0 {
+    if delta > 0.0 {
         let mut remaining = delta;
         let mut absorbed = 0.0;
-        for index in (boundary + 1..COLUMN_COUNT).rev() {
+        for index in boundary + 1..COLUMN_COUNT {
             let shrinkable = (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0);
             let shrink = shrinkable.min(remaining);
             widths[index] -= shrink;
@@ -194,13 +200,20 @@ fn resize_column_widths(
                 break;
             }
         }
-        widths[boundary] += absorbed;
+        if boundary > 0 {
+            widths[boundary] += absorbed;
+        }
         absorbed
     } else {
-        let growable = (widths[boundary] - COLUMN_MIN_WIDTHS[boundary]).max(0.0);
-        let shrink = (-delta).min(growable);
-        widths[boundary] -= shrink;
-        widths[COLUMN_COUNT - 1] += shrink;
+        let shrinkable = (widths[boundary] - COLUMN_MIN_WIDTHS[boundary]).max(0.0);
+        let shrink = (-delta).min(shrinkable);
+        if boundary == 0 {
+            // 名称列宽度在下一帧由剩余空间重算，这里扩大相邻列使其相应收窄。
+            widths[1] += shrink;
+        } else {
+            widths[boundary] -= shrink;
+            widths[boundary + 1] += shrink;
+        }
         -shrink
     }
 }
@@ -2222,8 +2235,8 @@ mod tests {
         assert_eq!(widths[0], 700.0 - widths[1..].iter().sum::<f32>());
 
         let mut narrow = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut narrow, 500.0);
-        assert!((narrow.iter().sum::<f32>() - 500.0).abs() < 0.01);
+        fit_column_widths(&mut narrow, 580.0);
+        assert!((narrow.iter().sum::<f32>() - 580.0).abs() < 0.01);
         assert_eq!(narrow[0], COLUMN_MIN_WIDTHS[0]);
         for (index, width) in narrow.iter().enumerate() {
             assert!(*width >= COLUMN_MIN_WIDTHS[index]);
@@ -2236,37 +2249,58 @@ mod tests {
     }
 
     #[test]
-    fn resize_column_widths_shifts_left_column_and_keeps_total_width() {
+    fn resize_column_widths_moves_boundary_with_adjacent_column() {
         let mut widths = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut widths, 700.0);
+        fit_column_widths(&mut widths, 900.0);
         let total: f32 = widths.iter().sum();
         let name_before = widths[0];
 
-        // 向右拖 30：名称列 +30；右侧列从最右起吸收（分享率 42→34 用尽 8，
-        // 剩余时间 52→40 用尽 12，上传速度 62→52 用掉剩余 10）。
-        assert_eq!(resize_column_widths(&mut widths, 0, 30.0), 30.0);
-        assert_eq!(widths[0], name_before + 30.0);
-        assert_eq!(widths[9], COLUMN_MIN_WIDTHS[9]);
-        assert_eq!(widths[8], COLUMN_MIN_WIDTHS[8]);
-        assert_eq!(widths[7], COL_UP_SPEED_WIDTH - 10.0);
+        // 名称|大小：向右拖 20 → 大小列先让出 10 到最小宽度，进度列再让出剩余 10；
+        // 名称列作为自适应列在 fit 后相应变宽；除名称列外的其他列宽度不受影响。
+        assert_eq!(resize_column_widths(&mut widths, 0, 20.0), 20.0);
+        assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1]);
+        assert_eq!(widths[2], COL_PROGRESS_WIDTH - 10.0);
+        assert_eq!(widths[3], COL_STATE_WIDTH);
+        assert_eq!(widths[0], name_before, "名称列宽度由下一帧 fit 重算");
+        fit_column_widths(&mut widths, 900.0);
+        assert_eq!(widths[0], name_before + 20.0);
         assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
 
-        // 向左拖 30：名称列 -30，空出的宽度补给分享率列。
-        let ratio_before = widths[9];
-        assert_eq!(resize_column_widths(&mut widths, 0, -30.0), -30.0);
+        // 向左拖 20 → 空出的宽度补给右侧相邻列（大小列回到 60+20），名称列恢复原宽。
+        assert_eq!(resize_column_widths(&mut widths, 0, -20.0), -20.0);
+        assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1] + 20.0);
+        fit_column_widths(&mut widths, 900.0);
         assert_eq!(widths[0], name_before);
-        assert_eq!(widths[9], ratio_before + 30.0);
         assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
 
-        // 向左拖到名称列最小宽度后不再继续收缩；向右拖到右侧全部最小宽度后停止。
-        resize_column_widths(&mut widths, 0, -10_000.0);
-        assert_eq!(widths[0], COLUMN_MIN_WIDTHS[0]);
+        // 大小|进度：向右拖 10 → 大小 +10，进度 -10，其余列不变。
         let mut widths = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut widths, 700.0);
+        fit_column_widths(&mut widths, 900.0);
+        let progress_before = widths[2];
+        assert_eq!(resize_column_widths(&mut widths, 1, 10.0), 10.0);
+        assert_eq!(widths[1], COL_SIZE_WIDTH + 10.0);
+        assert_eq!(widths[2], progress_before - 10.0);
+        assert_eq!(widths[0], name_before);
+        assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
+
+        // 向左拖 10 → 大小列收窄回默认，进度列恢复原宽。
+        assert_eq!(resize_column_widths(&mut widths, 1, -10.0), -10.0);
+        assert_eq!(widths[1], COL_SIZE_WIDTH);
+        assert_eq!(widths[2], progress_before);
+
+        // 向左拖到左列最小宽度后停止，空出的宽度只补给相邻列。
+        widths[1] = COLUMN_MIN_WIDTHS[1] + 5.0;
+        assert_eq!(resize_column_widths(&mut widths, 1, -100.0), -5.0);
+        assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1]);
+        assert_eq!(widths[2], progress_before + 5.0);
+
+        // 向右拖到右侧全部最小宽度后停止。
+        let mut widths = DEFAULT_COLUMN_WIDTHS;
+        fit_column_widths(&mut widths, 900.0);
         let max_growth: f32 = (1..COLUMN_COUNT)
             .map(|index| (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0))
             .sum();
-        let applied = resize_column_widths(&mut widths, 0, 10_000.0);
+        let applied = resize_column_widths(&mut widths, 0, 100_000.0);
         assert_eq!(applied, max_growth);
         for index in 1..COLUMN_COUNT {
             assert_eq!(widths[index], COLUMN_MIN_WIDTHS[index]);
@@ -2367,7 +2401,8 @@ mod tests {
         let size_before = header_from(&before, SortColumn::Size);
         let total_before = table_headers_total_width(&before);
 
-        // 名称 | 大小 分隔线：向右拖 30px → 名称列 +30，右侧列吸收，总宽不变。
+        // 名称 | 大小 分隔线：向右拖 10px（大小列可让出的余量）→ 名称列 +10、大小列 -10，
+        // 其余列不变，总宽保持填满。
         let boundary_x = f32::midpoint(name_before.right(), size_before.left());
         let y = name_before.center().y;
         drag_on_screen(
@@ -2376,7 +2411,7 @@ mod tests {
             &mut selection,
             &mut sort,
             egui::pos2(boundary_x, y),
-            egui::pos2(boundary_x + 30.0, y),
+            egui::pos2(boundary_x + 10.0, y),
             screen,
         );
         assert_eq!(sort, None, "拖动分隔线不应触发表头排序");
@@ -2387,25 +2422,31 @@ mod tests {
         let name_after = header_from(&after_name_drag, SortColumn::Name);
         let size_after = header_from(&after_name_drag, SortColumn::Size);
         assert!(
-            (name_after.width() - (name_before.width() + 30.0)).abs() <= 2.5,
+            (name_after.width() - (name_before.width() + 10.0)).abs() <= 2.5,
             "name width should grow by drag delta: {} -> {}",
             name_before.width(),
             name_after.width()
         );
         assert!(
-            (name_after.right() - (name_before.right() + 30.0)).abs() <= 2.5,
+            (name_after.right() - (name_before.right() + 10.0)).abs() <= 2.5,
             "dragged boundary should follow pointer: {} -> {}",
             name_before.right(),
             name_after.right()
         );
-        assert!((size_after.width() - size_before.width()).abs() <= 1.0);
+        assert!(
+            (size_after.width() - (size_before.width() - 10.0)).abs() <= 1.0,
+            "adjacent size column should give way: {} -> {}",
+            size_before.width(),
+            size_after.width()
+        );
         assert!(
             (table_headers_total_width(&after_name_drag) - total_before).abs() <= 1.0,
             "total width should stay filled"
         );
         assert_headers_not_below_minimums(&after_name_drag);
 
-        // 大小 | 进度 分隔线：向右拖 20px → 大小列 +20，名称列不变，总宽不变。
+        // 大小 | 进度 分隔线：向右拖 20px → 大小列 +20（进度与状态列依次让出，其余不变），
+        // 名称列不变，总宽不变。
         let size2 = header_from(&after_name_drag, SortColumn::Size);
         let progress2 = header_from(&after_name_drag, SortColumn::Progress);
         let name2 = header_from(&after_name_drag, SortColumn::Name);
