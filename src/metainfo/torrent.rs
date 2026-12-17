@@ -11,6 +11,11 @@ use crate::bencode::{Value, decode, raw_dict_value};
 /// 分片长度上限（32 MiB）。
 const MAX_PIECE_LENGTH: u32 = 32 * 1024 * 1024;
 
+/// BEP 19/17：单条 web seed URL 字节上限（2048 字节）。
+const MAX_WEB_SEED_URL_BYTES: usize = 2048;
+
+/// BEP 19/17：web seed 条目数量上限（64 条）。
+const MAX_WEB_SEEDS: usize = 64;
 /// BEP 52：v2 Merkle 树叶子块大小固定为 16 KiB（2^14）。
 /// 来源：BEP 52「pieces root ... constructed from 16KiB blocks of the file」
 /// 与「All current implementations use 2^14 (16 kiB)」。
@@ -55,6 +60,11 @@ pub struct TorrentMeta {
     pub files: Vec<FileEntry>,
     pub total_length: u64,
     pub trackers: Vec<String>,
+    /// BEP 19 `url-list`：WebSeed（GetRight 风格静态镜像）URL 列表。
+    /// 元数据中该键既可以是单个字符串，也可以是字符串列表，解析后统一为列表。
+    pub web_seeds: Vec<String>,
+    /// BEP 17 `httpseeds`：HTTP 种子脚本 URL 列表（`info_hash`/`piece` 查询参数协议）。
+    pub http_seeds: Vec<String>,
     pub private: bool,
     /// 原始 `.torrent` 字节（持久化重载时保持 info hash 不变）。
     pub raw_bytes: Vec<u8>,
@@ -121,6 +131,8 @@ impl TorrentMeta {
         let piece_length_opt = parse_piece_length(info_dict)?;
 
         let trackers = parse_trackers(root_dict)?;
+        let web_seeds = parse_web_seed_list(root_dict, b"url-list", "url-list")?;
+        let http_seeds = parse_web_seed_list(root_dict, b"httpseeds", "httpseeds")?;
         let private = matches!(info_dict.get(b"private".as_slice()), Some(Value::Int(1)));
 
         let (piece_length, pieces, files, total_length, piece_layers) = if meta_version == 2 {
@@ -157,6 +169,8 @@ impl TorrentMeta {
             files,
             total_length,
             trackers,
+            web_seeds,
+            http_seeds,
             private,
             raw_bytes: data.to_vec(),
             meta_version,
@@ -750,6 +764,88 @@ fn push_tracker(
         .trim();
     if !text.is_empty() && seen.insert(text.to_owned()) {
         trackers.push(text.to_owned());
+    }
+    Ok(())
+}
+
+/// 解析顶层 web seed 列表（BEP 19 `url-list` / BEP 17 `httpseeds`）。
+///
+/// 两种形态都接受：单个字符串（`Value::Bytes`）或字符串列表（`Value::List`）。
+/// 校验规则：数量 ≤ [`MAX_WEB_SEEDS`]；单条 UTF-8 字节长度 ≤ [`MAX_WEB_SEED_URL_BYTES`]；
+/// 仅允许 `http`/`https` 协议（其它协议整条拒绝）。任何非法输入都返回
+/// [`MetainfoError::InvalidField`]，不 panic。
+fn parse_web_seed_list(
+    root: &BTreeMap<Vec<u8>, Value>,
+    key: &[u8],
+    field: &'static str,
+) -> Result<Vec<String>, MetainfoError> {
+    let Some(value) = root.get(key) else {
+        return Ok(Vec::new());
+    };
+
+    let raw_entries: Vec<&[u8]> = match value {
+        Value::Bytes(bytes) => vec![bytes.as_slice()],
+        Value::List(list) => {
+            let mut entries = Vec::with_capacity(list.len());
+            for item in list {
+                let bytes = item
+                    .as_bytes()
+                    .ok_or_else(|| invalid(field, "each entry must be a string"))?;
+                entries.push(bytes);
+            }
+            entries
+        }
+        _ => {
+            return Err(invalid(
+                field,
+                "must be a string or a list of strings",
+            ));
+        }
+    };
+
+    if raw_entries.len() > MAX_WEB_SEEDS {
+        return Err(invalid(
+            field,
+            format!(
+                "too many entries: {} exceeds the limit of {MAX_WEB_SEEDS}",
+                raw_entries.len()
+            ),
+        ));
+    }
+
+    let mut urls = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        if raw.len() > MAX_WEB_SEED_URL_BYTES {
+            return Err(invalid(
+                field,
+                format!(
+                    "URL length {} exceeds the limit of {MAX_WEB_SEED_URL_BYTES} bytes",
+                    raw.len()
+                ),
+            ));
+        }
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| invalid(field, "URL is not valid UTF-8"))?
+            .trim();
+        if text.is_empty() {
+            return Err(invalid(field, "URL must not be empty"));
+        }
+        validate_web_seed_scheme(text, field)?;
+        urls.push(text.to_owned());
+    }
+    Ok(urls)
+}
+
+/// 仅允许 `http://` / `https://`（大小写不敏感），且 scheme 后必须有 host。
+fn validate_web_seed_scheme(url: &str, field: &'static str) -> Result<(), MetainfoError> {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .ok_or_else(|| invalid(field, "only http:// and https:// URLs are allowed"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err(invalid(field, "URL is missing a host"));
     }
     Ok(())
 }

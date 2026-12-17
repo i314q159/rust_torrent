@@ -919,3 +919,199 @@ fn from_bytes_rejects_oversized_torrent() {
         "unexpected error: {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BEP 19 url-list / BEP 17 httpseeds 解析测试
+// ---------------------------------------------------------------------------
+
+/// 在合法 v1 info 之上追加顶层根键，构造 torrent 字节。
+fn torrent_with_root_entries(entries: &[(&[u8], Value)]) -> Vec<u8> {
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), Value::Dict(base_info()));
+    for (key, value) in entries {
+        root.insert(key.to_vec(), value.clone());
+    }
+    encode(&Value::Dict(root))
+}
+
+#[test]
+fn parses_url_list_string_and_list_forms() {
+    // 单个字符串形态（BEP 19 允许 url-list 为字符串）。
+    let torrent = torrent_with_root_entries(&[(
+        b"url-list",
+        Value::Bytes(b"https://mirror.example/a.bin".to_vec()),
+    )]);
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(
+        meta.web_seeds,
+        vec!["https://mirror.example/a.bin".to_string()]
+    );
+    assert!(meta.http_seeds.is_empty());
+
+    // 字符串列表形态。
+    let torrent = torrent_with_root_entries(&[(
+        b"url-list",
+        Value::List(vec![
+            Value::Bytes(b"http://a.example/".to_vec()),
+            Value::Bytes(b"https://b.example/x".to_vec()),
+        ]),
+    )]);
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(
+        meta.web_seeds,
+        vec![
+            "http://a.example/".to_string(),
+            "https://b.example/x".to_string()
+        ]
+    );
+}
+
+#[test]
+fn parses_httpseeds_list() {
+    let torrent = torrent_with_root_entries(&[(
+        b"httpseeds",
+        Value::List(vec![
+            Value::Bytes(b"http://seed.example/seed.php".to_vec()),
+            Value::Bytes(b"https://seed2.example/s".to_vec()),
+        ]),
+    )]);
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(
+        meta.http_seeds,
+        vec![
+            "http://seed.example/seed.php".to_string(),
+            "https://seed2.example/s".to_string()
+        ]
+    );
+    assert!(meta.web_seeds.is_empty());
+}
+
+#[test]
+fn rejects_non_http_web_seed_schemes() {
+    for bad in [
+        "ftp://mirror.example/a.bin",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "file:///etc/passwd",
+        "udp://tracker.example:80",
+        "http//missing-slashes.example/",
+        "",
+        "   ",
+    ] {
+        let torrent = torrent_with_root_entries(&[(
+            b"url-list",
+            Value::Bytes(bad.as_bytes().to_vec()),
+        )]);
+        let err = TorrentMeta::from_bytes(&torrent).unwrap_err();
+        assert!(
+            matches!(err, MetainfoError::InvalidField { field: "url-list", .. }),
+            "url-list {bad:?} should be rejected, got {err:?}"
+        );
+    }
+
+    // httpseeds 走同一套协议校验。
+    let torrent = torrent_with_root_entries(&[(
+        b"httpseeds",
+        Value::List(vec![Value::Bytes(b"ftp://x/y".to_vec())]),
+    )]);
+    let err = TorrentMeta::from_bytes(&torrent).unwrap_err();
+    assert!(
+        matches!(err, MetainfoError::InvalidField { field: "httpseeds", .. }),
+        "httpseeds ftp should be rejected, got {err:?}"
+    );
+}
+
+#[test]
+fn rejects_overlong_web_seed_url() {
+    let mut long = "http://example.com/".to_string();
+    while long.len() <= 2048 {
+        long.push('a');
+    }
+    assert!(long.len() > 2048);
+    let torrent = torrent_with_root_entries(&[(
+        b"url-list",
+        Value::Bytes(long.into_bytes()),
+    )]);
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField { field: "url-list", .. })
+    ));
+
+    // 恰好 2048 字节的合法 URL 必须通过（边界值）。
+    let mut exact = "http://e.com/".to_string();
+    while exact.len() < 2048 {
+        exact.push('a');
+    }
+    assert_eq!(exact.len(), 2048);
+    let torrent = torrent_with_root_entries(&[(
+        b"url-list",
+        Value::Bytes(exact.as_bytes().to_vec()),
+    )]);
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.web_seeds[0].len(), 2048);
+}
+
+#[test]
+fn rejects_too_many_web_seeds() {
+    let too_many: Vec<Value> = (0..65)
+        .map(|i| Value::Bytes(format!("http://e.com/{i}").into_bytes()))
+        .collect();
+    let torrent = torrent_with_root_entries(&[(b"url-list", Value::List(too_many))]);
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField { field: "url-list", .. })
+    ));
+
+    // 恰好 64 条通过。
+    let exactly_64: Vec<Value> = (0..64)
+        .map(|i| Value::Bytes(format!("http://e.com/{i}").into_bytes()))
+        .collect();
+    let torrent = torrent_with_root_entries(&[(b"httpseeds", Value::List(exactly_64))]);
+    let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+    assert_eq!(meta.http_seeds.len(), 64);
+}
+
+#[test]
+fn rejects_malformed_web_seed_value_types() {
+    // 标量整数：既不是字符串也不是列表。
+    let torrent = torrent_with_root_entries(&[(b"url-list", Value::Int(7))]);
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField { field: "url-list", .. })
+    ));
+
+    // 列表中混入非字符串条目。
+    let torrent = torrent_with_root_entries(&[(
+        b"httpseeds",
+        Value::List(vec![
+            Value::Bytes(b"http://a.example/".to_vec()),
+            Value::Int(3),
+        ]),
+    )]);
+    assert!(matches!(
+        TorrentMeta::from_bytes(&torrent),
+        Err(MetainfoError::InvalidField { field: "httpseeds", .. })
+    ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn web_seed_fields_never_panic_on_random_values(
+        url_bytes in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..300),
+        entries in proptest::collection::vec(
+            proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..120),
+            0..10
+        )
+    ) {
+        // 单字符串形态：任意字节都只能 Ok 或 Err，不得 panic。
+        let single = torrent_with_root_entries(&[(
+            b"url-list",
+            Value::Bytes(url_bytes),
+        )]);
+        let _ = TorrentMeta::from_bytes(&single);
+
+        // 列表形态：任意字节串列表。
+        let list: Vec<Value> = entries.into_iter().map(Value::Bytes).collect();
+        let listed = torrent_with_root_entries(&[(b"httpseeds", Value::List(list))]);
+        let _ = TorrentMeta::from_bytes(&listed);
+    }
+}
