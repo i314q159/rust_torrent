@@ -7,6 +7,7 @@ pub mod details;
 pub mod dialogs;
 pub mod format;
 pub mod icon;
+pub mod i18n;
 pub mod instance;
 pub mod integration;
 pub mod paths;

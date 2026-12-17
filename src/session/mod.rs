@@ -6,11 +6,17 @@ mod details;
 mod dht_service;
 mod inbound;
 mod ipfilter;
+mod log;
+mod meta;
 mod peer;
 mod portmap;
 mod proxy;
 mod rate;
+mod rss;
+mod scheduler;
+mod search;
 pub mod store;
+mod stats;
 mod torrent;
 mod webseed;
 
