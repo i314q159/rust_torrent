@@ -1005,4 +1005,276 @@ pub fn schedule_limits(download: &str, upload: &str) -> String {
         &[("download", download), ("upload", upload)],
     )
 }
+// ============================================================================
+// M6 UI：RSS 面板（Task 3）、搜索对话框（Task 4）、种子制作（Task 6）、日志与统计（Task 7）
+// ============================================================================
+
+// ---- RSS 面板 ----
+/// RSS 面板“订阅”分区标题。
+pub const RSS_FEEDS: &str = "rss.feeds";
+/// RSS 面板“规则”分区标题。
+pub const RSS_RULES: &str = "rss.rules";
+/// RSS 面板“条目”分区标题。
+pub const RSS_ITEMS: &str = "rss.items";
+/// 新建订阅按钮。
+pub const RSS_ADD_FEED: &str = "rss.add_feed";
+/// 编辑订阅按钮。
+pub const RSS_EDIT_FEED: &str = "rss.edit_feed";
+/// 删除订阅按钮。
+pub const RSS_REMOVE_FEED: &str = "rss.remove_feed";
+/// 订阅名称字段标签。
+pub const RSS_FEED_NAME: &str = "rss.feed_name";
+/// 订阅地址字段标签。
+pub const RSS_FEED_URL: &str = "rss.feed_url";
+/// 订阅启用开关标签。
+pub const RSS_FEED_ENABLED: &str = "rss.feed_enabled";
+/// 订阅刷新间隔字段标签。
+pub const RSS_FEED_INTERVAL: &str = "rss.feed_interval";
+/// 刷新全部订阅按钮。
+pub const RSS_REFRESH_ALL: &str = "rss.refresh_all";
+/// 刷新单个订阅按钮。
+pub const RSS_REFRESH: &str = "rss.refresh";
+/// 下载 RSS 条目按钮。
+pub const RSS_DOWNLOAD: &str = "rss.download";
+/// RSS 错误列表标题。
+pub const RSS_ERRORS: &str = "rss.errors";
+/// 尚无订阅时的提示。
+pub const RSS_NO_FEEDS: &str = "rss.no_feeds";
+/// 尚无条目时的提示。
+pub const RSS_NO_ITEMS: &str = "rss.no_items";
+/// 尚无规则时的提示。
+pub const RSS_NO_RULES: &str = "rss.no_rules";
+/// 新建规则按钮。
+pub const RSS_ADD_RULE: &str = "rss.add_rule";
+/// 编辑规则按钮。
+pub const RSS_EDIT_RULE: &str = "rss.edit_rule";
+/// 删除规则按钮。
+pub const RSS_REMOVE_RULE: &str = "rss.remove_rule";
+/// 规则名称字段标签。
+pub const RSS_RULE_NAME: &str = "rss.rule_name";
+/// 规则启用开关标签。
+pub const RSS_RULE_ENABLED: &str = "rss.rule_enabled";
+/// 规则适用订阅字段标签。
+pub const RSS_RULE_FEEDS: &str = "rss.rule_feeds";
+/// 规则标题必须包含字段标签。
+pub const RSS_RULE_MUST_CONTAIN: &str = "rss.rule_must_contain";
+/// 规则标题不得包含字段标签。
+pub const RSS_RULE_MUST_NOT_CONTAIN: &str = "rss.rule_must_not_contain";
+/// 规则目标类别字段标签。
+pub const RSS_RULE_CATEGORY: &str = "rss.rule_category";
+/// 规则目标保存路径字段标签。
+pub const RSS_RULE_SAVE_PATH: &str = "rss.rule_save_path";
+/// 规则添加标签字段标签。
+pub const RSS_RULE_TAGS: &str = "rss.rule_tags";
+/// 规则“添加后暂停”开关标签。
+pub const RSS_RULE_START_PAUSED: &str = "rss.rule_start_paused";
+/// RSS 条目状态：待处理。
+pub const RSS_STATE_PENDING: &str = "rss.state_pending";
+/// RSS 条目状态：已下载。
+pub const RSS_STATE_DOWNLOADED: &str = "rss.state_downloaded";
+/// RSS 条目状态：失败。
+pub const RSS_STATE_FAILED: &str = "rss.state_failed";
+/// RSS 面板忙碌提示。
+pub const RSS_BUSY: &str = "rss.busy";
+/// RSS 订阅编辑对话框标题。
+pub const RSS_FEED_DIALOG_TITLE: &str = "rss.feed_dialog_title";
+/// RSS 规则编辑对话框标题。
+pub const RSS_RULE_DIALOG_TITLE: &str = "rss.rule_dialog_title";
+/// RSS 面板保存按钮。
+pub const RSS_SAVE: &str = "rss.save";
+/// RSS 面板“添加”短按钮文案（列表头部操作）。
+pub const RSS_ADD: &str = "rss.add";
+/// RSS 面板“编辑”短按钮文案（列表头部操作）。
+pub const RSS_EDIT: &str = "rss.edit";
+/// RSS 面板“删除”短按钮文案（列表头部操作）。
+pub const RSS_REMOVE: &str = "rss.remove";
+
+// ---- 搜索对话框 ----
+/// 搜索对话框标题。
+pub const SEARCH_DIALOG_TITLE: &str = "search.dialog_title";
+/// 搜索插件字段标签。
+pub const SEARCH_PLUGIN: &str = "search.plugin";
+/// 搜索分类字段标签。
+pub const SEARCH_CATEGORY: &str = "search.category";
+/// 搜索关键字字段标签。
+pub const SEARCH_KEYWORD: &str = "search.keyword";
+/// 执行搜索按钮。
+pub const SEARCH_RUN: &str = "search.run";
+/// 把搜索结果加入会话按钮。
+pub const SEARCH_ADD: &str = "search.add";
+/// 搜索结果分区标题。
+pub const SEARCH_RESULTS: &str = "search.results";
+/// 尚无搜索结果时的提示。
+pub const SEARCH_NO_RESULTS: &str = "search.no_results";
+/// 没有可用搜索插件时的提示。
+pub const SEARCH_NO_PLUGINS: &str = "search.no_plugins";
+/// 搜索能力边界说明（不支持 HTML 抓取型站点）。
+pub const SEARCH_UNSUPPORTED_HTML: &str = "search.unsupported_html";
+/// 搜索忙碌提示。
+pub const SEARCH_BUSY: &str = "search.busy";
+/// 搜索结果表“名称”列。
+pub const SEARCH_COL_NAME: &str = "search.col_name";
+/// 搜索结果表“大小”列。
+pub const SEARCH_COL_SIZE: &str = "search.col_size";
+/// 搜索结果表“种子”列。
+pub const SEARCH_COL_SEEDERS: &str = "search.col_seeders";
+/// 搜索结果表“下载”列。
+pub const SEARCH_COL_LEECHERS: &str = "search.col_leechers";
+/// 搜索结果表“来源”列。
+pub const SEARCH_COL_SOURCE: &str = "search.col_source";
+/// 搜索结果已加入会话提示。
+pub const SEARCH_ADDED: &str = "search.added";
+
+// ---- 种子制作对话框 ----
+/// 种子制作对话框标题。
+pub const CREATE_DIALOG_TITLE: &str = "create.dialog_title";
+/// 选择内容目录按钮。
+pub const CREATE_CHOOSE_DIR: &str = "create.choose_dir";
+/// 内容目录字段标签。
+pub const CREATE_ROOT_LABEL: &str = "create.root_label";
+/// 文件数标签。
+pub const CREATE_FILE_COUNT: &str = "create.file_count";
+/// 总大小标签。
+pub const CREATE_TOTAL_SIZE: &str = "create.total_size";
+/// 目录中没有文件时的提示。
+pub const CREATE_NO_FILES: &str = "create.no_files";
+/// 种子版本字段标签。
+pub const CREATE_VERSION: &str = "create.version";
+/// 种子版本：v1。
+pub const CREATE_VERSION_V1: &str = "create.version_v1";
+/// 种子版本：hybrid。
+pub const CREATE_VERSION_HYBRID: &str = "create.version_hybrid";
+/// 种子版本：v2。
+pub const CREATE_VERSION_V2: &str = "create.version_v2";
+/// 分片长度字段标签。
+pub const CREATE_PIECE_LENGTH: &str = "create.piece_length";
+/// 分片长度非法提示。
+pub const CREATE_PIECE_LENGTH_INVALID: &str = "create.piece_length_invalid";
+/// tracker 列表字段标签。
+pub const CREATE_TRACKERS: &str = "create.trackers";
+/// web seed 列表字段标签。
+pub const CREATE_WEB_SEEDS: &str = "create.web_seeds";
+/// 私有种子开关标签。
+pub const CREATE_PRIVATE: &str = "create.private";
+/// 注释字段标签。
+pub const CREATE_COMMENT: &str = "create.comment";
+/// 制作进度提示。
+pub const CREATE_BUSY: &str = "create.busy";
+/// “保存 .torrent”按钮。
+pub const CREATE_SAVE: &str = "create.save";
+/// “保存并加入会话”按钮。
+pub const CREATE_SAVE_AND_ADD: &str = "create.save_and_add";
+/// 种子已保存提示。
+pub const CREATE_SAVED: &str = "create.saved";
+/// 未选择内容目录时的提示。
+pub const CREATE_SELECT_DIR: &str = "create.select_dir";
+/// info hash (v1) 标签。
+pub const CREATE_INFO_HASH_V1: &str = "create.info_hash_v1";
+/// info hash (v2) 标签。
+pub const CREATE_INFO_HASH_V2: &str = "create.info_hash_v2";
+
+// ---- 日志面板 ----
+/// 主窗口“日志”页签。
+pub const TAB_LOGS: &str = "tab.logs";
+/// 日志级别过滤标签。
+pub const LOG_LEVEL: &str = "log.level";
+/// 日志关键字过滤标签。
+pub const LOG_KEYWORD: &str = "log.keyword";
+/// 日志任务过滤标签。
+pub const LOG_TASK: &str = "log.task";
+/// 日志任务过滤的“全部任务”项。
+pub const LOG_ALL_TASKS: &str = "log.all_tasks";
+/// 导出日志按钮。
+pub const LOG_EXPORT: &str = "log.export";
+/// 日志已导出提示。
+pub const LOG_EXPORTED: &str = "log.exported";
+/// 尚无日志时的提示。
+pub const LOG_NO_ENTRIES: &str = "log.no_entries";
+/// 日志面板忙碌提示。
+pub const LOG_BUSY: &str = "log.busy";
+/// 日志级别：调试。
+pub const LOG_LEVEL_DEBUG: &str = "log.level_debug";
+/// 日志级别：信息。
+pub const LOG_LEVEL_INFO: &str = "log.level_info";
+/// 日志级别：警告。
+pub const LOG_LEVEL_WARN: &str = "log.level_warn";
+/// 日志级别：错误。
+pub const LOG_LEVEL_ERROR: &str = "log.level_error";
+
+// ---- 统计对话框 ----
+/// 统计对话框标题。
+pub const STATS_DIALOG_TITLE: &str = "stats.dialog_title";
+/// 全局累计统计分区标题。
+pub const STATS_GLOBAL: &str = "stats.global";
+/// 全局累计下载标签。
+pub const STATS_SESSION_DOWNLOADED: &str = "stats.session_downloaded";
+/// 全局累计上传标签。
+pub const STATS_SESSION_UPLOADED: &str = "stats.session_uploaded";
+/// 全局累计运行时长标签。
+pub const STATS_TOTAL_UPTIME: &str = "stats.total_uptime";
+/// 全局累计添加任务数标签。
+pub const STATS_TORRENTS_ADDED: &str = "stats.torrents_added";
+/// 全局累计完成任务数标签。
+pub const STATS_TORRENTS_COMPLETED: &str = "stats.torrents_completed";
+/// 每任务统计分区标题。
+pub const STATS_TASKS: &str = "stats.tasks";
+/// 统计表“上传”列。
+pub const STATS_COL_UPLOADED: &str = "stats.col_uploaded";
+/// 统计表“下载”列。
+pub const STATS_COL_DOWNLOADED: &str = "stats.col_downloaded";
+/// 统计表“做种时长”列。
+pub const STATS_COL_SEEDING: &str = "stats.col_seeding";
+/// 统计表“完成次数”列。
+pub const STATS_COL_COMPLETED: &str = "stats.col_completed";
+/// 统计柱状图标题。
+pub const STATS_CHART: &str = "stats.chart";
+/// 导出统计文本按钮。
+pub const STATS_EXPORT_TEXT: &str = "stats.export_text";
+/// 导出统计 CSV 按钮。
+pub const STATS_EXPORT_CSV: &str = "stats.export_csv";
+/// 统计已导出提示。
+pub const STATS_EXPORTED: &str = "stats.exported";
+/// 尚无任务统计时的提示。
+pub const STATS_NO_TASKS: &str = "stats.no_tasks";
+
+// ---- 菜单（工具） ----
+/// 菜单“工具 → 搜索…”。
+pub const MENU_TOOLS_SEARCH: &str = "menu.tools_search";
+/// 菜单“工具 → 制作种子…”。
+pub const MENU_TOOLS_CREATE: &str = "menu.tools_create";
+/// 菜单“工具 → 统计…”。
+pub const MENU_TOOLS_STATS: &str = "menu.tools_stats";
+
+/// RSS 刷新完成提示，如 `刷新完成，新增 3 个条目`。
+pub fn rss_refresh_done(count: usize) -> String {
+    let count = count.to_string();
+    t_fmt("tmpl.rss_refresh_done", &[("count", &count)])
+}
+
+/// 搜索结果数量提示，如 `找到 12 条结果`。
+pub fn search_result_count(count: usize) -> String {
+    let count = count.to_string();
+    t_fmt("tmpl.search_result_count", &[("count", &count)])
+}
+
+/// 制作结果摘要，如 `12 个文件，共 34.5 MiB`。
+pub fn create_file_summary(count: usize, size: &str) -> String {
+    let count = count.to_string();
+    t_fmt("tmpl.create_file_summary", &[("count", &count), ("size", size)])
+}
+
+/// 种子保存提示，如 `种子已保存到 C:\\data\\x.torrent`。
+pub fn create_saved(path: &str) -> String {
+    t_fmt("tmpl.create_saved", &[("path", path)])
+}
+
+/// 统计导出提示，如 `统计已导出到 C:\\data\\stats.csv`。
+pub fn stats_exported(path: &str) -> String {
+    t_fmt("tmpl.stats_exported", &[("path", path)])
+}
+
+/// 日志导出提示，如 `日志已导出到 C:\\data\\logs.txt`。
+pub fn logs_exported(path: &str) -> String {
+    t_fmt("tmpl.logs_exported", &[("path", path)])
+}
 

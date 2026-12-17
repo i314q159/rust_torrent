@@ -17,6 +17,7 @@ use crate::session::{
     TorrentId, TorrentState, TorrentStatus,
 };
 
+use super::create::{CreateDialogState, show_create_dialog};
 use super::details::{DetailsAction, show_details_panel};
 use super::dialogs::{
     AddDialogState, AddPrefill, DeleteConfirmOutcome, DeleteConfirmState, MetaDialogKind,
@@ -24,9 +25,13 @@ use super::dialogs::{
     show_delete_confirm, show_meta_dialog, show_settings_dialog, show_url_dialog,
 };
 use super::icons::{self, Icon};
+use super::format;
+use super::logs::{LogPanelState, StatsDialogState, show_log_panel, show_stats_dialog};
 use super::instance::{StartupInput, parse_startup_args};
+use super::rss::{RssPanelState, show_rss_panel};
 use super::menubar::{self, MenuAction, ViewToggles};
 use super::sidebar;
+use super::search::{SearchDialogState, show_search_dialog};
 use super::state::{
     DetailTab, SelectionState, SortSpec, TorrentFilter, filtered_sorted,
 };
@@ -88,21 +93,23 @@ struct DetailsPending {
     receiver: oneshot::Receiver<Option<TorrentDetails>>,
 }
 
-/// 主窗口顶层页签：传输列表 / RSS 订阅。
+/// 主窗口顶层页签：传输列表 / RSS 订阅 / 日志。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MainTab {
     #[default]
     Transfer,
     Rss,
+    Logs,
 }
 
 impl MainTab {
-    pub const ALL: [MainTab; 2] = [MainTab::Transfer, MainTab::Rss];
+    pub const ALL: [MainTab; 3] = [MainTab::Transfer, MainTab::Rss, MainTab::Logs];
 
     pub fn label(self) -> &'static str {
         match self {
             MainTab::Transfer => t_static(strings::TAB_TRANSFER),
             MainTab::Rss => t_static(strings::TAB_RSS),
+            MainTab::Logs => t_static(strings::TAB_LOGS),
         }
     }
 
@@ -110,6 +117,7 @@ impl MainTab {
         match self {
             MainTab::Transfer => Icon::TabTransfer,
             MainTab::Rss => Icon::TabRss,
+            MainTab::Logs => Icon::TabLogs,
         }
     }
 }
@@ -143,8 +151,18 @@ pub struct TorrentApp {
     add_dialog: AddDialogState,
     /// “从 URL 下载”对话框状态。
     url_dialog: UrlDialogState,
-    /// 主窗口当前页签（传输 / RSS）。
+    /// 主窗口当前页签（传输 / RSS / 日志）。
     active_tab: MainTab,
+    /// RSS 面板状态（订阅 / 规则 / 条目）。
+    rss_panel: RssPanelState,
+    /// 日志面板状态。
+    log_panel: LogPanelState,
+    /// 搜索对话框状态。
+    search_dialog: SearchDialogState,
+    /// 种子制作对话框状态。
+    create_dialog: CreateDialogState,
+    /// 统计对话框状态。
+    stats_dialog: StatsDialogState,
     /// 工具栏搜索框是否锁定（切换筛选条件时保留搜索文本）。
     search_locked: bool,
     /// 详情面板“速度”面板是否展开。
@@ -271,6 +289,11 @@ impl TorrentApp {
             add_dialog,
             url_dialog: UrlDialogState::default(),
             active_tab: MainTab::Transfer,
+            rss_panel: RssPanelState::default(),
+            log_panel: LogPanelState::default(),
+            search_dialog: SearchDialogState::default(),
+            create_dialog: CreateDialogState::default(),
+            stats_dialog: StatsDialogState::default(),
             search_locked: false,
             details_speed_open: false,
             settings_dialog: SettingsDialogState::default(),
@@ -949,6 +972,9 @@ impl TorrentApp {
             || self.settings_dialog.open
             || self.delete_confirm.is_some()
             || self.about_open
+            || self.search_dialog.open
+            || self.create_dialog.open
+            || self.stats_dialog.open
     }
 
     /// Space 切换：选中任务中存在运行态（排队/下载中）则全部暂停，否则全部开始
@@ -1096,6 +1122,15 @@ impl TorrentApp {
                 // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
                 self.settings_dialog.reopen(&self.settings, &self.snapshot.auto_rules);
             }
+            MenuAction::Search => {
+                self.search_dialog.open_new();
+            }
+            MenuAction::CreateTorrent => {
+                self.create_dialog.open_new();
+            }
+            MenuAction::Stats => {
+                self.stats_dialog.open_new();
+            }
             MenuAction::About => self.about_open = true,
         }
     }
@@ -1144,7 +1179,8 @@ impl TorrentApp {
         let palette = theme::current(ui);
         let counts = [
             (MainTab::Transfer, self.snapshot.torrents.len()),
-            (MainTab::Rss, 0usize),
+            (MainTab::Rss, self.rss_panel.items.len()),
+            (MainTab::Logs, self.log_panel.entries.len()),
         ];
         let frame = egui::Frame::new()
             .fill(palette.tab_bar_bg)
@@ -1392,12 +1428,29 @@ impl TorrentApp {
 
     fn show_central(&mut self, ui: &mut egui::Ui) {
         if self.active_tab == MainTab::Rss {
+            let mut notices: Vec<UiNotice> = Vec::new();
             egui::CentralPanel::default().show(ui, |ui| {
-                let palette = theme::current(ui);
-                ui.centered_and_justified(|ui| {
-                    ui.label(egui::RichText::new(t(strings::RSS_EMPTY)).color(palette.weak_text));
-                });
+                show_rss_panel(ui, &mut self.rss_panel, &self.client, &mut notices);
             });
+            for notice in notices {
+                self.push_toast(notice.text, notice.is_error);
+            }
+            return;
+        }
+        if self.active_tab == MainTab::Logs {
+            let mut notices: Vec<UiNotice> = Vec::new();
+            let tasks: Vec<(TorrentId, String)> = self
+                .snapshot
+                .torrents
+                .iter()
+                .map(|status| (status.id, status.name.clone()))
+                .collect();
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_log_panel(ui, &mut self.log_panel, &self.client, &tasks, &mut notices);
+            });
+            for notice in notices {
+                self.push_toast(notice.text, notice.is_error);
+            }
             return;
         }
         let mut actions = Vec::new();
@@ -1431,6 +1484,7 @@ impl TorrentApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         menubar::show_about_dialog(ctx, &mut self.about_open);
         let mut notices: Vec<UiNotice> = Vec::new();
+        let download_dir = format::effective_download_dir(&self.settings);
         show_add_dialog(ctx, &mut self.add_dialog, &self.client, &mut notices);
         show_url_dialog(
             ctx,
@@ -1457,6 +1511,22 @@ impl TorrentApp {
             }
         }
         // 注册表写入结果由设置对话框写入 notice，这里取走转为 toast。
+        // 搜索、种子制作与统计对话框（M6 Task 4/6/7）。
+        show_search_dialog(
+            ctx,
+            &mut self.search_dialog,
+            &self.client,
+            &download_dir,
+            &mut notices,
+        );
+        show_create_dialog(
+            ctx,
+            &mut self.create_dialog,
+            &self.client,
+            &download_dir,
+            &mut notices,
+        );
+        show_stats_dialog(ctx, &mut self.stats_dialog, &self.client, &mut notices);
         if let Some((text, is_error)) = self.settings_dialog.notice.take() {
             self.push_toast(text, is_error);
         }
@@ -4192,7 +4262,7 @@ mod tests {
     }
 
     #[test]
-    fn main_tabs_switch_between_transfer_list_and_rss_placeholder() {
+    fn main_tabs_switch_between_transfer_list_rss_panel_and_log_panel() {
         let runtime = runtime();
         let _enter = runtime.enter();
         let mut app = app_with_snapshot(vec![status(1, TorrentState::Downloading, "one")]);
@@ -4214,9 +4284,17 @@ mod tests {
                 .any(|text| text == &strings::tab_count_label(&t(strings::TAB_RSS), 0)),
             "missing RSS tab label: {texts:?}"
         );
-        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_EMPTY)));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == &strings::tab_count_label(&t(strings::TAB_LOGS), 0)),
+            "missing log tab label: {texts:?}"
+        );
+        // 初始为传输页签：渲染任务表，不渲染 RSS 面板。
+        assert!(texts.iter().any(|text| text == t_static(strings::COL_SIZE)));
+        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_ITEMS)));
 
-        // 点击 RSS 页签：切换到 RSS 占位视图，隐藏任务表。
+        // 点击 RSS 页签：切换到 RSS 面板（订阅 / 规则 / 条目），隐藏任务表。
         let rss_label = strings::tab_count_label(&t(strings::TAB_RSS), 0);
         let rss_pos = rects
             .iter()
@@ -4237,10 +4315,38 @@ mod tests {
         let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
         let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
         let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
-        assert!(texts.iter().any(|text| text == t_static(strings::RSS_EMPTY)));
+        assert!(
+            texts.iter().any(|text| text == t_static(strings::RSS_ITEMS)),
+            "missing RSS items label: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == t_static(strings::RSS_FEEDS)));
         // 任务表头与任务行均不渲染（工具栏搜索字段“名称”与表头同名，故用列名/行名断言）。
         assert!(!texts.iter().any(|text| text == t_static(strings::COL_SIZE)));
         assert!(!texts.iter().any(|text| text == "one"));
+
+        // 点击“日志”页签：切换到日志面板（级别 / 关键字 / 任务过滤）。
+        let log_label = strings::tab_count_label(&t(strings::TAB_LOGS), 0);
+        let log_pos = rects
+            .iter()
+            .rev()
+            .find(|(text, _)| *text == log_label)
+            .map(|(_, rect)| rect.center())
+            .expect("log tab rect");
+        click_app_at(
+            &ctx,
+            &mut app,
+            log_pos,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+            1120.0,
+            720.0,
+        );
+        assert_eq!(app.active_tab, MainTab::Logs);
+        let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
+        let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
+        assert!(texts.iter().any(|text| text == t_static(strings::LOG_LEVEL)));
+        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_ITEMS)));
 
         // 点击回“传输”页签：恢复任务表。
         let transfer_label = strings::tab_count_label(&t(strings::TAB_TRANSFER), 1);
@@ -4265,7 +4371,7 @@ mod tests {
         let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
         assert!(texts.iter().any(|text| text == t_static(strings::COL_SIZE)));
         assert!(texts.iter().any(|text| text == "one"));
-        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_EMPTY)));
+        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_ITEMS)));
     }
 
     #[test]

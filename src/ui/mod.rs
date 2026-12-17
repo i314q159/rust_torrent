@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod config;
+pub mod create;
 pub mod details;
 pub mod dialogs;
 pub mod filter_bar;
@@ -13,8 +14,11 @@ mod icons;
 pub mod i18n;
 pub mod instance;
 pub mod integration;
+pub mod logs;
 pub mod menubar;
 pub mod paths;
+pub mod rss;
+pub mod search;
 pub mod sidebar;
 pub mod state;
 pub mod statusbar;

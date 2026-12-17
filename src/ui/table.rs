@@ -16,10 +16,18 @@ use super::i18n::{t, t_static};
 
 /// 数据行内部高度（不含 cell margin）。
 const ROW_HEIGHT: f32 = 24.0;
-/// 表头内部高度。
+/// 表头内部高度（表头单行显示时）。
 const HEADER_HEIGHT: f32 = 22.0;
+/// 表头内部高度（表头需要换行显示时）：两行 13px 文字加少量行距。
+///
+/// 宽度不足时表头文字换行而不是被截断，此高度保证换行后的两行都完整可见。
+const HEADER_HEIGHT_WRAPPED: f32 = 34.0;
 /// 表头排序箭头与标题之间的固定间距（箭头作为独立小部件，不占用标题文本宽度）。
 const HEADER_ARROW_GAP: f32 = 2.0;
+/// 表头文字左右各预留的余量（像素）。
+///
+/// 表头宽度按当前字体实测文字宽度后叠加该余量，保证文字完整显示且不贴单元格边缘。
+const HEADER_TEXT_PADDING: f32 = 4.0;
 
 // 列宽（内部宽度，不含 cell margin）。按 qBittorrent 默认 10 列顺序：
 // 名称、大小、进度、状态、种子、连接、下载速度、上传速度、剩余时间、分享率。
@@ -44,8 +52,10 @@ const COL_TAGS_WIDTH: f32 = 64.0;
 const COLUMN_COUNT: usize = 12;
 /// 列分隔线拖拽手柄的水平命中半径（像素）。
 const RESIZE_HANDLE_HALF_WIDTH: f32 = 4.0;
-/// 各列最小宽度（内部宽度，不含 cell margin）：用户拖拽分隔线时不会把列压得更窄，
-/// 且保证中文表头（选定大小/做种数/下载速度/上传速度/剩余时间/分享率）完整显示。
+/// 各列硬性下限宽度（内部宽度，不含 cell margin）。
+///
+/// 这是列宽的绝对下限：低于该值时表头文字换行显示（仍完整可见），不会被截断。
+/// 表头“单行完整显示”所需的宽度由 natural_column_widths 按当前字体实测得到。
 const COLUMN_MIN_WIDTHS: [f32; COLUMN_COUNT] = [
     56.0, // 名称
     52.0, // 选定大小
@@ -113,6 +123,39 @@ fn columns() -> [(&'static str, SortColumn); 12] {
     ]
 }
 
+/// 表头标题在当前字体下的实测宽度（像素）。
+///
+/// 表头文案随界面语言变化（中文与英文长度不同），字体也可能由系统回退提供，
+/// 因此不能只依赖硬编码的宽度估计：这里按当前语言、当前字体实测，
+/// 作为“表头文字完整显示”契约的依据。
+fn header_title_width(ui: &egui::Ui, title: &str) -> f32 {
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(title.to_owned(), font_id, egui::Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// 各列的自然宽度：实测表头文字宽度 + 余量，且不小于硬性下限。
+///
+/// 排序列还要为排序箭头预留空间，否则箭头会把标题挤出单元格。
+fn natural_column_widths(
+    ui: &egui::Ui,
+    sorted: Option<(SortColumn, SortDirection)>,
+) -> [f32; COLUMN_COUNT] {
+    let mut natural = COLUMN_MIN_WIDTHS;
+    for (index, (title, column)) in columns().iter().enumerate() {
+        let mut needed = header_title_width(ui, title) + HEADER_TEXT_PADDING;
+        if let Some((active, direction)) = sorted
+            && *column == active
+        {
+            needed += header_title_width(ui, sort_arrow_glyph(direction)) + HEADER_ARROW_GAP;
+        }
+        natural[index] = natural[index].max(needed);
+    }
+    natural
+}
+
 /// 右键菜单条目顺序（qBittorrent 风格：开始/暂停/重新校验 → 删除 → 复制名称 → 全选）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextMenuEntry {
@@ -159,12 +202,35 @@ fn table_columns_available_width(ui: &egui::Ui) -> f32 {
 }
 
 /// 把列宽调整为恰好填满可用宽度：名称列吸收剩余宽度；空间不足时从最右列起
-/// 依次收缩（不窄于最小宽度），使最小窗口下仍尽量完整显示全部列。
-fn fit_column_widths(widths: &mut [f32; COLUMN_COUNT], available: f32) {
+/// 依次收缩（先收到自然宽度，仍不足再收到硬性下限），使最小窗口下表头文字依旧完整显示。
+///
+/// - natural 为各列的自然宽度（实测表头文字宽度）：列宽不会被压到该宽度以下，
+///   因此表头文字始终有足够空间完整显示；
+/// - 极端情况下（自然宽度之和超过可用宽度）允许继续收缩到 COLUMN_MIN_WIDTHS，
+///   此时表头文字换行显示而不是被截断。
+fn fit_column_widths(
+    widths: &mut [f32; COLUMN_COUNT],
+    available: f32,
+    natural: &[f32; COLUMN_COUNT],
+) {
     let others: f32 = widths[1..].iter().sum();
     widths[0] = (available - others).max(COLUMN_MIN_WIDTHS[0]);
     let mut excess = widths.iter().sum::<f32>() - available;
     if excess > 0.0 {
+        // 第一轮：收缩到自然宽度（表头仍为单行完整显示）。
+        for index in (1..COLUMN_COUNT).rev() {
+            let target = natural[index].max(COLUMN_MIN_WIDTHS[index]);
+            let shrinkable = (widths[index] - target).max(0.0);
+            let shrink = shrinkable.min(excess);
+            widths[index] -= shrink;
+            excess -= shrink;
+            if excess <= 0.0 {
+                break;
+            }
+        }
+    }
+    if excess > 0.0 {
+        // 第二轮：仍不足时收缩到硬性下限（表头换行显示，不会被截断）。
         for index in (1..COLUMN_COUNT).rev() {
             let shrinkable = (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0);
             let shrink = shrinkable.min(excess);
@@ -177,8 +243,12 @@ fn fit_column_widths(widths: &mut [f32; COLUMN_COUNT], available: f32) {
     }
 }
 
-/// 读取并校正列宽：过滤非有限值/低于最小宽度的脏数据，再按本帧可用宽度重新填充。
-fn load_column_widths(ui: &egui::Ui, available: f32) -> [f32; COLUMN_COUNT] {
+/// 读取并校正列宽：过滤非有限值/低于下限宽度的脏数据，再按本帧可用宽度重新填充。
+fn load_column_widths(
+    ui: &egui::Ui,
+    available: f32,
+    natural: &[f32; COLUMN_COUNT],
+) -> [f32; COLUMN_COUNT] {
     let mut widths = ui
         .ctx()
         .data(|data| data.get_temp::<[f32; COLUMN_COUNT]>(column_widths_id()))
@@ -189,7 +259,7 @@ fn load_column_widths(ui: &egui::Ui, available: f32) -> [f32; COLUMN_COUNT] {
         }
         *width = width.max(COLUMN_MIN_WIDTHS[index]);
     }
-    fit_column_widths(&mut widths, available);
+    fit_column_widths(&mut widths, available, natural);
     widths
 }
 
@@ -200,17 +270,21 @@ fn store_column_widths(ui: &egui::Ui, widths: [f32; COLUMN_COUNT]) {
 }
 
 /// 拖拽第 `boundary` 条列分隔线（位于第 `boundary` 列右侧）：按 Excel 习惯让分隔线
-/// 跟随指针——向左拖时左侧列收窄（不窄于最小宽度），空出的宽度补给右侧相邻列；
-/// 向右拖时左侧列变宽，从右侧相邻列起依次让出宽度（相邻列到最小宽度后由更右侧的列继续
-/// 让出，直到指针位置或右侧全部到达最小宽度）。拖拽过程中其余无关列宽保持不变。
+/// 跟随指针——向左拖时左侧列收窄（不窄于该列下限），空出的宽度补给右侧相邻列；
+/// 向右拖时左侧列变宽，从右侧相邻列起依次让出宽度（相邻列到下限后由更右侧的列继续
+/// 让出，直到指针位置或右侧全部到达下限）。拖拽过程中其余无关列宽保持不变。
 ///
 /// 名称列（索引 0）是自适应剩余宽度的列：其宽度由 `fit_column_widths` 在下一帧重算，
 /// 因此向右拖时压缩右侧列即可让名称列变宽，向左拖时扩充右侧相邻列即可让名称列变窄。
-/// 返回实际生效的宽度变化（受各列最小宽度限制）。
+/// 返回实际生效的宽度变化（受各列下限限制）。
+///
+/// `floor` 为各列的宽度下限：使用实测的自然宽度（表头文字完整显示所需的宽度），
+/// 保证用户拖拽也不会把表头压到文字宽度以下。
 fn resize_column_widths(
     widths: &mut [f32; COLUMN_COUNT],
     boundary: usize,
     delta: f32,
+    floor: &[f32; COLUMN_COUNT],
 ) -> f32 {
     if boundary + 1 >= COLUMN_COUNT || !delta.is_finite() || delta == 0.0 {
         return 0.0;
@@ -219,7 +293,7 @@ fn resize_column_widths(
         let mut remaining = delta;
         let mut absorbed = 0.0;
         for index in boundary + 1..COLUMN_COUNT {
-            let shrinkable = (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0);
+            let shrinkable = (widths[index] - floor[index]).max(0.0);
             let shrink = shrinkable.min(remaining);
             widths[index] -= shrink;
             remaining -= shrink;
@@ -233,7 +307,7 @@ fn resize_column_widths(
         }
         absorbed
     } else {
-        let shrinkable = (widths[boundary] - COLUMN_MIN_WIDTHS[boundary]).max(0.0);
+        let shrinkable = (widths[boundary] - floor[boundary]).max(0.0);
         let shrink = (-delta).min(shrinkable);
         if boundary == 0 {
             // 名称列宽度在下一帧由剩余空间重算，这里扩大相邻列使其相应收窄。
@@ -297,6 +371,8 @@ pub fn show_task_table_with_empty_hint(
     // 列宽状态：在表格渲染前按可用宽度与已保存的用户拖拽结果计算本帧各列宽度，
     // 渲染后再应用分隔线拖拽（下一帧生效）。
     let mut column_widths = DEFAULT_COLUMN_WIDTHS;
+    // 各列自然宽度（实测表头文字宽度）：表头高度决策与列宽拖拽下限都依赖它。
+    let mut natural_widths = COLUMN_MIN_WIDTHS;
     #[cfg(test)]
     let capture_rects = probe::is_active();
 
@@ -340,7 +416,19 @@ pub fn show_task_table_with_empty_hint(
         // 表格主体再包一层无内边距 base_bg Frame，确保偶数行（无斑马纹）也显示列表底色。
         egui::Frame::new().fill(palette.base_bg).show(ui, |ui| {
             let available_columns_width = table_columns_available_width(ui);
-            column_widths = load_column_widths(ui, available_columns_width);
+            // 表头宽度按当前字体实测（切换语言后文案长度会变），据此决定列宽与表头高度。
+            natural_widths = natural_column_widths(ui, current_sort.map(|spec| (spec.column, spec.direction)));
+            column_widths = load_column_widths(ui, available_columns_width, &natural_widths);
+            // 有列宽小于其自然宽度时表头会换行显示：此时用更高的表头容纳两行文字。
+            let header_height = if column_widths
+                .iter()
+                .enumerate()
+                .any(|(index, width)| *width + 0.5 < natural_widths[index])
+            {
+                HEADER_HEIGHT_WRAPPED
+            } else {
+                HEADER_HEIGHT
+            };
             let mut builder = TableBuilder::new(ui)
                 .id_salt("task_table")
                 .striped(true)
@@ -351,7 +439,7 @@ pub fn show_task_table_with_empty_hint(
                 builder = builder.column(Column::exact(width));
             }
 
-            let table = builder.header(HEADER_HEIGHT, |mut header| {
+            let table = builder.header(header_height, |mut header| {
                 for (title, column) in columns() {
                     let (_, response) = header.col(|ui| {
                         paint_header_hover(ui);
@@ -377,13 +465,14 @@ pub fn show_task_table_with_empty_hint(
                                     let _ = &arrow_response;
                                     ui.add_space(HEADER_ARROW_GAP);
                                 }
+                                // 表头文字换行而不是被截断：任何窗口宽度下表头都完整可见。
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(title)
                                             .strong()
                                             .color(palette.text),
                                     )
-                                    .truncate(),
+                                    .wrap(),
                                 );
                             },
                         );
@@ -646,7 +735,12 @@ pub fn show_task_table_with_empty_hint(
                 .on_hover_cursor(egui::CursorIcon::ResizeColumn);
             if response.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-                resize_column_widths(&mut column_widths, boundary, response.drag_delta().x);
+                resize_column_widths(
+                    &mut column_widths,
+                    boundary,
+                    response.drag_delta().x,
+                    &natural_widths,
+                );
             }
             if response.hovered() || response.dragged() {
                 ui.painter().vline(
@@ -2308,13 +2402,13 @@ mod tests {
     #[test]
     fn column_width_helpers_fill_available_and_clamp_to_minimums() {
         let mut widths = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut widths, 700.0);
+        fit_column_widths(&mut widths, 700.0, &COLUMN_MIN_WIDTHS);
         let total: f32 = widths.iter().sum();
         assert!((total - 700.0).abs() < 0.01);
         assert_eq!(widths[0], 700.0 - widths[1..].iter().sum::<f32>());
 
         let mut narrow = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut narrow, 580.0);
+        fit_column_widths(&mut narrow, 580.0, &COLUMN_MIN_WIDTHS);
         assert!((narrow.iter().sum::<f32>() - 580.0).abs() < 0.01);
         assert_eq!(narrow[0], COLUMN_MIN_WIDTHS[0]);
         for (index, width) in narrow.iter().enumerate() {
@@ -2323,64 +2417,64 @@ mod tests {
 
         // 可用宽度小于全部最小宽度之和时保持最小宽度，不再继续压缩。
         let mut tiny = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut tiny, 100.0);
+        fit_column_widths(&mut tiny, 100.0, &COLUMN_MIN_WIDTHS);
         assert_eq!(tiny, COLUMN_MIN_WIDTHS);
     }
 
     #[test]
     fn resize_column_widths_moves_boundary_with_adjacent_column() {
         let mut widths = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut widths, 900.0);
+        fit_column_widths(&mut widths, 900.0, &COLUMN_MIN_WIDTHS);
         let total: f32 = widths.iter().sum();
         let name_before = widths[0];
 
         // 名称|大小：向右拖 20 → 大小列先让出到最小宽度，进度列再让出剩余部分；
         // 名称列作为自适应列在 fit 后相应变宽；除名称列外的其他列宽度不受影响。
         let size_shrinkable = COL_SIZE_WIDTH - COLUMN_MIN_WIDTHS[1];
-        assert_eq!(resize_column_widths(&mut widths, 0, 20.0), 20.0);
+        assert_eq!(resize_column_widths(&mut widths, 0, 20.0, &COLUMN_MIN_WIDTHS), 20.0);
         assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1]);
         assert_eq!(widths[2], COL_PROGRESS_WIDTH - (20.0 - size_shrinkable));
         assert_eq!(widths[3], COL_STATE_WIDTH);
         assert_eq!(widths[0], name_before, "名称列宽度由下一帧 fit 重算");
-        fit_column_widths(&mut widths, 900.0);
+        fit_column_widths(&mut widths, 900.0, &COLUMN_MIN_WIDTHS);
         assert_eq!(widths[0], name_before + 20.0);
         assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
 
         // 向左拖 20 → 空出的宽度补给右侧相邻列（大小列回到 60+20），名称列恢复原宽。
-        assert_eq!(resize_column_widths(&mut widths, 0, -20.0), -20.0);
+        assert_eq!(resize_column_widths(&mut widths, 0, -20.0, &COLUMN_MIN_WIDTHS), -20.0);
         assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1] + 20.0);
-        fit_column_widths(&mut widths, 900.0);
+        fit_column_widths(&mut widths, 900.0, &COLUMN_MIN_WIDTHS);
         assert_eq!(widths[0], name_before);
         assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
 
         // 大小|进度：向右拖 10 → 大小 +10，进度 -10，其余列不变。
         let mut widths = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut widths, 900.0);
+        fit_column_widths(&mut widths, 900.0, &COLUMN_MIN_WIDTHS);
         let progress_before = widths[2];
-        assert_eq!(resize_column_widths(&mut widths, 1, 10.0), 10.0);
+        assert_eq!(resize_column_widths(&mut widths, 1, 10.0, &COLUMN_MIN_WIDTHS), 10.0);
         assert_eq!(widths[1], COL_SIZE_WIDTH + 10.0);
         assert_eq!(widths[2], progress_before - 10.0);
         assert_eq!(widths[0], name_before);
         assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
 
         // 向左拖 10 → 大小列收窄回默认，进度列恢复原宽。
-        assert_eq!(resize_column_widths(&mut widths, 1, -10.0), -10.0);
+        assert_eq!(resize_column_widths(&mut widths, 1, -10.0, &COLUMN_MIN_WIDTHS), -10.0);
         assert_eq!(widths[1], COL_SIZE_WIDTH);
         assert_eq!(widths[2], progress_before);
 
         // 向左拖到左列最小宽度后停止，空出的宽度只补给相邻列。
         widths[1] = COLUMN_MIN_WIDTHS[1] + 5.0;
-        assert_eq!(resize_column_widths(&mut widths, 1, -100.0), -5.0);
+        assert_eq!(resize_column_widths(&mut widths, 1, -100.0, &COLUMN_MIN_WIDTHS), -5.0);
         assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1]);
         assert_eq!(widths[2], progress_before + 5.0);
 
         // 向右拖到右侧全部最小宽度后停止。
         let mut widths = DEFAULT_COLUMN_WIDTHS;
-        fit_column_widths(&mut widths, 900.0);
+        fit_column_widths(&mut widths, 900.0, &COLUMN_MIN_WIDTHS);
         let max_growth: f32 = (1..COLUMN_COUNT)
             .map(|index| (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0))
             .sum();
-        let applied = resize_column_widths(&mut widths, 0, 100_000.0);
+        let applied = resize_column_widths(&mut widths, 0, 100_000.0, &COLUMN_MIN_WIDTHS);
         assert_eq!(applied, max_growth);
         for index in 1..COLUMN_COUNT {
             assert_eq!(widths[index], COLUMN_MIN_WIDTHS[index]);
@@ -2456,6 +2550,55 @@ mod tests {
             .iter()
             .map(|(_, column)| header_from(headers, *column).width())
             .sum()
+    }
+
+    /// 表头宽度契约：表头文字在任何可用宽度下都完整可见。
+    ///
+    /// 表头宽度按当前字体实测文字宽度得到（natural_column_widths），列宽不会被压到
+    /// 该宽度以下，因此文字既不会被截断也不会被迫换行；空间不足时允许收缩到硬性下限，
+    /// 此时表头换行显示（HEADER_HEIGHT_WRAPPED）而不是被截断。
+    #[test]
+    fn header_columns_keep_header_text_fully_visible() {
+        let rows = vec![row(1, "alpha")];
+        for width in [900.0_f32, 800.0, 700.0, 640.0, 600.0] {
+            let ctx = egui::Context::default();
+            let mut selection = SelectionState::new();
+            let mut sort = None;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 320.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            // 与渲染使用同一字体度量实测表头文字宽度。
+            let mut measured: Vec<f32> = Vec::new();
+            let output = ctx.run_ui(input, |ui| {
+                measured = columns()
+                    .iter()
+                    .map(|(title, _)| header_title_width(ui, title))
+                    .collect();
+            });
+            output.drop_without_applying_deltas();
+            assert_eq!(measured.len(), COLUMN_COUNT);
+
+            probe::start();
+            let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+            let _ = frame_on_screen(&ctx, &rows, &mut selection, &mut sort, Vec::new(), screen);
+            let rects = probe::take().expect("table rects should be captured");
+            for (index, (title, column)) in columns().iter().enumerate() {
+                let rect = header_from(&rects.headers, *column);
+                let text_width = measured[index];
+                assert!(
+                    rect.width() + 0.5 >= text_width,
+                    "header {title} truncated at {width}px: cell={} text={text_width}",
+                    rect.width()
+                );
+                assert!(
+                    rect.width() + 0.5 >= COLUMN_MIN_WIDTHS[index],
+                    "header {title} narrower than hard floor at {width}px: {}",
+                    rect.width()
+                );
+            }
+        }
     }
 
     fn assert_headers_not_below_minimums(headers: &[(SortColumn, egui::Rect)]) {

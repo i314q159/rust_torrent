@@ -70,6 +70,7 @@ pub enum Icon {
     // ---- 主窗口页签 ----
     TabTransfer,
     TabRss,
+    TabLogs,
     // ---- 详情页签与速度按钮 ----
     DetailsGeneral,
     DetailsTracker,
@@ -106,6 +107,7 @@ fn semantic_color(icon: Icon) -> Color32 {
         | Icon::Search
         | Icon::TabTransfer
         | Icon::TabRss
+        | Icon::TabLogs
         | Icon::DetailsGeneral
         | Icon::DetailsTracker
         | Icon::DetailsPeers
@@ -217,6 +219,7 @@ fn paint_shape(painter: &Painter, center: Pos2, s: f32, icon: Icon, color: Color
         Icon::Search => paint_search(painter, center, s, color),
         Icon::Lock => paint_lock(painter, center, s, color),
         Icon::TabRss => paint_rss(painter, center, s, color),
+        Icon::TabLogs => paint_logs(painter, center, s, color),
         Icon::DetailsGeneral => {
             painter.circle_stroke(center, 5.8 * s, Stroke::new(1.8 * s, color));
             paint_info_glyph(painter, center, s, color);
@@ -728,6 +731,23 @@ fn paint_rss(painter: &Painter, center: Pos2, s: f32, color: Color32) {
     }
 }
 
+/// 日志图标（文档外框 + 三条文本线）。
+fn paint_logs(painter: &Painter, center: Pos2, s: f32, color: Color32) {
+    let frame = vec![
+        at(center, s, -5.0, -6.0),
+        at(center, s, 5.0, -6.0),
+        at(center, s, 5.0, 6.0),
+        at(center, s, -5.0, 6.0),
+    ];
+    painter.add(Shape::closed_line(frame, Stroke::new(1.8 * s, color)));
+    for offset in [-2.4_f32, 0.6, 3.6] {
+        painter.add(Shape::line(
+            vec![at(center, s, -2.8, offset), at(center, s, 2.8, offset)],
+            Stroke::new(1.6 * s, color),
+        ));
+    }
+}
+
 /// 信息图标内部（白色 i）。
 fn paint_info_glyph(painter: &Painter, center: Pos2, s: f32, color: Color32) {
     painter.circle_filled(at(center, s, 0.0, -3.4), 1.15 * s, color);
@@ -844,7 +864,7 @@ fn paint_globe_colored(painter: &Painter, center: Pos2, s: f32) {
 mod tests {
     use super::*;
 
-    const ALL_ICONS: [Icon; 36] = [
+    const ALL_ICONS: [Icon; 37] = [
         Icon::AddLink,
         Icon::AddFile,
         Icon::Delete,
@@ -876,6 +896,7 @@ mod tests {
         Icon::Lock,
         Icon::TabTransfer,
         Icon::TabRss,
+        Icon::TabLogs,
         Icon::DetailsGeneral,
         Icon::DetailsTracker,
         Icon::DetailsPeers,

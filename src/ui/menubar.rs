@@ -41,6 +41,12 @@ pub enum MenuAction {
     ToggleDetails,
     /// 工具 → 选项…
     Options,
+    /// 工具 → 搜索…
+    Search,
+    /// 工具 → 制作种子…
+    CreateTorrent,
+    /// 工具 → 统计…
+    Stats,
     /// 帮助 → 关于…
     About,
 }
@@ -156,6 +162,19 @@ pub fn show_menu_bar(
                 ui.menu_button(t(strings::MENU_TOOLS), |ui| {
                     if menu_action_item(ui, &t(strings::MENU_TOOLS_OPTIONS), true) {
                         action = Some(MenuAction::Options);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if menu_action_item(ui, &t(strings::MENU_TOOLS_SEARCH), true) {
+                        action = Some(MenuAction::Search);
+                        ui.close();
+                    }
+                    if menu_action_item(ui, &t(strings::MENU_TOOLS_CREATE), true) {
+                        action = Some(MenuAction::CreateTorrent);
+                        ui.close();
+                    }
+                    if menu_action_item(ui, &t(strings::MENU_TOOLS_STATS), true) {
+                        action = Some(MenuAction::Stats);
                         ui.close();
                     }
                 });
