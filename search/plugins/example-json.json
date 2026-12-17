@@ -1,0 +1,14 @@
+{
+  "name": "example-json",
+  "url": "http://127.0.0.1:8080/search?q={query}&c={category}",
+  "kind": "json",
+  "categories": ["all", "movies", "tv", "software", "music", "books"],
+  "fields": {
+    "title": "$.title",
+    "size": "$.size",
+    "seeders": "$.seeders",
+    "leechers": "$.leechers",
+    "magnet": "$.magnet",
+    "torrent_url": "$.download"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "example-rss",
+  "url": "http://127.0.0.1:8080/rss?q={query}&c={category}",
+  "kind": "rss",
+  "categories": ["all", "movies", "tv", "software", "music", "books"]
+}
