@@ -180,6 +180,10 @@ pub struct TorrentStorage {
     owned_v1: Mutex<Vec<bool>>,
     /// v2 展平分片完成位图（长度 = 各 v2 文件分片数之和）。
     owned_v2: Mutex<Vec<bool>>,
+    /// 懒创建模式（[`TorrentStorage::open_lazy`]）：打开时不创建任何目录/文件，
+    /// 首次写入才按需创建；缺失文件的读/校验/统计一律按全 0 处理。
+    /// `open`/`open_selected` 为 `false`，保持立即创建的原语义。
+    lazy: bool,
 }
 
 impl TorrentStorage {
@@ -196,6 +200,36 @@ impl TorrentStorage {
         meta: &TorrentMeta,
         save_path: impl AsRef<Path>,
         selected: &[bool],
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(meta, save_path, selected, false)
+    }
+
+    /// 懒创建打开：打开时**不创建任何目录或文件**，只记录布局与文件选择；
+    /// 首次 [`TorrentStorage::write_block`] 触及某文件时才创建该文件（含父目录）
+    /// 并按声明长度 `set_len`。
+    ///
+    /// 未创建文件的行为：
+    /// - [`TorrentStorage::read_block`] 与 [`TorrentStorage::verify_piece`]
+    ///   （含 [`TorrentStorage::verify_piece_v2`]）按全 0 字节处理；
+    /// - [`TorrentStorage::verify_file_root`] 按声明长度的全零文件计算 Merkle 根；
+    /// - [`TorrentStorage::file_stats`] 返回 `(path, 0, None)`。
+    ///
+    /// `selected` 语义与 [`TorrentStorage::open_selected`] 完全一致（长度必须等于
+    /// `meta.files.len()`，否则返回 [`StorageError::InvalidSelection`] 且不触碰文件系统）。
+    /// 已存在于磁盘上的文件不受影响：写入时以不截断方式打开并在长度不符时 `set_len`。
+    pub fn open_lazy(
+        meta: &TorrentMeta,
+        save_path: impl AsRef<Path>,
+        selected: &[bool],
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(meta, save_path, selected, true)
+    }
+
+    fn open_inner(
+        meta: &TorrentMeta,
+        save_path: impl AsRef<Path>,
+        selected: &[bool],
+        lazy: bool,
     ) -> Result<Self, StorageError> {
         if selected.len() != meta.files.len() {
             return Err(StorageError::InvalidSelection(format!(
@@ -224,7 +258,8 @@ impl TorrentStorage {
             if entry.padding {
                 optional = true;
             }
-            if !optional {
+            // 懒创建模式下所有文件都推迟到首次写入时创建，打开阶段不触碰文件系统。
+            if !optional && !lazy {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -273,6 +308,7 @@ impl TorrentStorage {
             v2_files,
             owned_v1,
             owned_v2,
+            lazy,
         })
     }
 
@@ -308,6 +344,59 @@ impl TorrentStorage {
             .collect();
         self.piece_map
             .piece_span(piece, self.total_length, &file_lengths, &real_files)
+    }
+
+    /// 第 `piece` 片覆盖的所有真实文件当前是否都未在磁盘上创建（路径不存在）。
+    ///
+    /// - 越界分片返回 `false`（调用方应先用 [`TorrentStorage::piece_count`] 过滤）；
+    /// - 纯 padding 分片不覆盖任何真实文件（BEP 47，恒为全零、不落盘），返回 `true`；
+    /// - 只要有一个被覆盖文件已存在（含目录或非 `NotFound` 的元数据错误）即返回 `false`，
+    ///   保守地让调用方走读盘校验，避免跳过可能含数据的分片。
+    pub fn piece_files_uncreated(&self, piece: u32) -> bool {
+        if piece as usize >= self.piece_count() as usize {
+            return false;
+        }
+        let spans = self.piece_span(piece);
+        if spans.is_empty() {
+            // 纯 padding 分片：无真实文件可创建，按“未创建”处理。
+            return true;
+        }
+        for (file_index, _, _) in spans {
+            let Some(file) = self.files.get(file_index) else {
+                return false;
+            };
+            if !is_file_absent(&file.path) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 启动校验 / 重新校验的跳过判定：分片覆盖的文件全部未创建，**且** resume 位图中
+    /// 该分片未拥有（`resume_owned == false`）时返回 `true`，表示无需读盘哈希、可直接跳过。
+    ///
+    /// `resume_owned` 必须与调用方遍历的分片空间同序：
+    /// - v1-only / hybrid：v1 全局分片位（session 侧 `load_resume_owned` 得到的 `Vec<bool>`，
+    ///   长度等于 [`TorrentStorage::piece_count`]）；
+    /// - v2-only：v2 展平分片位（与 [`TorrentStorage::owned_v2_bitmap`] 同序）。
+    ///
+    /// 注意：storage 自身的 `owned_v1`/`owned_v2` 位图在启动时为空、且会在 `verify_piece`
+    /// 成功后被置位，不能代表 resume 持久化状态，因此 resume 拥有位必须由调用方显式传入。
+    /// 越界分片返回 `false`（不跳过，交由校验路径返回 `InvalidPiece`）。
+    pub fn piece_is_uncreated_and_unowned(&self, piece: u32, resume_owned: bool) -> bool {
+        !resume_owned && self.piece_files_uncreated(piece)
+    }
+
+    /// 批量版本：按 [`TorrentStorage::piece_count`] 顺序对每个分片返回是否应跳过；
+    /// `resume_owned` 长度不足时缺失位按 `false`（视为 resume 未拥有）处理。
+    pub fn uncreated_unowned_skip_bitmap(&self, resume_owned: &[bool]) -> Vec<bool> {
+        let count = self.piece_count() as usize;
+        let mut skip = Vec::with_capacity(count);
+        for piece in 0..count as u32 {
+            let owned = resume_owned.get(piece as usize).copied().unwrap_or(false);
+            skip.push(self.piece_is_uncreated_and_unowned(piece, owned));
+        }
+        skip
     }
 
     /// v2 文件 Merkle 信息（按 file_index 顺序）；v1-only 为空。
@@ -551,8 +640,10 @@ impl TorrentStorage {
                         handle.read_exact(&mut out[filled..filled + take])?;
                     }
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
-                    // 尚未创建的可选文件按全 0 处理；out 已初始化为 0。
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound && (file.optional || self.lazy) =>
+                {
+                    // 尚未创建的可选/懒创建文件按全 0 处理；out 已初始化为 0。
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -658,8 +749,10 @@ impl TorrentStorage {
                 handle.seek(SeekFrom::Start(local_offset))?;
                 handle.read_exact(&mut out)?;
             }
-            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
-                // 尚未创建的可选文件按全 0 处理。
+            Err(error)
+                if error.kind() == ErrorKind::NotFound && (file.optional || self.lazy) =>
+            {
+                // 尚未创建的可选/懒创建文件按全 0 处理。
             }
             Err(error) => return Err(error.into()),
         }
@@ -695,36 +788,21 @@ impl TorrentStorage {
             .files
             .get(file_index)
             .ok_or_else(|| StorageError::OutOfBounds(format!("file index {file_index} missing")))?;
-        let bytes = match std::fs::read(&file.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => return Ok(false),
+        let root = match std::fs::read(&file.path) {
+            Ok(bytes) => compute_file_root(&bytes, info),
+            Err(error) if error.kind() == ErrorKind::NotFound && self.lazy => {
+                // 懒创建：未创建文件按声明长度的全零文件计算 Merkle 根（不分配整文件）。
+                compute_zero_file_root(file.length, info)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
+                // 既有语义：非懒模式下未选中的可选文件缺失时直接判失败。
+                return Ok(false);
+            }
             Err(error) => return Err(error.into()),
         };
-        let blocks_per_piece = (info.piece_length as usize) / V2_BLOCK_SIZE;
-        let mut piece_roots = Vec::new();
-        for chunk in bytes.chunks(info.piece_length as usize) {
-            let mut leaves: Vec<[u8; 32]> = chunk.chunks(V2_BLOCK_SIZE).map(v2_block_hash).collect();
-            if info.piece_count <= 1 {
-                // 单分片文件：叶子补到实际块数的下一个 2 的幂（参考生成器行为）。
-                let target = leaves.len().next_power_of_two();
-                leaves.resize(target, [0u8; 32]);
-            } else {
-                // 多分片文件：每片子树补到 blocks_per_piece。
-                leaves.resize(blocks_per_piece, [0u8; 32]);
-            }
-            piece_roots.push(merkle_root(&leaves));
-        }
-        if piece_roots.is_empty() {
+        // 空文件（无分片）与既有行为一致：校验不通过。
+        let Some(root) = root else {
             return Ok(false);
-        }
-        let root = if piece_roots.len() == 1 {
-            piece_roots[0]
-        } else {
-            // 多分片文件根：分片层补零到下一个 2 的幂，补的是“零分片根”。
-            let zero_piece_root = merkle_root(&vec![[0u8; 32]; blocks_per_piece]);
-            let target = piece_roots.len().next_power_of_two();
-            piece_roots.resize(target, zero_piece_root);
-            merkle_root(&piece_roots)
         };
         Ok(root == info.root)
     }
@@ -769,7 +847,8 @@ impl TorrentStorage {
                 handle.seek(SeekFrom::Start(start))?;
                 handle.read_exact(&mut out)?;
             }
-            Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {}
+            Err(error)
+                if error.kind() == ErrorKind::NotFound && (file.optional || self.lazy) => {}
             Err(error) => return Err(error.into()),
         }
         Ok(out)
@@ -895,6 +974,87 @@ fn open_file_for_write(file: &StoredFile) -> Result<std::fs::File, StorageError>
         handle.set_len(file.length)?;
     }
     Ok(handle)
+}
+
+/// 路径是否不存在（仅 `NotFound` 视为未创建；权限等其他错误返回 `false`，
+/// 让调用方保守地走正常读盘/报错路径）。
+fn is_file_absent(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
+}
+
+/// 由完整文件字节计算 BEP 52 文件 Merkle 根；空文件（无分片）返回 `None`。
+/// 逻辑与历史 `verify_file_root` 内联实现保持一致，供已创建文件与全零文件共用。
+fn compute_file_root(bytes: &[u8], info: &V2FileInfo) -> Option<[u8; 32]> {
+    let blocks_per_piece = (info.piece_length as usize) / V2_BLOCK_SIZE;
+    let mut piece_roots = Vec::new();
+    for chunk in bytes.chunks(info.piece_length as usize) {
+        piece_roots.push(piece_root_for_chunk(chunk, info, blocks_per_piece));
+    }
+    combine_piece_roots(piece_roots, blocks_per_piece)
+}
+
+/// 未创建文件按声明长度的全零内容计算 Merkle 根。
+///
+/// 不分配整个文件（可能达数十 GiB）：复用一块分片大小的零缓冲逐片喂入同一套
+/// 分片根计算；`length == 0` 或分片长度非法时返回 `None`（与空文件校验一致）。
+fn compute_zero_file_root(length: u64, info: &V2FileInfo) -> Option<[u8; 32]> {
+    let piece_len = info.piece_length as usize;
+    if length == 0 || piece_len == 0 {
+        return None;
+    }
+    let blocks_per_piece = piece_len / V2_BLOCK_SIZE;
+    let zero_chunk = vec![0u8; piece_len];
+    let mut piece_roots = Vec::new();
+    let mut start = 0u64;
+    while start < length {
+        let chunk_len = (length - start).min(piece_len as u64) as usize;
+        piece_roots.push(piece_root_for_chunk(
+            &zero_chunk[..chunk_len],
+            info,
+            blocks_per_piece,
+        ));
+        start += chunk_len as u64;
+    }
+    combine_piece_roots(piece_roots, blocks_per_piece)
+}
+
+/// 计算单个文件分片（`piece_length` 内的一段字节）的 Merkle 根。
+fn piece_root_for_chunk(
+    chunk: &[u8],
+    info: &V2FileInfo,
+    blocks_per_piece: usize,
+) -> [u8; 32] {
+    let mut leaves: Vec<[u8; 32]> = chunk
+        .chunks(V2_BLOCK_SIZE)
+        .map(v2_block_hash)
+        .collect();
+    if info.piece_count <= 1 {
+        // 单分片文件：叶子补到实际块数的下一个 2 的幂（参考生成器行为）。
+        let target = leaves.len().next_power_of_two();
+        leaves.resize(target, [0u8; 32]);
+    } else {
+        // 多分片文件：每片子树补到 blocks_per_piece。
+        leaves.resize(blocks_per_piece, [0u8; 32]);
+    }
+    merkle_root(&leaves)
+}
+
+/// 由各分片根组合出文件根；无分片（空文件）返回 `None`。
+fn combine_piece_roots(
+    mut piece_roots: Vec<[u8; 32]>,
+    blocks_per_piece: usize,
+) -> Option<[u8; 32]> {
+    if piece_roots.is_empty() {
+        return None;
+    }
+    if piece_roots.len() == 1 {
+        return Some(piece_roots[0]);
+    }
+    // 多分片文件根：分片层补零到下一个 2 的幂，补的是“零分片根”。
+    let zero_piece_root = merkle_root(&vec![[0u8; 32]; blocks_per_piece]);
+    let target = piece_roots.len().next_power_of_two();
+    piece_roots.resize(target, zero_piece_root);
+    Some(merkle_root(&piece_roots))
 }
 
 /// 构造 v2 文件 Merkle 信息（hybrid 与 v2-only 共用）。

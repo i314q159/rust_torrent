@@ -335,6 +335,7 @@ fn delete_files_rejects_paths_outside_save_path_without_deleting() {
         v2_files: Vec::new(),
         owned_v1: Mutex::new(vec![false; 1]),
         owned_v2: Mutex::new(Vec::new()),
+        lazy: false,
     };
     assert!(matches!(
         storage.delete_files(),
@@ -369,6 +370,7 @@ fn delete_files_rejects_paths_outside_save_path_without_deleting() {
         v2_files: Vec::new(),
         owned_v1: Mutex::new(vec![false; 1]),
         owned_v2: Mutex::new(Vec::new()),
+        lazy: false,
     };
     assert!(matches!(
         root_as_file.delete_files(),
@@ -492,6 +494,7 @@ fn delete_files_attempts_all_files_and_skips_pruning_on_error() {
         v2_files: Vec::new(),
         owned_v1: Mutex::new(vec![false; 1]),
         owned_v2: Mutex::new(Vec::new()),
+        lazy: false,
     };
 
     assert!(matches!(storage.delete_files(), Err(StorageError::Io(_))));
@@ -984,5 +987,417 @@ fn thousand_files_cross_boundary_blocks_match_linear_mapping() {
         let start = offset as usize;
         assert_eq!(read.as_slice(), &expected[start..start + len as usize]);
     }
+}
+
+// ---- 存储懒创建 open_lazy 测试 --------------------------------------------
+
+/// 递归断言路径不存在，或存在且为一棵空目录树（用于验证 open_lazy 零创建）。
+fn assert_tree_absent_or_empty(path: &std::path::Path) {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("metadata {path:?} failed: {error}"),
+    };
+    assert!(
+        metadata.is_dir(),
+        "expected absent path or directory, got file: {path:?}"
+    );
+    for entry in std::fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        assert_tree_absent_or_empty(&entry.path());
+    }
+}
+
+#[test]
+fn open_lazy_creates_nothing_and_creates_only_touched_files() {
+    let dir = TempDir::new();
+    let files: [(&[&str], &[u8]); 2] = [
+        (&["dir_a", "a.bin"], &[0u8, 1, 2, 3]),
+        (&["dir_b", "b.bin"], &[4, 5, 6, 7]),
+    ];
+    let meta = nested_multi_file_meta("bundle", &files, 4);
+    let save_path = dir.path.join("lazy_save");
+    let storage = TorrentStorage::open_lazy(&meta, &save_path, &[true, true]).unwrap();
+
+    // 1) 打开后递归地一个目录/文件都不创建（保存根尚不存在，临时目录也为空）。
+    assert!(!save_path.exists());
+    assert_tree_absent_or_empty(&dir.path);
+
+    let a_path = save_path.join("bundle").join("dir_a").join("a.bin");
+    let b_path = save_path.join("bundle").join("dir_b").join("b.bin");
+    assert!(!a_path.exists());
+    assert!(!b_path.exists());
+
+    // 6) file_stats 对未创建文件返回 (path, 0, None)。
+    let stats = storage.file_stats().unwrap();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(PathBuf::from(&stats[0].0), a_path);
+    assert_eq!(stats[0].1, 0);
+    assert_eq!(stats[0].2, None);
+    assert_eq!(PathBuf::from(&stats[1].0), b_path);
+    assert_eq!(stats[1].1, 0);
+    assert_eq!(stats[1].2, None);
+
+    // 3) 未创建文件的 read_block 返回全 0 且长度正确。
+    assert_eq!(storage.read_block(0, 0, 4).unwrap(), vec![0u8; 4]);
+    assert_eq!(storage.read_block(1, 0, 4).unwrap(), vec![0u8; 4]);
+
+    // 跳过判定：全部未创建且 resume 未拥有 -> 跳过；resume 声称拥有则不跳过。
+    assert!(storage.piece_files_uncreated(0));
+    assert!(storage.piece_files_uncreated(1));
+    assert!(!storage.piece_files_uncreated(2)); // 越界分片
+    assert!(storage.piece_is_uncreated_and_unowned(0, false));
+    assert!(!storage.piece_is_uncreated_and_unowned(0, true));
+    assert!(storage.piece_is_uncreated_and_unowned(1, false));
+    assert!(!storage.piece_is_uncreated_and_unowned(1, true));
+    assert_eq!(
+        storage.uncreated_unowned_skip_bitmap(&[false, false]),
+        vec![true, true]
+    );
+    assert_eq!(
+        storage.uncreated_unowned_skip_bitmap(&[true, false]),
+        vec![false, true]
+    );
+    // resume 位图长度不足时，缺失位按“未拥有”处理。
+    assert_eq!(
+        storage.uncreated_unowned_skip_bitmap(&[true]),
+        vec![false, true]
+    );
+
+    // 2) 写分片 0 只创建 a.bin（含父目录）；b.bin 与其父目录仍不存在。
+    storage.write_block(0, 0, &[0u8, 1, 2, 3]).unwrap();
+    assert!(a_path.exists());
+    assert_eq!(std::fs::metadata(&a_path).unwrap().len(), 4);
+    assert!(!b_path.exists());
+    assert!(!save_path.join("bundle").join("dir_b").exists());
+
+    // 写后判定更新：分片 0 对应文件已创建，不再可跳过；分片 1 仍未创建。
+    assert!(!storage.piece_files_uncreated(0));
+    assert!(storage.piece_files_uncreated(1));
+    assert!(!storage.piece_is_uncreated_and_unowned(0, false));
+    assert!(storage.piece_is_uncreated_and_unowned(1, false));
+
+    // stats 反映 a 已创建（有 mtime）、b 仍缺失。
+    let stats = storage.file_stats().unwrap();
+    assert_eq!(stats[0].1, 4);
+    assert!(stats[0].2.is_some());
+    assert_eq!(stats[1].1, 0);
+    assert_eq!(stats[1].2, None);
+
+    // 写分片 1 后两个文件都创建，两个分片均可校验通过。
+    storage.write_block(1, 0, &[4u8, 5, 6, 7]).unwrap();
+    assert!(b_path.exists());
+    assert_eq!(std::fs::read(&a_path).unwrap(), [0, 1, 2, 3]);
+    assert_eq!(std::fs::read(&b_path).unwrap(), [4, 5, 6, 7]);
+    assert!(storage.verify_piece(0).unwrap());
+    assert!(storage.verify_piece(1).unwrap());
+}
+
+#[test]
+fn open_lazy_partial_block_creates_full_length_file() {
+    let dir = TempDir::new();
+    let meta = single_file_meta("part.bin", &[9u8; 10], 4);
+    let storage = TorrentStorage::open_lazy(&meta, &dir.path, &[true]).unwrap();
+    let path = dir.path.join("part.bin");
+    assert!(!path.exists());
+
+    // 只写 2 字节块，文件仍按声明长度 10 创建并 set_len，未写部分为 0。
+    storage.write_block(0, 0, &[1u8, 2]).unwrap();
+    assert!(path.exists());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 10);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        [1, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn open_lazy_verify_piece_on_uncreated_zero_region_is_deterministic() {
+    let dir = TempDir::new();
+    // 两片：第 0 片是全 0（其 SHA-1 即全零分片哈希），第 1 片是非零内容。
+    let mut data = vec![0u8; 32];
+    data.extend_from_slice(&[1u8; 32]);
+    let meta = single_file_meta("mixed.bin", &data, 32);
+    let storage = TorrentStorage::open_lazy(&meta, &dir.path, &[true]).unwrap();
+    let path = dir.path.join("mixed.bin");
+    assert!(!path.exists());
+
+    // 未创建：read_block 全 0、长度正确。
+    assert_eq!(storage.read_block(0, 0, 32).unwrap(), vec![0u8; 32]);
+    assert_eq!(storage.read_block(1, 0, 32).unwrap(), vec![0u8; 32]);
+
+    // 4) 全 0 哈希分片通过；非全 0 哈希分片失败；校验本身不创建文件。
+    assert!(storage.verify_piece(0).unwrap());
+    assert!(!storage.verify_piece(1).unwrap());
+    assert!(!path.exists());
+
+    // 越界分片仍返回 InvalidPiece。
+    assert!(matches!(
+        storage.verify_piece(2),
+        Err(StorageError::InvalidPiece(2))
+    ));
+}
+
+#[test]
+fn open_lazy_invalid_selection_creates_nothing() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let save_path = dir.path.join("lazy_bad");
+
+    assert!(matches!(
+        TorrentStorage::open_lazy(&meta, &save_path, &[true]),
+        Err(StorageError::InvalidSelection(_))
+    ));
+    assert!(matches!(
+        TorrentStorage::open_lazy(&meta, &save_path, &[true, true, true]),
+        Err(StorageError::InvalidSelection(_))
+    ));
+    assert!(!save_path.exists());
+    assert_tree_absent_or_empty(&dir.path);
+}
+
+#[test]
+fn open_lazy_all_unselected_creates_nothing_until_write() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let save_path = dir.path.join("lazy_none");
+    let storage = TorrentStorage::open_lazy(&meta, &save_path, &[false, false]).unwrap();
+    assert!(!save_path.exists());
+
+    storage
+        .write_block(0, 0, &[0u8, 1, 2, 3, 4, 5, 6, 7])
+        .unwrap();
+    assert!(save_path.join("bundle").join("a.bin").exists());
+    assert!(save_path.join("bundle").join("b.bin").exists());
+    assert!(storage.verify_piece(0).unwrap());
+}
+
+#[test]
+fn piece_uncreated_predicate_is_conservative_in_eager_mode() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    // 非懒模式：a 立即创建、b 不创建；唯一分片同时覆盖两者。
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, false]).unwrap();
+    let a = dir.path.join("bundle").join("a.bin");
+    let b = dir.path.join("bundle").join("b.bin");
+    assert!(a.exists());
+    assert!(!b.exists());
+
+    // 只要有一个被覆盖文件已存在，就不判定为“完全未创建”，交由校验读盘。
+    assert!(!storage.piece_files_uncreated(0));
+    assert!(!storage.piece_is_uncreated_and_unowned(0, false));
+}
+
+#[test]
+fn open_lazy_v2_piece_map_and_file_root_treat_missing_as_zero() {
+    let small = vec![0xABu8; 100];
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let (root_small, layer_small) = v2_file_hashes(&small, V2_PIECE_LENGTH as usize);
+    let (root_big, layer_big) = v2_file_hashes(&big, V2_PIECE_LENGTH as usize);
+    assert!(layer_small.is_empty());
+    assert_eq!(layer_big.len(), 3);
+
+    let mut piece_layers = BTreeMap::new();
+    piece_layers.insert(root_big, layer_big);
+    let meta = TorrentMeta {
+        meta_version: 2,
+        name: "bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        files: vec![
+            FileEntry {
+                path: vec!["small.txt".to_string()],
+                length: small.len() as u64,
+                offset: 0,
+                padding: false,
+                pieces_root: Some(root_small),
+            },
+            FileEntry {
+                path: vec!["big.bin".to_string()],
+                length: big.len() as u64,
+                offset: small.len() as u64,
+                padding: false,
+                pieces_root: Some(root_big),
+            },
+        ],
+        total_length: (small.len() + big.len()) as u64,
+        piece_layers,
+        ..TorrentMeta::default()
+    };
+
+    let dir = TempDir::new();
+    let storage = TorrentStorage::open_lazy(&meta, &dir.path, &[true, true]).unwrap();
+    let small_path = dir.path.join("bundle").join("small.txt");
+    let big_path = dir.path.join("bundle").join("big.bin");
+    assert!(!small_path.exists());
+    assert!(!big_path.exists());
+
+    // 未创建：v2 分片校验与文件根校验对全 0 区域给出确定的 false（内容根非全零）。
+    assert!(!storage.verify_piece_v2(0).unwrap());
+    assert!(!storage.verify_piece(0).unwrap());
+    assert!(!storage.verify_piece_v2(1).unwrap());
+    assert!(!storage.verify_file_root(0).unwrap());
+    assert!(!storage.verify_file_root(1).unwrap());
+    // 校验本身不创建任何文件。
+    assert!(!small_path.exists());
+    assert!(!big_path.exists());
+    // v2 展平 4 片全部未创建。
+    assert_eq!(
+        storage.uncreated_unowned_skip_bitmap(&[false; 4]),
+        vec![true; 4]
+    );
+
+    // 写入后按需创建（先 small，后 big），全部校验通过。
+    storage.write_block(0, 0, &small).unwrap();
+    assert!(small_path.exists());
+    assert!(!big_path.exists());
+    for (index, chunk) in big.chunks(V2_PIECE_LENGTH as usize).enumerate() {
+        storage
+            .write_block(1 + index as u32, 0, chunk)
+            .unwrap();
+    }
+    assert!(big_path.exists());
+    for piece in 0..4u32 {
+        assert!(storage.verify_piece(piece).unwrap());
+        assert!(storage.verify_piece_v2(piece).unwrap());
+    }
+    assert!(storage.verify_file_root(0).unwrap());
+    assert!(storage.verify_file_root(1).unwrap());
+    assert_eq!(
+        storage.uncreated_unowned_skip_bitmap(&[false; 4]),
+        vec![false; 4]
+    );
+}
+
+#[test]
+fn open_lazy_v2_all_zero_file_verifies_through_zero_root() {
+    // 全零内容的 v2 文件：未创建时按全零计算的 Merkle 根应与元数据根一致（通过），
+    // 直接覆盖 verify_piece_v2 / verify_file_root 的“全 0 处理”正向分支。
+    let zero_small = vec![0u8; 100];
+    let zero_big = vec![0u8; 40_000];
+    let (root_small, layer_small) = v2_file_hashes(&zero_small, V2_PIECE_LENGTH as usize);
+    let (root_big, layer_big) = v2_file_hashes(&zero_big, V2_PIECE_LENGTH as usize);
+    assert!(layer_small.is_empty());
+    assert_eq!(layer_big.len(), 3);
+
+    let mut piece_layers = BTreeMap::new();
+    piece_layers.insert(root_big, layer_big);
+    let meta = TorrentMeta {
+        meta_version: 2,
+        name: "zero_bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        files: vec![
+            FileEntry {
+                path: vec!["z_small.bin".to_string()],
+                length: zero_small.len() as u64,
+                offset: 0,
+                padding: false,
+                pieces_root: Some(root_small),
+            },
+            FileEntry {
+                path: vec!["z_big.bin".to_string()],
+                length: zero_big.len() as u64,
+                offset: zero_small.len() as u64,
+                padding: false,
+                pieces_root: Some(root_big),
+            },
+        ],
+        total_length: (zero_small.len() + zero_big.len()) as u64,
+        piece_layers,
+        ..TorrentMeta::default()
+    };
+
+    let dir = TempDir::new();
+    let storage = TorrentStorage::open_lazy(&meta, &dir.path, &[true, true]).unwrap();
+
+    // 文件尚不存在即校验通过，证明确实按全零内容计算而非简单返回 false。
+    for piece in 0..4u32 {
+        assert!(
+            storage.verify_piece_v2(piece).unwrap(),
+            "zero v2 piece {piece} should verify"
+        );
+        assert!(storage.verify_piece(piece).unwrap());
+    }
+    assert!(storage.verify_file_root(0).unwrap());
+    assert!(storage.verify_file_root(1).unwrap());
+    assert!(!dir.path.join("zero_bundle").exists());
+}
+
+#[test]
+fn open_lazy_hybrid_keeps_dual_bitmaps_and_creates_on_write() {
+    let file_a = vec![0x11u8; 100];
+    let pad_len = V2_PIECE_LENGTH as usize - file_a.len();
+    let file_b: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+
+    // v1 全局流 = A + 全零 padding + B（padding 计入 v1 偏移与 SHA-1 分片）。
+    let mut stream = Vec::with_capacity(V2_PIECE_LENGTH as usize + file_b.len());
+    stream.extend_from_slice(&file_a);
+    stream.extend(vec![0u8; pad_len]);
+    stream.extend_from_slice(&file_b);
+    let pieces: Vec<[u8; 20]> = stream
+        .chunks(V2_PIECE_LENGTH as usize)
+        .map(sha1_of)
+        .collect();
+    assert_eq!(pieces.len(), 4);
+
+    let meta = TorrentMeta {
+        meta_version: 2,
+        name: "bundle".to_string(),
+        piece_length: V2_PIECE_LENGTH,
+        pieces,
+        files: vec![
+            FileEntry {
+                path: vec!["a.bin".to_string()],
+                length: file_a.len() as u64,
+                offset: 0,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+            FileEntry {
+                path: vec![".pad".to_string(), pad_len.to_string()],
+                length: pad_len as u64,
+                offset: file_a.len() as u64,
+                padding: true,
+                pieces_root: None,
+            },
+            FileEntry {
+                path: vec!["b.bin".to_string()],
+                length: file_b.len() as u64,
+                offset: V2_PIECE_LENGTH as u64,
+                padding: false,
+                pieces_root: Some([0u8; 32]),
+            },
+        ],
+        total_length: stream.len() as u64,
+        ..TorrentMeta::default()
+    };
+
+    let dir = TempDir::new();
+    let storage = TorrentStorage::open_lazy(&meta, &dir.path, &[true, true, true]).unwrap();
+    let a_path = dir.path.join("bundle").join("a.bin");
+    let b_path = dir.path.join("bundle").join("b.bin");
+    let pad_dir = dir.path.join("bundle").join(".pad");
+    assert!(!a_path.exists());
+    assert!(!b_path.exists());
+    assert!(!pad_dir.exists());
+
+    // 未创建时 v1 校验读到全零：piece0 期望含 0x11 数据，故失败且不创建文件。
+    assert!(!storage.verify_piece(0).unwrap());
+    assert!(!a_path.exists());
+    assert!(!b_path.exists());
+
+    // 判定：piece0 覆盖未创建的 a.bin 与不落盘的 padding，仍属“未创建”。
+    assert!(storage.piece_files_uncreated(0));
+    assert!(storage.piece_is_uncreated_and_unowned(0, false));
+
+    // 逐片写入并校验：hybrid 双位图应与非懒模式一致地全部置位。
+    for (piece, chunk) in stream.chunks(V2_PIECE_LENGTH as usize).enumerate() {
+        storage.write_block(piece as u32, 0, chunk).unwrap();
+        assert!(storage.verify_piece(piece as u32).unwrap());
+    }
+    assert!(a_path.exists());
+    assert!(b_path.exists());
+    assert!(!pad_dir.exists());
+    assert_eq!(storage.owned_v1_bitmap(), vec![true; 4]);
+    assert_eq!(storage.owned_v2_bitmap(), vec![true; 4]);
 }
 
