@@ -392,6 +392,12 @@ struct RssTestHooks {
 
 pub struct Session {
     inner: Arc<SessionInner>,
+    /// 是否为“借用句柄”。
+    ///
+    /// 后台任务（如 RSS 刷新调度器）只需借用会话能力，析构时**不得**执行会话清理：
+    /// 清理会 abort 所有 torrent 任务并停止状态发布器，借用句柄析构将误停正在运行的会话。
+    /// 真正的会话句柄（`Session::new` / `Session::open`）该标志为 `false`，析构时正常清理。
+    borrowed: bool,
 }
 
 struct TorrentEntry {
@@ -1238,8 +1244,10 @@ impl SessionInner {
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
+                // 借用句柄：析构时不执行会话清理（否则会 abort 所有 torrent 任务）。
                 let session = Session {
                     inner: Arc::clone(&inner),
+                    borrowed: true,
                 };
                 session.rss_scheduler_tick().await;
                 drop(session);
@@ -2098,6 +2106,10 @@ impl Drop for SessionInner {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // 借用句柄不参与会话清理：后台任务的临时句柄析构会误 abort 运行中的任务。
+        if self.borrowed {
+            return;
+        }
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             for (_, task) in tasks.drain() {
                 task.abort();
@@ -2475,7 +2487,10 @@ impl Session {
         }
         // 应用初始配置：调度命中或替代限速开关开启时立即生效，无需等待首个 1s tick。
         inner.evaluate_schedule_at(inner.schedule_now());
-        Self { inner }
+        Self {
+            inner,
+            borrowed: false,
+        }
     }
 
     /// 实际监听端口；未监听（绑定失败或无 tokio 运行时）时返回 `None`。
