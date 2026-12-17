@@ -21,6 +21,8 @@ pub struct StatusBarStats {
     pub torrent_count: usize,
     pub dht_nodes: usize,
     pub dht_status: Option<String>,
+    /// 替代限速当前是否生效（生效时状态栏显示醒目标记）。
+    pub alt_limits_active: bool,
 }
 
 /// 状态栏正文小字号（800px 最小窗口宽度下仍可单行容纳全部条目）。
@@ -47,6 +49,17 @@ pub fn show_status_bar(ui: &mut egui::Ui, stats: &StatusBarStats) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 替代限速生效标记：醒目橙色加粗文本，置于状态栏最左侧。
+                if stats.alt_limits_active {
+                    ui.label(
+                        egui::RichText::new(t(strings::STATUS_ALT_LIMITS))
+                            .size(STATUS_FONT_SIZE)
+                            .strong()
+                            .color(palette.warning),
+                    );
+                    separator(ui, &palette);
+                }
+
                 // 上传：蓝色双上箭头 + “速率 (累计)”。
                 status_icon(ui, Icon::UpChevrons);
                 ui.label(status_text(&rate_with_total(stats.upload_rate, stats.total_uploaded), &palette));
@@ -213,6 +226,7 @@ mod tests {
             torrent_count: 7,
             dht_nodes: 42,
             dht_status: None,
+            alt_limits_active: false,
         };
         let (texts, rects) = render_status_bar(&ctx, &stats);
 
@@ -274,6 +288,23 @@ mod tests {
     }
 
     #[test]
+    fn alt_limits_marker_is_shown_only_when_active() {
+        let ctx = egui::Context::default();
+        let mut stats = StatusBarStats::default();
+        let (texts, _rects) = render_status_bar(&ctx, &stats);
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == t_static(strings::STATUS_ALT_LIMITS)),
+            "idle status bar should not show the alternative limits marker"
+        );
+
+        stats.alt_limits_active = true;
+        let (texts, _rects) = render_status_bar(&ctx, &stats);
+        assert_has(&texts, &t_static(strings::STATUS_ALT_LIMITS));
+    }
+
+    #[test]
     fn empty_stats_render_safely() {
         let ctx = egui::Context::default();
         let stats = StatusBarStats::default();
@@ -295,6 +326,7 @@ mod tests {
             torrent_count: 4096,
             dht_nodes: 65432,
             dht_status: None,
+            alt_limits_active: false,
         };
         let (texts, rects) = render_status_bar(&ctx, &stats);
         assert_has(&texts, &strings::dht_nodes_label(65432));

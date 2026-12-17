@@ -121,13 +121,10 @@ pub fn show_filter_sidebar(
                         "sidebar_categories_section",
                         t_static(strings::FILTER_SECTION_CATEGORIES),
                         |ui| {
-                            // 当前快照不带类别元数据：所有任务均视为未分类。
-                            let count = snapshot.torrents.len();
-                            for category_filter in CategoryFilter::ALL {
-                                let label = strings::filter_count_label(
-                                    category_filter.label(),
-                                    count,
-                                );
+                            // 类别分组：全部 / 未分类 + 全局类别列表（点击即筛选，可与状态筛选取交集）。
+                            for (category_filter, count) in category_filters(snapshot) {
+                                let label =
+                                    strings::filter_count_label(&category_filter.label(), count);
                                 let selected = filter.category == category_filter;
                                 let response = filter_row(
                                     ui,
@@ -149,21 +146,13 @@ pub fn show_filter_sidebar(
                         "sidebar_tags_section",
                         t_static(strings::FILTER_SECTION_TAGS),
                         |ui| {
-                            // 当前快照不带标签元数据：所有任务均视为无标签。
-                            let count = snapshot.torrents.len();
-                            for tag_filter in TagFilter::ALL {
-                                let label = strings::filter_count_label(
-                                    tag_filter.label(),
-                                    count,
-                                );
+                            // 标签分组：全部 / 无标签 + 全部任务的标签并集。
+                            for (tag_filter, count) in tag_filters(snapshot) {
+                                let label =
+                                    strings::filter_count_label(&tag_filter.label(), count);
                                 let selected = filter.tag == tag_filter;
-                                let response = filter_row(
-                                    ui,
-                                    &label,
-                                    Icon::Tag,
-                                    selected,
-                                    &palette,
-                                );
+                                let response =
+                                    filter_row(ui, &label, Icon::Tag, selected, &palette);
                                 if response.clicked() && !selected {
                                     filter.tag = tag_filter;
                                     changed = true;
@@ -208,6 +197,60 @@ pub fn show_filter_sidebar(
     );
 
     changed
+}
+
+/// 类别筛选项与其命中任务数：全部 / 未分类 + 全局类别列表。
+fn category_filters(snapshot: &SessionSnapshot) -> Vec<(CategoryFilter, usize)> {
+    let mut entries: Vec<(CategoryFilter, usize)> = CategoryFilter::ALL
+        .into_iter()
+        .map(|filter| {
+            let count = match &filter {
+                CategoryFilter::All => snapshot.torrents.len(),
+                CategoryFilter::Uncategorized => snapshot
+                    .torrents
+                    .iter()
+                    .filter(|status| status.category.is_none())
+                    .count(),
+                CategoryFilter::Named(_) => 0,
+            };
+            (filter, count)
+        })
+        .collect();
+    for category in &snapshot.categories {
+        let count = snapshot
+            .torrents
+            .iter()
+            .filter(|status| status.category.as_deref() == Some(category.as_str()))
+            .count();
+        entries.push((CategoryFilter::Named(category.clone()), count));
+    }
+    entries
+}
+
+/// 标签筛选项与其命中任务数：全部 / 无标签 + 全部任务的标签并集。
+fn tag_filters(snapshot: &SessionSnapshot) -> Vec<(TagFilter, usize)> {
+    let mut entries: Vec<(TagFilter, usize)> = TagFilter::ALL
+        .into_iter()
+        .map(|filter| {
+            let count = match &filter {
+                TagFilter::All => snapshot.torrents.len(),
+                TagFilter::Untagged => {
+                    snapshot.torrents.iter().filter(|status| status.tags.is_empty()).count()
+                }
+                TagFilter::Named(_) => 0,
+            };
+            (filter, count)
+        })
+        .collect();
+    for tag in &snapshot.tags {
+        let count = snapshot
+            .torrents
+            .iter()
+            .filter(|status| status.tags.iter().any(|item| item == tag))
+            .count();
+        entries.push((TagFilter::Named(tag.clone()), count));
+    }
+    entries
 }
 
 /// 可折叠分组（默认展开，子项按 [`SECTION_INDENT`] 缩进）。
@@ -519,11 +562,11 @@ mod tests {
         }
 
         for category in CategoryFilter::ALL {
-            let label = strings::filter_count_label(category.label(), 4);
+            let label = strings::filter_count_label(&category.label(), 4);
             assert!(has_text(&frame.texts, &label), "missing {label:?}");
         }
         for tag in TagFilter::ALL {
-            let label = strings::filter_count_label(tag.label(), 4);
+            let label = strings::filter_count_label(&tag.label(), 4);
             assert!(has_text(&frame.texts, &label), "missing {label:?}");
         }
         for (label, count) in [
@@ -593,7 +636,7 @@ mod tests {
 
         // 类别：点击“未分类”更新 category，再次点击不报告变化，再点回“全部类别”。
         let uncategorized_label = strings::filter_count_label(
-            CategoryFilter::Uncategorized.label(),
+            &CategoryFilter::Uncategorized.label(),
             snapshot.torrents.len(),
         );
         let uncategorized_center = text_center(&frame, &uncategorized_label);
@@ -605,7 +648,7 @@ mod tests {
         assert!(changed_flags(&frames).iter().all(|changed| !changed));
 
         let categories_all_label = strings::filter_count_label(
-            CategoryFilter::All.label(),
+            &CategoryFilter::All.label(),
             snapshot.torrents.len(),
         );
         // “全部 (N)”同时出现在状态、类别与 TRACKER 分组：取类别分组中的第二个。
@@ -616,7 +659,7 @@ mod tests {
 
         // 标签：点击“无标签”更新 tag，再次点击不报告变化。
         let untagged_label = strings::filter_count_label(
-            TagFilter::Untagged.label(),
+            &TagFilter::Untagged.label(),
             snapshot.torrents.len(),
         );
         let untagged_center = text_center(&frame, &untagged_label);
@@ -660,11 +703,11 @@ mod tests {
             );
         }
         for category in CategoryFilter::ALL {
-            let label = strings::filter_count_label(category.label(), 0);
+            let label = strings::filter_count_label(&category.label(), 0);
             assert!(has_text(&frame.texts, &label), "missing {label:?}");
         }
         for tag in TagFilter::ALL {
-            let label = strings::filter_count_label(tag.label(), 0);
+            let label = strings::filter_count_label(&tag.label(), 0);
             assert!(has_text(&frame.texts, &label), "missing {label:?}");
         }
         for label in [

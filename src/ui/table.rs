@@ -36,23 +36,29 @@ const COL_DOWN_SPEED_WIDTH: f32 = 72.0;
 const COL_UP_SPEED_WIDTH: f32 = 72.0;
 const COL_ETA_WIDTH: f32 = 70.0;
 const COL_RATIO_WIDTH: f32 = 54.0;
-/// 列数（与 [`columns`] 一致）；索引 0 为名称列，末尾为分享率列。
-const COLUMN_COUNT: usize = 10;
+/// 类别列默认宽度（内部宽度）。
+const COL_CATEGORY_WIDTH: f32 = 56.0;
+/// 标签列默认宽度（内部宽度）。
+const COL_TAGS_WIDTH: f32 = 64.0;
+/// 列数（与 [`columns`] 一致）；索引 0 为名称列，末尾为标签列。
+const COLUMN_COUNT: usize = 12;
 /// 列分隔线拖拽手柄的水平命中半径（像素）。
 const RESIZE_HANDLE_HALF_WIDTH: f32 = 4.0;
 /// 各列最小宽度（内部宽度，不含 cell margin）：用户拖拽分隔线时不会把列压得更窄，
 /// 且保证中文表头（选定大小/做种数/下载速度/上传速度/剩余时间/分享率）完整显示。
 const COLUMN_MIN_WIDTHS: [f32; COLUMN_COUNT] = [
-    84.0, // 名称
-    60.0, // 选定大小
-    52.0, // 进度
-    54.0, // 状态
-    46.0, // 做种数
+    56.0, // 名称
+    52.0, // 选定大小
+    46.0, // 进度
+    48.0, // 状态
+    42.0, // 做种数
     40.0, // 用户
-    60.0, // 下载速度
-    60.0, // 上传速度
-    60.0, // 剩余时间
-    46.0, // 分享率
+    52.0, // 下载速度
+    52.0, // 上传速度
+    52.0, // 剩余时间
+    44.0, // 分享率
+    32.0, // 类别
+    32.0, // 标签
 ];
 /// 各列默认宽度（内部宽度）；名称列实际宽度由剩余可用空间动态填充。
 const DEFAULT_COLUMN_WIDTHS: [f32; COLUMN_COUNT] = [
@@ -66,6 +72,8 @@ const DEFAULT_COLUMN_WIDTHS: [f32; COLUMN_COUNT] = [
     COL_UP_SPEED_WIDTH,
     COL_ETA_WIDTH,
     COL_RATIO_WIDTH,
+    COL_CATEGORY_WIDTH,
+    COL_TAGS_WIDTH,
 ];
 /// 单元格内边距：水平 2 / 垂直 2（紧凑布局，为 10 列腾出空间）。
 const CELL_MARGIN: egui::Margin = egui::Margin::symmetric(2, 2);
@@ -77,12 +85,18 @@ pub enum TableAction {
     Resume(TorrentId),
     Recheck(TorrentId),
     Remove(Vec<TorrentId>),
+    /// 设置类别（作用于当前选择集，由 UI 打开对话框收集类别名）。
+    SetCategory(Vec<TorrentId>),
+    /// 添加标签（作用于当前选择集，由 UI 打开对话框收集标签列表）。
+    AddTags(Vec<TorrentId>),
+    /// 移除标签（作用于当前选择集，由 UI 打开对话框选择要移除的标签）。
+    RemoveTags(Vec<TorrentId>),
 }
 
 /// 各列表头文案与对应排序列（顺序与 `columns` 一致）。
 ///
 /// 表头文案随界面语言变化，因此按当前语言在每帧解析（不能用 `const` 固化）。
-fn columns() -> [(&'static str, SortColumn); 10] {
+fn columns() -> [(&'static str, SortColumn); 12] {
     [
         (t_static(strings::COL_NAME), SortColumn::Name),
         (t_static(strings::COL_SIZE), SortColumn::Size),
@@ -94,6 +108,8 @@ fn columns() -> [(&'static str, SortColumn); 10] {
         (t_static(strings::COL_UP_SPEED), SortColumn::UpSpeed),
         (t_static(strings::COL_ETA), SortColumn::Eta),
         (t_static(strings::COL_RATIO), SortColumn::Ratio),
+        (t_static(strings::COL_CATEGORY), SortColumn::Category),
+        (t_static(strings::COL_TAGS), SortColumn::Tags),
     ]
 }
 
@@ -104,15 +120,22 @@ enum ContextMenuEntry {
     Pause,
     Recheck,
     Separator,
+    SetCategory,
+    AddTags,
+    RemoveTags,
     Remove,
     CopyName,
     SelectAll,
 }
 
-const CONTEXT_MENU_LAYOUT: [ContextMenuEntry; 9] = [
+const CONTEXT_MENU_LAYOUT: [ContextMenuEntry; 13] = [
     ContextMenuEntry::Resume,
     ContextMenuEntry::Pause,
     ContextMenuEntry::Recheck,
+    ContextMenuEntry::Separator,
+    ContextMenuEntry::SetCategory,
+    ContextMenuEntry::AddTags,
+    ContextMenuEntry::RemoveTags,
     ContextMenuEntry::Separator,
     ContextMenuEntry::Remove,
     ContextMenuEntry::Separator,
@@ -464,6 +487,24 @@ pub fn show_task_table_with_empty_hint(
                     row.col(|ui| {
                         ui.label(format::format_ratio(status.uploaded, status.downloaded));
                     });
+                    row.col(|ui| {
+                        // 类别列：未分类显示占位符（与“—”空值语义一致）。
+                        let text = status
+                            .category
+                            .as_deref()
+                            .filter(|category| !category.is_empty())
+                            .unwrap_or_else(|| t_static(strings::EMPTY_VALUE));
+                        ui.label(text);
+                    });
+                    row.col(|ui| {
+                        // 标签列：多个标签以逗号分隔；无标签显示占位符。
+                        let text = if status.tags.is_empty() {
+                            t_static(strings::EMPTY_VALUE).to_owned()
+                        } else {
+                            status.tags.join(", ")
+                        };
+                        ui.label(text);
+                    });
 
                     let response = row.response();
                     row_rects.push(response.rect);
@@ -510,6 +551,31 @@ pub fn show_task_table_with_empty_hint(
                                         actions.extend(context_menu_actions(
                                             selection,
                                             TableAction::Recheck,
+                                        ));
+                                    }
+                                }
+                                ContextMenuEntry::SetCategory => {
+                                    if ui.button(t(strings::CTX_SET_CATEGORY)).clicked() {
+                                        ui.close();
+                                        // 作用于整个选择集（多选时批量设置）。
+                                        actions.push(TableAction::SetCategory(
+                                            context_menu_targets(selection),
+                                        ));
+                                    }
+                                }
+                                ContextMenuEntry::AddTags => {
+                                    if ui.button(t(strings::CTX_ADD_TAGS)).clicked() {
+                                        ui.close();
+                                        actions.push(TableAction::AddTags(
+                                            context_menu_targets(selection),
+                                        ));
+                                    }
+                                }
+                                ContextMenuEntry::RemoveTags => {
+                                    if ui.button(t(strings::CTX_REMOVE_TAGS)).clicked() {
+                                        ui.close();
+                                        actions.push(TableAction::RemoveTags(
+                                            context_menu_targets(selection),
                                         ));
                                     }
                                 }
@@ -1030,7 +1096,8 @@ mod tests {
     #[test]
     fn context_menu_layout_matches_qbittorrent_order() {
         use ContextMenuEntry::{
-            CopyName, Pause, Recheck, Remove, Resume, SelectAll, Separator,
+            AddTags, CopyName, Pause, Recheck, Remove, RemoveTags, Resume, SelectAll, Separator,
+            SetCategory,
         };
         assert_eq!(
             CONTEXT_MENU_LAYOUT,
@@ -1038,6 +1105,10 @@ mod tests {
                 Resume,
                 Pause,
                 Recheck,
+                Separator,
+                SetCategory,
+                AddTags,
+                RemoveTags,
                 Separator,
                 Remove,
                 Separator,
@@ -1949,10 +2020,10 @@ mod tests {
             hint,
         );
         let rects = probe::take().expect("rects");
-        // 空表仍渲染全部 10 个表头（两帧预热，每帧 10 条；取最后一帧校验有效矩形）。
-        assert_eq!(rects.headers.len(), 20);
-        let last_frame_headers: Vec<_> = rects.headers.iter().rev().take(10).collect();
-        assert_eq!(last_frame_headers.len(), 10);
+        // 空表仍渲染全部 12 个表头（两帧预热，每帧 12 条；取最后一帧校验有效矩形）。
+        assert_eq!(rects.headers.len(), 24);
+        let last_frame_headers: Vec<_> = rects.headers.iter().rev().take(12).collect();
+        assert_eq!(last_frame_headers.len(), 12);
         for column in [
             SortColumn::Name,
             SortColumn::Size,
@@ -1964,6 +2035,8 @@ mod tests {
             SortColumn::UpSpeed,
             SortColumn::Eta,
             SortColumn::Ratio,
+            SortColumn::Category,
+            SortColumn::Tags,
         ] {
             assert!(
                 last_frame_headers
@@ -2171,7 +2244,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_624px_renders_all_ten_headers_in_order_without_overlap() {
+    fn narrow_624px_renders_all_twelve_headers_in_order_without_overlap() {
         let rows = vec![row(1, "alpha"), row(2, "beta")];
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(624.0, 480.0));
         let ctx = egui::Context::default();
@@ -2198,7 +2271,7 @@ mod tests {
         );
         let headers: Vec<(SortColumn, egui::Rect)> =
             rects.headers[rects.headers.len() - columns.len()..].to_vec();
-        assert_eq!(headers.len(), 10);
+        assert_eq!(headers.len(), 12);
 
         for (index, (title, column)) in columns.iter().enumerate() {
             let (actual_column, rect) = headers[index];
@@ -2261,11 +2334,12 @@ mod tests {
         let total: f32 = widths.iter().sum();
         let name_before = widths[0];
 
-        // 名称|大小：向右拖 20 → 大小列先让出 10 到最小宽度，进度列再让出剩余 10；
+        // 名称|大小：向右拖 20 → 大小列先让出到最小宽度，进度列再让出剩余部分；
         // 名称列作为自适应列在 fit 后相应变宽；除名称列外的其他列宽度不受影响。
+        let size_shrinkable = COL_SIZE_WIDTH - COLUMN_MIN_WIDTHS[1];
         assert_eq!(resize_column_widths(&mut widths, 0, 20.0), 20.0);
         assert_eq!(widths[1], COLUMN_MIN_WIDTHS[1]);
-        assert_eq!(widths[2], COL_PROGRESS_WIDTH - 10.0);
+        assert_eq!(widths[2], COL_PROGRESS_WIDTH - (20.0 - size_shrinkable));
         assert_eq!(widths[3], COL_STATE_WIDTH);
         assert_eq!(widths[0], name_before, "名称列宽度由下一帧 fit 重算");
         fit_column_widths(&mut widths, 900.0);

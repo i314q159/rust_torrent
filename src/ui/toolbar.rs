@@ -29,6 +29,8 @@ pub enum ToolbarAction {
     Delete,
     Resume,
     Pause,
+    /// 切换替代限速（切换即时生效）。
+    ToggleAltLimits,
     Settings,
 }
 
@@ -39,6 +41,8 @@ pub struct ToolbarState {
     pub selection_count: usize,
     pub can_resume: bool,
     pub can_pause: bool,
+    /// 替代限速当前是否生效（用于按钮高亮）。
+    pub alt_limits_active: bool,
 }
 
 /// 工具栏右侧搜索过滤区的状态借用。
@@ -63,7 +67,10 @@ pub struct ToolbarOutput {
 /// 按当前状态判断某个工具栏动作是否可用。
 fn action_enabled(action: ToolbarAction, state: ToolbarState) -> bool {
     match action {
-        ToolbarAction::AddLink | ToolbarAction::AddFile | ToolbarAction::Settings => true,
+        ToolbarAction::AddLink
+        | ToolbarAction::AddFile
+        | ToolbarAction::Settings
+        | ToolbarAction::ToggleAltLimits => true,
         ToolbarAction::Delete => state.has_selection,
         ToolbarAction::Resume => state.can_resume,
         ToolbarAction::Pause => state.can_pause,
@@ -98,6 +105,7 @@ fn toolbar_button(
     action: ToolbarAction,
     icon: Icon,
     enabled: bool,
+    active: bool,
     tooltip: String,
 ) -> Option<ToolbarAction> {
     let response = ui
@@ -112,6 +120,13 @@ fn toolbar_button(
             let pressed = enabled && response.is_pointer_button_down_on();
             let hovered = enabled && response.hovered();
             if pressed {
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::same(2),
+                    palette.pressed_bg,
+                );
+            } else if active {
+                // 开关型按钮（如替代限速）生效时保持高亮。
                 ui.painter().rect_filled(
                     rect,
                     egui::CornerRadius::same(2),
@@ -277,6 +292,7 @@ pub fn show_toolbar(
                     ToolbarAction::AddLink,
                     Icon::AddLink,
                     action_enabled(ToolbarAction::AddLink, state),
+                    false,
                     add_link_tip,
                 ) {
                     output.actions.push(action);
@@ -294,6 +310,7 @@ pub fn show_toolbar(
                     ToolbarAction::AddFile,
                     Icon::AddFile,
                     action_enabled(ToolbarAction::AddFile, state),
+                    false,
                     add_file_tip,
                 ) {
                     output.actions.push(action);
@@ -311,6 +328,7 @@ pub fn show_toolbar(
                     ToolbarAction::Delete,
                     Icon::Delete,
                     action_enabled(ToolbarAction::Delete, state),
+                    false,
                     delete_tip,
                 ) {
                     output.actions.push(action);
@@ -330,6 +348,7 @@ pub fn show_toolbar(
                     ToolbarAction::Resume,
                     Icon::Resume,
                     action_enabled(ToolbarAction::Resume, state),
+                    false,
                     resume_tip,
                 ) {
                     output.actions.push(action);
@@ -347,7 +366,29 @@ pub fn show_toolbar(
                     ToolbarAction::Pause,
                     Icon::Pause,
                     action_enabled(ToolbarAction::Pause, state),
+                    false,
                     pause_tip,
+                ) {
+                    output.actions.push(action);
+                }
+
+                separator(ui, palette.border);
+
+                // 替代限速开关：生效时按钮保持高亮，切换后立即由会话应用。
+                let alt_tip = tooltip_lines(
+                    &t(strings::TOOLBAR_ALT_LIMITS),
+                    &t(strings::TOOLBAR_ALT_LIMITS_HINT),
+                    None,
+                    None,
+                );
+                if let Some(action) = toolbar_button(
+                    ui,
+                    &palette,
+                    ToolbarAction::ToggleAltLimits,
+                    Icon::AltLimits,
+                    action_enabled(ToolbarAction::ToggleAltLimits, state),
+                    state.alt_limits_active,
+                    alt_tip,
                 ) {
                     output.actions.push(action);
                 }
@@ -366,6 +407,7 @@ pub fn show_toolbar(
                     ToolbarAction::Settings,
                     Icon::Settings,
                     action_enabled(ToolbarAction::Settings, state),
+                    false,
                     settings_tip,
                 ) {
                     output.actions.push(action);
@@ -438,12 +480,13 @@ mod tests {
     use crate::ui::i18n::t_static;
     use eframe::egui::{self, Event, PointerButton, Pos2, Rect};
 
-    const ALL_ACTIONS: [ToolbarAction; 6] = [
+    const ALL_ACTIONS: [ToolbarAction; 7] = [
         ToolbarAction::AddLink,
         ToolbarAction::AddFile,
         ToolbarAction::Delete,
         ToolbarAction::Resume,
         ToolbarAction::Pause,
+        ToolbarAction::ToggleAltLimits,
         ToolbarAction::Settings,
     ];
 
@@ -457,6 +500,7 @@ mod tests {
             selection_count: 3,
             can_resume: true,
             can_pause: true,
+            alt_limits_active: false,
         }
     }
 
@@ -576,11 +620,11 @@ mod tests {
     }
 
     #[test]
-    fn default_toolbar_renders_six_buttons_in_qbt_order() {
+    fn default_toolbar_renders_seven_buttons_in_qbt_order() {
         let state = ToolbarState::default();
         let ctx = egui::Context::default();
         let rects = frame_rects(&ctx, state);
-        assert_eq!(rects.len(), 6, "toolbar should expose 6 buttons");
+        assert_eq!(rects.len(), 7, "toolbar should expose 7 buttons");
 
         let order: Vec<ToolbarAction> = rects.iter().map(|(action, _)| *action).collect();
         assert_eq!(order, ALL_ACTIONS, "button order should match qBittorrent");
@@ -632,6 +676,7 @@ mod tests {
             ToolbarAction::AddLink,
             ToolbarAction::AddFile,
             ToolbarAction::Settings,
+            ToolbarAction::ToggleAltLimits,
         ] {
             let actions = click_action(state, target);
             assert_eq!(

@@ -19,9 +19,9 @@ use crate::session::{
 
 use super::details::{DetailsAction, show_details_panel};
 use super::dialogs::{
-    AddDialogState, AddPrefill, DeleteConfirmOutcome, DeleteConfirmState, SettingsDialogState,
-    UiNotice, UrlDialogState, show_add_dialog, show_delete_confirm, show_settings_dialog,
-    show_url_dialog,
+    AddDialogState, AddPrefill, DeleteConfirmOutcome, DeleteConfirmState, MetaDialogKind,
+    MetaDialogState, SettingsDialogState, UiNotice, UrlDialogState, show_add_dialog,
+    show_delete_confirm, show_meta_dialog, show_settings_dialog, show_url_dialog,
 };
 use super::icons::{self, Icon};
 use super::instance::{StartupInput, parse_startup_args};
@@ -133,6 +133,12 @@ pub struct TorrentApp {
     toasts: VecDeque<Toast>,
     /// 已发出但尚未收到回执的会话命令（pause/resume）。
     pending_ops: Vec<oneshot::Receiver<Result<(), SessionError>>>,
+    /// 已发出但尚未收到回执的替代限速切换命令（回执为切换后的开关状态）。
+    pending_alt_limits: Vec<oneshot::Receiver<Result<bool, SessionError>>>,
+    /// 类别 / 标签批量操作对话框（右键菜单触发）。
+    meta_dialog: Option<MetaDialogState>,
+    /// 上次同步到托盘菜单的替代限速勾选状态（避免每帧重复写入平台菜单）。
+    tray_alt_limits_state: Option<bool>,
     /// 添加任务对话框状态。
     add_dialog: AddDialogState,
     /// “从 URL 下载”对话框状态。
@@ -259,6 +265,9 @@ impl TorrentApp {
             about_open: false,
             toasts: VecDeque::new(),
             pending_ops: Vec::new(),
+            pending_alt_limits: Vec::new(),
+            meta_dialog: None,
+            tray_alt_limits_state: None,
             add_dialog,
             url_dialog: UrlDialogState::default(),
             active_tab: MainTab::Transfer,
@@ -317,8 +326,10 @@ impl TorrentApp {
         // 快捷键在任何控件渲染前消费按键事件，避免焦点按钮同时响应 Space 等。
         self.handle_shortcuts(&ctx);
         self.poll_pending_ops();
+        self.poll_pending_alt_limits();
         self.poll_pending_remove();
         self.refresh_snapshot();
+        self.sync_tray_alt_limits();
         self.update_details();
         self.expire_toasts();
         ctx.request_repaint_after(REPAINT_INTERVAL);
@@ -422,6 +433,10 @@ impl TorrentApp {
                 let ids: Vec<TorrentId> =
                     self.snapshot.torrents.iter().map(|status| status.id).collect();
                 self.pause_selected(&ids);
+            }
+            TrayAction::ToggleAltLimits => {
+                // 切换替代限速：会话立即应用，快照刷新后状态栏与托盘勾选同步更新。
+                self.toggle_alt_limits();
             }
             TrayAction::Quit => {
                 self.flush_window_geometry();
@@ -616,6 +631,48 @@ impl TorrentApp {
         if self.pending_remove.is_empty() && self.remove_succeeded > 0 {
             let count = std::mem::take(&mut self.remove_succeeded);
             self.push_toast(strings::toast_removed(count), false);
+        }
+    }
+
+    /// 轮询替代限速切换回执：失败时提示错误（成功状态由快照刷新体现）。
+    fn poll_pending_alt_limits(&mut self) {
+        let pending = std::mem::take(&mut self.pending_alt_limits);
+        let mut remaining = Vec::with_capacity(pending.len());
+        for mut receiver in pending {
+            match receiver.try_recv() {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    self.push_toast(strings::command_failed(&err.to_string()), true);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => remaining.push(receiver),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.push_toast(
+                        strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                        true,
+                    );
+                }
+            }
+        }
+        self.pending_alt_limits = remaining;
+    }
+
+    /// 切换替代限速：命令下发后由会话立即应用（回执为切换后的开关状态）。
+    fn toggle_alt_limits(&mut self) {
+        match self.client.toggle_alt_limits() {
+            Ok(receiver) => self.pending_alt_limits.push(receiver),
+            Err(err) => self.push_toast(strings::command_failed(&err.to_string()), true),
+        }
+    }
+
+    /// 把快照中的替代限速生效状态同步到托盘菜单勾选项（仅在状态变化时写入）。
+    fn sync_tray_alt_limits(&mut self) {
+        let active = self.snapshot.alt_limits_active;
+        if self.tray_alt_limits_state == Some(active) {
+            return;
+        }
+        self.tray_alt_limits_state = Some(active);
+        if let Some(tray) = self.tray.as_ref() {
+            tray.set_alt_limits_checked(active);
         }
     }
 
@@ -874,7 +931,7 @@ impl TorrentApp {
         }
         // Ctrl+,：打开设置对话框。
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-            self.settings_dialog.reopen(&self.settings);
+            self.settings_dialog.reopen(&self.settings, &self.snapshot.auto_rules);
         }
         // Esc：无对话框且无文本焦点时清空选择（对话框打开时本函数已提前返回，
         // Esc 归 dialogs.rs 处理，这里绝不拦截）。
@@ -955,7 +1012,24 @@ impl TorrentApp {
             }
             TableAction::Recheck(id) => self.recheck_selected(&[id]),
             TableAction::Remove(ids) => self.record_pending_remove(ids),
+            TableAction::SetCategory(ids) => {
+                self.open_meta_dialog(MetaDialogKind::SetCategory, ids);
+            }
+            TableAction::AddTags(ids) => {
+                self.open_meta_dialog(MetaDialogKind::AddTags, ids);
+            }
+            TableAction::RemoveTags(ids) => {
+                self.open_meta_dialog(MetaDialogKind::RemoveTags, ids);
+            }
         }
+    }
+
+    /// 打开类别 / 标签批量操作对话框（作用于右键时的整个选择集）。
+    fn open_meta_dialog(&mut self, kind: MetaDialogKind, ids: Vec<TorrentId>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.meta_dialog = Some(MetaDialogState::open(kind, ids));
     }
 
     /// 渲染顶部菜单栏并派发本帧菜单动作。
@@ -1020,7 +1094,7 @@ impl TorrentApp {
             MenuAction::ToggleDetails => self.view_toggles.details = !self.view_toggles.details,
             MenuAction::Options => {
                 // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
-                self.settings_dialog.reopen(&self.settings);
+                self.settings_dialog.reopen(&self.settings, &self.snapshot.auto_rules);
             }
             MenuAction::About => self.about_open = true,
         }
@@ -1037,6 +1111,7 @@ impl TorrentApp {
             selection_count: selected.len(),
             can_resume: actions.can_resume,
             can_pause: actions.can_pause,
+            alt_limits_active: self.snapshot.alt_limits_active,
         };
         let mut search = ToolbarSearch {
             visible: self.view_toggles.search_filter,
@@ -1055,9 +1130,10 @@ impl TorrentApp {
                 ToolbarAction::Delete => self.record_pending_remove(selected.clone()),
                 ToolbarAction::Resume => self.resume_selected(&selected),
                 ToolbarAction::Pause => self.pause_selected(&selected),
+                ToolbarAction::ToggleAltLimits => self.toggle_alt_limits(),
                 ToolbarAction::Settings => {
                     // 保留在途保存回执：保存后立即重开设置窗口也不会丢失生效配置更新。
-                    self.settings_dialog.reopen(&self.settings);
+                    self.settings_dialog.reopen(&self.settings, &self.snapshot.auto_rules);
                 }
             }
         }
@@ -1218,6 +1294,7 @@ impl TorrentApp {
             torrent_count: self.snapshot.torrents.len(),
             dht_nodes: self.snapshot.dht_nodes,
             dht_status: self.snapshot.dht_status.clone(),
+            alt_limits_active: self.snapshot.alt_limits_active,
         };
         show_status_bar(ui, &stats);
     }
@@ -1370,6 +1447,14 @@ impl TorrentApp {
             &mut notices,
         ) {
             self.settings = effective;
+        }
+        // 类别 / 标签批量操作对话框（右键菜单触发）。
+        if let Some(state) = self.meta_dialog.as_mut() {
+            let snapshot = Arc::clone(&self.snapshot);
+            show_meta_dialog(ctx, state, &snapshot, &self.client, &mut notices);
+            if !state.open {
+                self.meta_dialog = None;
+            }
         }
         // 注册表写入结果由设置对话框写入 notice，这里取走转为 toast。
         if let Some((text, is_error)) = self.settings_dialog.notice.take() {
@@ -2165,6 +2250,8 @@ mod tests {
             SortColumn::UpSpeed,
             SortColumn::Eta,
             SortColumn::Ratio,
+            SortColumn::Category,
+            SortColumn::Tags,
         ];
         let sidebar_outer = 160.0;
         let central_right_margin = 8.0;
@@ -2185,8 +2272,13 @@ mod tests {
                 rect.right() <= 800.0 - central_right_margin + 0.5,
                 "column {column:?} clipped at 800px window: {rect:?}"
             );
+            // 类别 / 标签列内容较短，最小宽度可低于其余列。
+            let min_width = match column {
+                SortColumn::Category | SortColumn::Tags => 30.0,
+                _ => 40.0,
+            };
             assert!(
-                rect.width() >= 40.0,
+                rect.width() >= min_width,
                 "column {column:?} collapsed: {rect:?}"
             );
             previous_right = rect.right();
@@ -2847,7 +2939,7 @@ mod tests {
 
         // 模拟保存回执未返回时再次点击“设置”重开对话框：草稿重建但保留在途回执。
         app.settings_dialog.draft.listen_port = "1234".to_owned();
-        app.settings_dialog.reopen(&app.settings);
+        app.settings_dialog.reopen(&app.settings, &[]);
         assert!(app.settings_dialog.open);
         assert!(app.settings_dialog.pending_save.is_some());
         assert_eq!(

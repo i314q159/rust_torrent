@@ -805,3 +805,204 @@ pub fn language_label_key(language: Language) -> &'static str {
 pub fn url_dialog_invalid(line: &str) -> String {
     t_fmt("tmpl.url_dialog_invalid", &[("line", line)])
 }
+
+// ===========================================================================
+// M6 UI：类别与标签（Task 1）、自动管理规则（Task 2）、带宽调度与替代限速（Task 5）
+// ===========================================================================
+
+// ---- 表格列与右键菜单（类别 / 标签） ----
+/// 表格“类别”列表头。
+pub const COL_CATEGORY: &str = "col.category";
+/// 表格“标签”列表头。
+pub const COL_TAGS: &str = "col.tags";
+/// 右键菜单“设置类别…”。
+pub const CTX_SET_CATEGORY: &str = "ctx.set_category";
+/// 右键菜单“添加标签…”。
+pub const CTX_ADD_TAGS: &str = "ctx.add_tags";
+/// 右键菜单“移除标签…”。
+pub const CTX_REMOVE_TAGS: &str = "ctx.remove_tags";
+
+// ---- 类别 / 标签对话框 ----
+/// “设置类别”对话框标题。
+pub const META_SET_CATEGORY_TITLE: &str = "meta.set_category_title";
+/// “添加标签”对话框标题。
+pub const META_ADD_TAGS_TITLE: &str = "meta.add_tags_title";
+/// “移除标签”对话框标题。
+pub const META_REMOVE_TAGS_TITLE: &str = "meta.remove_tags_title";
+/// 类别输入框标签。
+pub const META_CATEGORY_LABEL: &str = "meta.category_label";
+/// 类别下拉中的“清除类别”项。
+pub const META_CATEGORY_NONE: &str = "meta.category_none";
+/// 类别下拉中的“新建类别…”项。
+pub const META_CATEGORY_NEW: &str = "meta.category_new";
+/// 标签输入框标签。
+pub const META_TAGS_LABEL: &str = "meta.tags_label";
+/// 标签输入框提示（分隔符说明）。
+pub const META_TAGS_HINT: &str = "meta.tags_hint";
+/// 所选任务没有任何标签时的提示。
+pub const META_NO_TAGS: &str = "meta.no_tags";
+/// 类别 / 标签输入为空时的校验提示。
+pub const META_ERR_EMPTY: &str = "meta.err_empty";
+
+// ---- 自动管理规则 ----
+/// 设置对话框“自动管理”分区标题。
+pub const SETTINGS_SECTION_RULES: &str = "settings.section_rules";
+/// 规则列表标题。
+pub const RULES_TITLE: &str = "rules.title";
+/// 新建规则按钮。
+pub const RULES_NEW: &str = "rules.new";
+/// 编辑规则按钮。
+pub const RULES_EDIT: &str = "rules.edit";
+/// 删除规则按钮。
+pub const RULES_DELETE: &str = "rules.delete";
+/// “对现有任务重新应用”按钮。
+pub const RULES_APPLY_EXISTING: &str = "rules.apply_existing";
+/// 规则保存成功提示。
+pub const RULES_SAVED: &str = "rules.saved";
+/// 尚无规则时的提示。
+pub const RULES_EMPTY: &str = "rules.empty";
+/// 规则名称字段标签。
+pub const RULES_NAME: &str = "rules.name";
+/// 规则启用开关标签。
+pub const RULES_ENABLED: &str = "rules.enabled";
+/// 匹配 tracker 字段标签。
+pub const RULES_MATCH_TRACKER: &str = "rules.match_tracker";
+/// 匹配保存路径字段标签。
+pub const RULES_MATCH_SAVE_PATH: &str = "rules.match_save_path";
+/// 匹配名称关键字字段标签。
+pub const RULES_MATCH_NAME: &str = "rules.match_name";
+/// 匹配名称通配符字段标签。
+pub const RULES_MATCH_NAME_REGEX: &str = "rules.match_name_regex";
+/// 目标类别字段标签。
+pub const RULES_CATEGORY: &str = "rules.category";
+/// 目标保存路径字段标签。
+pub const RULES_SAVE_PATH: &str = "rules.save_path";
+/// 启动方式字段标签。
+pub const RULES_START_PAUSED: &str = "rules.start_paused";
+/// 启动方式：不改变。
+pub const RULES_START_KEEP: &str = "rules.start_keep";
+/// 启动方式：暂停。
+pub const RULES_START_PAUSED_VALUE: &str = "rules.start_paused_value";
+/// 启动方式：立即开始。
+pub const RULES_START_ACTIVE: &str = "rules.start_active";
+/// 规则添加标签字段标签。
+pub const RULES_ADD_TAGS: &str = "rules.add_tags";
+/// 规则“同时应用到现有任务”开关标签。
+pub const RULES_APPLY_TO_EXISTING: &str = "rules.apply_to_existing";
+/// 规则名称为空的校验提示。
+pub const RULES_ERR_NAME: &str = "rules.err_name";
+/// 规则保存路径非绝对路径的校验提示。
+pub const RULES_ERR_SAVE_PATH: &str = "rules.err_save_path";
+/// 规则“匹配条件”分组标题。
+pub const RULES_CONDITIONS: &str = "rules.conditions";
+/// 规则“执行动作”分组标题。
+pub const RULES_ACTIONS: &str = "rules.actions";
+/// 保存规则按钮。
+pub const RULES_SAVE: &str = "rules.save";
+
+// ---- 带宽调度与替代限速 ----
+/// 设置对话框“带宽调度”分区标题。
+pub const SETTINGS_SECTION_SCHEDULE: &str = "settings.section_schedule";
+/// 时段表标题。
+pub const SCHEDULE_TITLE: &str = "schedule.title";
+/// 新建时段按钮。
+pub const SCHEDULE_NEW: &str = "schedule.new";
+/// 编辑时段按钮。
+pub const SCHEDULE_EDIT: &str = "schedule.edit";
+/// 删除时段按钮。
+pub const SCHEDULE_DELETE: &str = "schedule.delete";
+/// “启用带宽调度”开关标签。
+pub const SCHEDULE_ENABLE: &str = "schedule.enable";
+/// 时段开始时间字段标签。
+pub const SCHEDULE_START: &str = "schedule.start";
+/// 时段结束时间字段标签。
+pub const SCHEDULE_END: &str = "schedule.end";
+/// 时段生效星期分组标题。
+pub const SCHEDULE_DAYS: &str = "schedule.days";
+/// 时段内下载限速字段标签。
+pub const SCHEDULE_DOWNLOAD_LIMIT: &str = "schedule.download_limit";
+/// 时段内上传限速字段标签。
+pub const SCHEDULE_UPLOAD_LIMIT: &str = "schedule.upload_limit";
+/// 时段“使用替代限速”开关标签。
+pub const SCHEDULE_USE_ALT: &str = "schedule.use_alt";
+/// 保存带宽调度按钮。
+pub const SCHEDULE_SAVE: &str = "schedule.save";
+/// 带宽调度保存成功提示。
+pub const SCHEDULE_SAVED: &str = "schedule.saved";
+/// 尚无时段时的提示。
+pub const SCHEDULE_EMPTY: &str = "schedule.empty";
+/// 时间格式非法的校验提示。
+pub const SCHEDULE_ERR_TIME: &str = "schedule.err_time";
+/// 未选择任何星期的校验提示。
+pub const SCHEDULE_ERR_DAYS: &str = "schedule.err_days";
+/// 限速“不限速”文案。
+pub const SCHEDULE_UNLIMITED: &str = "schedule.unlimited";
+/// 替代下载限速字段标签。
+pub const SCHEDULE_ALT_DOWNLOAD: &str = "schedule.alt_download";
+/// 替代上传限速字段标签。
+pub const SCHEDULE_ALT_UPLOAD: &str = "schedule.alt_upload";
+/// 星期一（调度生效日）。
+pub const SCHEDULE_DAY_MON: &str = "schedule.day_mon";
+/// 星期二（调度生效日）。
+pub const SCHEDULE_DAY_TUE: &str = "schedule.day_tue";
+/// 星期三（调度生效日）。
+pub const SCHEDULE_DAY_WED: &str = "schedule.day_wed";
+/// 星期四（调度生效日）。
+pub const SCHEDULE_DAY_THU: &str = "schedule.day_thu";
+/// 星期五（调度生效日）。
+pub const SCHEDULE_DAY_FRI: &str = "schedule.day_fri";
+/// 星期六（调度生效日）。
+pub const SCHEDULE_DAY_SAT: &str = "schedule.day_sat";
+/// 星期日（调度生效日）。
+pub const SCHEDULE_DAY_SUN: &str = "schedule.day_sun";
+
+// ---- 工具栏 / 托盘 / 状态栏：替代限速 ----
+/// 工具栏“替代限速”按钮标题。
+pub const TOOLBAR_ALT_LIMITS: &str = "toolbar.alt_limits";
+/// 工具栏“替代限速”按钮说明。
+pub const TOOLBAR_ALT_LIMITS_HINT: &str = "toolbar.alt_limits_hint";
+/// 托盘菜单“替代限速”项。
+pub const TRAY_ALT_LIMITS: &str = "tray.alt_limits";
+/// 状态栏替代限速生效标记。
+pub const STATUS_ALT_LIMITS: &str = "status.alt_limits";
+
+/// 类别 / 标签对话框的目标任务提示，如 `将应用到 3 个任务`。
+pub fn meta_target_hint(count: usize) -> String {
+    let count = count.to_string();
+    t_fmt("tmpl.meta_target_hint", &[("count", &count)])
+}
+
+/// 规则重新应用完成提示，如 `已对 5 个任务重新应用规则`。
+pub fn rules_applied(count: usize) -> String {
+    let count = count.to_string();
+    t_fmt("tmpl.rules_applied", &[("count", &count)])
+}
+
+/// 带宽调度条目摘要（星期 / 时间窗 / 限速）。
+pub fn schedule_entry_summary(days: &str, time_range: &str, limits: &str) -> String {
+    t_fmt(
+        "tmpl.schedule_entry_summary",
+        &[
+            ("days", days),
+            ("time_range", time_range),
+            ("limits", limits),
+        ],
+    )
+}
+
+/// 带宽调度条目的时间窗文本，如 `22:00 - 06:00`。
+pub fn schedule_time_range(start: &str, end: &str) -> String {
+    t_fmt(
+        "tmpl.schedule_time_range",
+        &[("start", start), ("end", end)],
+    )
+}
+
+/// 带宽调度条目的限速摘要文本。
+pub fn schedule_limits(download: &str, upload: &str) -> String {
+    t_fmt(
+        "tmpl.schedule_limits",
+        &[("download", download), ("upload", upload)],
+    )
+}
+

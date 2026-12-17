@@ -78,6 +78,11 @@
 //! | `piece_tooltip_single` | `tmpl.piece_tooltip_single` | `{index}`, `{status}` |
 //! | `piece_tooltip_range` | `tmpl.piece_tooltip_range` | `{start}`, `{end}`, `{total}`, `{owned}`, `{percent}` |
 //! | `table_progress_tooltip` | `tmpl.table_progress_tooltip` | `{percent}`, `{downloaded}`, `{total}` |
+//! | `meta_target_hint` | `tmpl.meta_target_hint` | `{count}` |
+//! | `rules_applied` | `tmpl.rules_applied` | `{count}` |
+//! | `schedule_entry_summary` | `tmpl.schedule_entry_summary` | `{days}`, `{time_range}`, `{limits}` |
+//! | `schedule_time_range` | `tmpl.schedule_time_range` | `{start}`, `{end}` |
+//! | `schedule_limits` | `tmpl.schedule_limits` | `{download}`, `{upload}` |
 //!
 //! 备注：
 //! - `{app_name}` 取 `t("app.name")`，`{version}` 取 `env!("CARGO_PKG_VERSION")`。

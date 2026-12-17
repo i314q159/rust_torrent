@@ -22,6 +22,10 @@ pub enum SortColumn {
     UpSpeed,
     Eta,
     Ratio,
+    /// 类别（按类别名升序；未分类排在最前）。
+    Category,
+    /// 标签（按标签列表升序比较）。
+    Tags,
 }
 
 /// 排序方向。
@@ -193,52 +197,73 @@ fn is_active(status: &TorrentStatus) -> bool {
 
 /// 左侧栏“类别”分组筛选项。
 ///
-/// 当前会话快照尚未携带类别元数据，所有任务均视为“未分类”，因此两项在可见任务上等价；
-/// 保留该模型以便后续接入任务类别后直接生效。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// - `All`：不限类别；
+/// - `Uncategorized`：仅未分类（`category == None`）的任务；
+/// - `Named`：指定类别（与状态筛选取交集）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum CategoryFilter {
     #[default]
     All,
     Uncategorized,
+    Named(String),
 }
 
 impl CategoryFilter {
     pub const ALL: [CategoryFilter; 2] = [CategoryFilter::All, CategoryFilter::Uncategorized];
 
-    pub fn label(self) -> &'static str {
+    /// 筛选项文案：固定项取自语言包，具名项直接显示类别名。
+    pub fn label(&self) -> String {
         match self {
-            CategoryFilter::All => t_static(strings::FILTER_CATEGORIES_ALL),
-            CategoryFilter::Uncategorized => t_static(strings::FILTER_CATEGORIES_UNCATEGORIZED),
+            CategoryFilter::All => t_static(strings::FILTER_CATEGORIES_ALL).to_owned(),
+            CategoryFilter::Uncategorized => {
+                t_static(strings::FILTER_CATEGORIES_UNCATEGORIZED).to_owned()
+            }
+            CategoryFilter::Named(name) => name.clone(),
         }
     }
 
-    /// 当前快照无类别字段：所有任务都视为未分类，两种选择均匹配全部任务。
-    pub fn matches(self, _status: &TorrentStatus) -> bool {
-        true
+    /// 任务是否命中该类别筛选。
+    pub fn matches(&self, status: &TorrentStatus) -> bool {
+        match self {
+            CategoryFilter::All => true,
+            CategoryFilter::Uncategorized => status.category.is_none(),
+            CategoryFilter::Named(name) => status.category.as_deref() == Some(name.as_str()),
+        }
     }
 }
 
-/// 左侧栏“标签”分组筛选项（当前快照无标签元数据，语义同 [`CategoryFilter`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// 左侧栏“标签”分组筛选项。
+///
+/// - `All`：不限标签；
+/// - `Untagged`：仅无标签的任务；
+/// - `Named`：指定标签（任务标签集合包含该标签即命中）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum TagFilter {
     #[default]
     All,
     Untagged,
+    Named(String),
 }
 
 impl TagFilter {
     pub const ALL: [TagFilter; 2] = [TagFilter::All, TagFilter::Untagged];
 
-    pub fn label(self) -> &'static str {
+    /// 筛选项文案：固定项取自语言包，具名项直接显示标签名。
+    pub fn label(&self) -> String {
         match self {
-            TagFilter::All => t_static(strings::FILTER_TAGS_ALL),
-            TagFilter::Untagged => t_static(strings::FILTER_TAGS_UNTAGGED),
+            TagFilter::All => t_static(strings::FILTER_TAGS_ALL).to_owned(),
+            TagFilter::Untagged => t_static(strings::FILTER_TAGS_UNTAGGED).to_owned(),
+            TagFilter::Named(name) => name.clone(),
         }
     }
 
-    /// 当前快照无标签字段：所有任务都视为无标签，两种选择均匹配全部任务。
-    pub fn matches(self, _status: &TorrentStatus) -> bool {
-        true
+    /// 任务是否命中该标签筛选。
+    pub fn matches(&self, status: &TorrentStatus) -> bool {
+        match self {
+            TagFilter::All => true,
+            TagFilter::Untagged => status.tags.is_empty(),
+            TagFilter::Named(name) => status.tags.iter().any(|tag| tag == name),
+        }
     }
 }
 
@@ -365,7 +390,22 @@ fn compare_column(column: SortColumn, a: &TorrentStatus, b: &TorrentStatus) -> s
         SortColumn::UpSpeed => a.upload_rate.cmp(&b.upload_rate),
         SortColumn::Eta => eta_key(a).total_cmp(&eta_key(b)),
         SortColumn::Ratio => ratio_key(a).total_cmp(&ratio_key(b)),
+        SortColumn::Category => category_key(a).cmp(&category_key(b)),
+        SortColumn::Tags => tags_key(a).cmp(&tags_key(b)),
     }
+}
+
+/// 类别排序键：未分类（`None`）排在最前，其余按类别名字节序比较。
+fn category_key(status: &TorrentStatus) -> (u8, &str) {
+    match status.category.as_deref() {
+        Some(category) => (1, category),
+        None => (0, ""),
+    }
+}
+
+/// 标签排序键：按标签列表逐项比较（标签已升序去重）。
+fn tags_key(status: &TorrentStatus) -> &[String] {
+    &status.tags
 }
 
 /// ETA 排序键（秒）：剩余为 0 视为 0；速率为 0 且仍有剩余视为无穷大。
@@ -783,8 +823,8 @@ mod tests {
         for category in CategoryFilter::ALL {
             for tag in TagFilter::ALL {
                 let filter = TorrentFilter {
-                    category,
-                    tag,
+                    category: category.clone(),
+                    tag: tag.clone(),
                     ..Default::default()
                 };
                 assert_eq!(ids(&filtered_sorted(&snap, &filter, None)), vec![1, 2]);
@@ -1246,5 +1286,98 @@ mod tests {
         assert!(selection.keyboard_active());
         selection.set_keyboard_active(false);
         assert!(!selection.keyboard_active());
+    }
+
+    #[test]
+    fn named_category_and_tag_filters_match_only_matching_rows() {
+        let mut movie = status(1, TorrentState::Downloading, "movie");
+        movie.category = Some("电影".to_owned());
+        movie.tags = vec!["1080p".to_owned(), "字幕".to_owned()];
+        let mut book = status(2, TorrentState::Downloading, "book");
+        book.category = Some("书籍".to_owned());
+        book.tags = vec!["epub".to_owned()];
+        let plain = status(3, TorrentState::Downloading, "plain");
+        let snap = snapshot(vec![movie, book, plain]);
+
+        let by_category = |name: &str| TorrentFilter {
+            category: CategoryFilter::Named(name.to_owned()),
+            ..Default::default()
+        };
+        let by_tag = |name: &str| TorrentFilter {
+            tag: TagFilter::Named(name.to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(ids(&filtered_sorted(&snap, &by_category("电影"), None)), vec![1]);
+        assert_eq!(ids(&filtered_sorted(&snap, &by_category("书籍"), None)), vec![2]);
+        assert!(filtered_sorted(&snap, &by_category("不存在"), None).is_empty());
+        assert_eq!(ids(&filtered_sorted(&snap, &by_tag("1080p"), None)), vec![1]);
+        assert_eq!(ids(&filtered_sorted(&snap, &by_tag("epub"), None)), vec![2]);
+        assert!(filtered_sorted(&snap, &by_tag("missing"), None).is_empty());
+
+        // 未分类 / 无标签：只命中没有类别 / 标签的任务。
+        let uncategorized = TorrentFilter {
+            category: CategoryFilter::Uncategorized,
+            ..Default::default()
+        };
+        assert_eq!(ids(&filtered_sorted(&snap, &uncategorized, None)), vec![3]);
+        let untagged = TorrentFilter {
+            tag: TagFilter::Untagged,
+            ..Default::default()
+        };
+        assert_eq!(ids(&filtered_sorted(&snap, &untagged, None)), vec![3]);
+
+        // 与状态筛选组合：取交集。
+        let combined = TorrentFilter {
+            status: StatusFilter::Downloading,
+            category: CategoryFilter::Named("电影".to_owned()),
+            tag: TagFilter::Named("字幕".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(ids(&filtered_sorted(&snap, &combined, None)), vec![1]);
+        assert!(!combined.is_default());
+    }
+
+    #[test]
+    fn named_filter_labels_use_resource_text_or_raw_name() {
+        assert_eq!(CategoryFilter::All.label(), t(strings::FILTER_CATEGORIES_ALL));
+        assert_eq!(TagFilter::All.label(), t(strings::FILTER_TAGS_ALL));
+        assert_eq!(
+            CategoryFilter::Named("电影".to_owned()).label(),
+            "电影".to_owned()
+        );
+        assert_eq!(TagFilter::Named("1080p".to_owned()).label(), "1080p".to_owned());
+    }
+
+    #[test]
+    fn sort_by_category_and_tags_uses_metadata() {
+        let mut tagged = status(1, TorrentState::Downloading, "a");
+        tagged.category = Some("书籍".to_owned());
+        tagged.tags = vec!["epub".to_owned()];
+        let mut movie = status(2, TorrentState::Downloading, "b");
+        movie.category = Some("电影".to_owned());
+        movie.tags = vec!["1080p".to_owned(), "字幕".to_owned()];
+        let plain = status(3, TorrentState::Downloading, "c");
+        let snap = snapshot(vec![movie, tagged, plain]);
+
+        let category_asc = Some(SortSpec {
+            column: SortColumn::Category,
+            direction: SortDirection::Ascending,
+        });
+        // 未分类排在最前，其余按类别名排序。
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), category_asc)),
+            vec![3, 1, 2]
+        );
+
+        let tags_asc = Some(SortSpec {
+            column: SortColumn::Tags,
+            direction: SortDirection::Ascending,
+        });
+        // 标签列表逐项比较：无标签最前，"1080p" < "epub"。
+        assert_eq!(
+            ids(&filtered_sorted(&snap, &TorrentFilter::default(), tags_asc)),
+            vec![3, 2, 1]
+        );
     }
 }

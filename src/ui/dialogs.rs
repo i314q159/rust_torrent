@@ -12,8 +12,9 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::session::{
-    AddTorrentOptions, AddTorrentSource, FilePriority, SessionClient, SessionConfig, SessionError,
-    TorrentId, TorrentInspection, parse_add_source,
+    AddTorrentOptions, AddTorrentSource, AutoRule, BandwidthSchedule, FilePriority, ScheduleEntry,
+    SessionClient, SessionConfig, SessionError, SessionSnapshot, TorrentId, TorrentInspection,
+    parse_add_source,
 };
 
 use super::config;
@@ -1653,6 +1654,10 @@ pub struct SettingsDialogState {
     focus_field: Option<SettingsField>,
     /// 最近一次提交校验收集到的全部字段错误（按字段内联展示，支持一次报多个）。
     field_errors: Vec<SettingsValidationError>,
+    /// 自动管理规则分区状态（规则列表 + 编辑草稿）。
+    pub rules: AutoRulesState,
+    /// 带宽调度分区状态（时段列表 + 替代限速值）。
+    pub schedule: ScheduleState,
 }
 
 /// 以草稿中的下载目录作为目录选择器的初始目录（空白时不覆盖 crate 默认值）。
@@ -1688,15 +1693,18 @@ impl SettingsDialogState {
             error_field: None,
             focus_field: None,
             field_errors: Vec::new(),
+            rules: AutoRulesState::default(),
+            schedule: ScheduleState::from_config(config),
         }
     }
 
-    /// 重新打开设置窗口：以当前配置重建草稿与目录选择器，但保留在途保存回执，
-    /// 避免保存后立即重开窗口时丢弃回执、导致会话已生效而界面配置滞后。
-    pub fn reopen(&mut self, config: &SessionConfig) {
+    /// 重新打开设置窗口：以当前配置重建草稿与目录选择器，并载入当前自动管理规则，
+    /// 但保留在途保存回执，避免保存后立即重开窗口时丢弃回执、导致会话已生效而界面配置滞后。
+    pub fn reopen(&mut self, config: &SessionConfig, rules: &[AutoRule]) {
         let pending_save = self.pending_save.take();
         *self = Self::from_config(config);
         self.pending_save = pending_save;
+        self.rules = AutoRulesState::new(rules.to_vec());
     }
 }
 
@@ -1775,6 +1783,7 @@ fn settings_field_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_settings_sections(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
@@ -1783,6 +1792,10 @@ fn show_settings_sections(
     field_errors: &[SettingsValidationError],
     focus_field: &mut Option<SettingsField>,
     enter_submit: &mut bool,
+    rules: &mut AutoRulesState,
+    schedule: &mut ScheduleState,
+    client: &SessionClient,
+    notices: &mut Vec<UiNotice>,
 ) {
     dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_CONNECTION)), |ui| {
         egui::Grid::new("settings_connection_grid")
@@ -1978,6 +1991,18 @@ fn show_settings_sections(
             }
         });
     });
+    ui.add_space(6.0);
+
+    // 自动管理规则：规则列表 + 新建 / 编辑 / 删除 + 对现有任务重新应用。
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_RULES)), |ui| {
+        show_auto_rules_section(ui, rules, client, notices);
+    });
+    ui.add_space(6.0);
+
+    // 带宽调度：时段表格 + 新建 / 编辑 / 删除 + 替代限速值。
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_SCHEDULE)), |ui| {
+        show_schedule_section(ui, schedule, client, notices);
+    });
 }
 
 /// 校验草稿并提交保存：校验失败时一次收集全部字段错误并按字段内联展示（首个字段高亮聚焦）；
@@ -2027,6 +2052,79 @@ fn submit_settings(
                     });
                 }
             }
+        }
+    }
+}
+
+/// 轮询自动管理规则的保存 / 重新应用回执，结果转为通知（toast）。
+fn poll_pending_rules(state: &mut SettingsDialogState, notices: &mut Vec<UiNotice>) {
+    if let Some(mut receiver) = state.rules.pending_save.take() {
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => state.rules.pending_save = Some(receiver),
+            Ok(Ok(())) => notices.push(UiNotice {
+                text: t(strings::RULES_SAVED).to_owned(),
+                is_error: false,
+            }),
+            Ok(Err(err)) => notices.push(UiNotice {
+                text: strings::command_failed(&err.to_string()),
+                is_error: true,
+            }),
+            Err(TryRecvError::Closed) => notices.push(UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }),
+        }
+    }
+    if let Some(mut receiver) = state.rules.pending_apply.take() {
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => state.rules.pending_apply = Some(receiver),
+            Ok(Ok(count)) => notices.push(UiNotice {
+                text: strings::rules_applied(count),
+                is_error: false,
+            }),
+            Ok(Err(err)) => notices.push(UiNotice {
+                text: strings::command_failed(&err.to_string()),
+                is_error: true,
+            }),
+            Err(TryRecvError::Closed) => notices.push(UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }),
+        }
+    }
+}
+
+/// 轮询带宽调度与替代限速的保存回执，结果转为通知（toast）。
+fn poll_pending_schedule(state: &mut SettingsDialogState, notices: &mut Vec<UiNotice>) {
+    if let Some(mut receiver) = state.schedule.pending_save.take() {
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => state.schedule.pending_save = Some(receiver),
+            Ok(Ok(())) => notices.push(UiNotice {
+                text: t(strings::SCHEDULE_SAVED).to_owned(),
+                is_error: false,
+            }),
+            Ok(Err(err)) => notices.push(UiNotice {
+                text: strings::command_failed(&err.to_string()),
+                is_error: true,
+            }),
+            Err(TryRecvError::Closed) => notices.push(UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }),
+        }
+    }
+    if let Some(mut receiver) = state.schedule.pending_alt.take() {
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => state.schedule.pending_alt = Some(receiver),
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => notices.push(UiNotice {
+                text: strings::command_failed(&err.to_string()),
+                is_error: true,
+            }),
+            Err(TryRecvError::Closed) => notices.push(UiNotice {
+                text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                is_error: true,
+            }),
         }
     }
 }
@@ -2082,6 +2180,9 @@ pub fn show_settings_dialog(
             }
         }
     }
+    // 自动管理规则与带宽调度的在途命令同样按帧轮询（窗口关闭后也不丢弃回执）。
+    poll_pending_rules(state, notices);
+    poll_pending_schedule(state, notices);
     if saved.is_some() || !state.open {
         state.registry_confirm = None;
         return saved;
@@ -2111,6 +2212,8 @@ pub fn show_settings_dialog(
                 error_field,
                 focus_field,
                 field_errors,
+                rules,
+                schedule,
                 ..
             } = state;
             // 主体滚动区高度跟随窗口可用高度，为底部错误行与按钮栏预留空间。
@@ -2128,6 +2231,10 @@ pub fn show_settings_dialog(
                         field_errors.as_slice(),
                         &mut *focus_field,
                         &mut enter_submit,
+                        rules,
+                        schedule,
+                        client,
+                        notices,
                     );
                 });
             // 字段级校验错误已内联到对应分组；这里仅展示无字段归属的错误（如保存命令失败）。
@@ -2462,6 +2569,1089 @@ pub fn show_delete_confirm(
         clear_modal_focus_marker(ctx, focus_marker);
     }
     outcome
+}
+
+// ---------------------------------------------------------------------------
+// 类别 / 标签批量操作对话框（Task 1）
+// ---------------------------------------------------------------------------
+
+/// 类别 / 标签批量操作对话框的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaDialogKind {
+    /// 设置类别：选择已有类别、新建类别或清除类别。
+    SetCategory,
+    /// 添加标签：输入逗号或空格分隔的标签列表。
+    AddTags,
+    /// 移除标签：勾选要移除的标签。
+    RemoveTags,
+}
+
+impl MetaDialogKind {
+    /// 对话框标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            MetaDialogKind::SetCategory => t_static(strings::META_SET_CATEGORY_TITLE),
+            MetaDialogKind::AddTags => t_static(strings::META_ADD_TAGS_TITLE),
+            MetaDialogKind::RemoveTags => t_static(strings::META_REMOVE_TAGS_TITLE),
+        }
+    }
+}
+
+/// 类别 / 标签批量操作对话框状态。
+pub struct MetaDialogState {
+    /// 对话框种类。
+    pub kind: MetaDialogKind,
+    /// 目标任务 id（多选时为整个选择集）。
+    pub ids: Vec<TorrentId>,
+    /// 类别名（`SetCategory`）或标签列表文本（`AddTags`）。
+    pub input: String,
+    /// 待移除的标签（`RemoveTags`）。
+    pub selected_tags: Vec<String>,
+    /// 内联校验错误。
+    pub error: Option<String>,
+    /// 对话框是否仍然打开。
+    pub open: bool,
+    /// 已发出但尚未收到回执的命令。
+    pending: Vec<oneshot::Receiver<Result<(), SessionError>>>,
+}
+
+impl MetaDialogState {
+    /// 为一批任务打开对话框。
+    pub fn open(kind: MetaDialogKind, ids: Vec<TorrentId>) -> Self {
+        Self {
+            kind,
+            ids,
+            input: String::new(),
+            selected_tags: Vec::new(),
+            error: None,
+            open: true,
+            pending: Vec::new(),
+        }
+    }
+}
+
+/// 解析标签输入：按逗号或空白分隔，去重（保持输入顺序）并忽略空项。
+pub fn parse_tag_input(text: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for part in text.split([',', '，', ' ', '\t', '\n']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !tags.iter().any(|tag| tag == trimmed) {
+            tags.push(trimmed.to_owned());
+        }
+    }
+    tags
+}
+
+/// 当前已知类别：全局类别列表 + 各任务实际使用的类别（升序去重）。
+fn known_categories(snapshot: &SessionSnapshot) -> Vec<String> {
+    let mut categories: Vec<String> = snapshot.categories.clone();
+    for status in &snapshot.torrents {
+        if let Some(category) = status.category.as_deref()
+            && !categories.iter().any(|item| item == category)
+        {
+            categories.push(category.to_owned());
+        }
+    }
+    categories.sort();
+    categories
+}
+
+/// 所选任务的标签并集（升序去重）。
+fn selected_tags(snapshot: &SessionSnapshot, ids: &[TorrentId]) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for status in &snapshot.torrents {
+        if !ids.contains(&status.id) {
+            continue;
+        }
+        for tag in &status.tags {
+            if !tags.iter().any(|item| item == tag) {
+                tags.push(tag.clone());
+            }
+        }
+    }
+    tags.sort();
+    tags
+}
+
+/// 类别 / 标签对话框的窗口 id（同一时刻只显示一个）。
+pub fn meta_dialog_id() -> egui::Id {
+    egui::Id::unique("rust_torrent.meta_dialog")
+}
+
+/// 渲染类别 / 标签批量操作对话框并下发会话命令。
+///
+/// 命令按任务逐个下发（与既有批量暂停/删除一致），回执在下一帧轮询；
+/// 失败以 toast 提示，界面不阻塞。
+pub fn show_meta_dialog(
+    ctx: &egui::Context,
+    state: &mut MetaDialogState,
+    snapshot: &SessionSnapshot,
+    client: &SessionClient,
+    notices: &mut Vec<UiNotice>,
+) {
+    // 轮询在途命令回执：失败转 toast，成功不打扰用户。
+    let pending = std::mem::take(&mut state.pending);
+    let mut remaining = Vec::with_capacity(pending.len());
+    for mut receiver in pending {
+        match receiver.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                notices.push(UiNotice {
+                    text: strings::command_failed(&err.to_string()),
+                    is_error: true,
+                });
+            }
+            Err(oneshot::error::TryRecvError::Empty) => remaining.push(receiver),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                notices.push(UiNotice {
+                    text: strings::command_failed(&SessionError::ChannelClosed.to_string()),
+                    is_error: true,
+                });
+            }
+        }
+    }
+    state.pending = remaining;
+
+    if !state.open {
+        return;
+    }
+
+    let mut open = true;
+    let mut confirm = false;
+    let palette = context_palette(ctx);
+    let _ = egui::Window::new(egui::RichText::new(state.kind.title()).strong())
+        .id(meta_dialog_id())
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(360.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(dialog_window_frame(palette))
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(strings::meta_target_hint(state.ids.len()))
+                    .small()
+                    .color(palette.weak_text),
+            );
+            ui.add_space(4.0);
+
+            match state.kind {
+                MetaDialogKind::SetCategory => {
+                    ui.label(egui::RichText::new(t(strings::META_CATEGORY_LABEL)).color(palette.text));
+                    // 已有类别下拉：选中即填入输入框，便于快速复用。
+                    let mut current = state.input.clone();
+                    egui::ComboBox::from_id_salt("meta_category_combo")
+                        .selected_text(if current.is_empty() {
+                            t(strings::META_CATEGORY_NEW).to_owned()
+                        } else {
+                            current.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut current,
+                                String::new(),
+                                t(strings::META_CATEGORY_NONE),
+                            );
+                            for category in known_categories(snapshot) {
+                                ui.selectable_value(
+                                    &mut current,
+                                    category.clone(),
+                                    category.clone(),
+                                );
+                            }
+                        });
+                    if current != state.input {
+                        state.input = current;
+                        state.error = None;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.input)
+                            .hint_text(t(strings::META_CATEGORY_NEW))
+                            .desired_width(280.0)
+                            .text_color(palette.text),
+                    );
+                }
+                MetaDialogKind::AddTags => {
+                    ui.label(egui::RichText::new(t(strings::META_TAGS_LABEL)).color(palette.text));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.input)
+                            .hint_text(t(strings::META_TAGS_HINT))
+                            .desired_width(280.0)
+                            .text_color(palette.text),
+                    );
+                }
+                MetaDialogKind::RemoveTags => {
+                    let tags = selected_tags(snapshot, &state.ids);
+                    if tags.is_empty() {
+                        ui.label(
+                            egui::RichText::new(t(strings::META_NO_TAGS))
+                                .small()
+                                .color(palette.weak_text),
+                        );
+                    } else {
+                        for tag in &tags {
+                            let mut selected = state.selected_tags.iter().any(|item| item == tag);
+                            if ui
+                                .checkbox(&mut selected, tag.as_str())
+                                .changed()
+                                && selected
+                            {
+                                state.selected_tags.push(tag.clone());
+                            } else if !selected {
+                                state.selected_tags.retain(|item| item != tag);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(message) = state.error.as_deref() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(message).color(palette.error)).wrap(),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t(strings::DIALOG_CANCEL)).clicked() {
+                        state.open = false;
+                    }
+                    if primary_button(ui, &t(strings::DIALOG_CONFIRM), true).clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.open = false;
+    }
+    if !confirm {
+        return;
+    }
+
+    match state.kind {
+        MetaDialogKind::SetCategory => {
+            let category = state.input.trim();
+            if category.is_empty() {
+                // 空输入表示清除类别。
+                for id in &state.ids {
+                    match client.set_category(*id, None) {
+                        Ok(receiver) => state.pending.push(receiver),
+                        Err(err) => notices.push(UiNotice {
+                            text: strings::command_failed(&err.to_string()),
+                            is_error: true,
+                        }),
+                    }
+                }
+            } else {
+                // 新类别：同步登记到全局类别列表（侧栏“类别”分组据此展示）。
+                if !known_categories(snapshot)
+                    .iter()
+                    .any(|item| item == category)
+                {
+                    let mut categories = known_categories(snapshot);
+                    categories.push(category.to_owned());
+                    match client.set_categories(categories) {
+                        Ok(receiver) => state.pending.push(receiver),
+                        Err(err) => notices.push(UiNotice {
+                            text: strings::command_failed(&err.to_string()),
+                            is_error: true,
+                        }),
+                    }
+                }
+                for id in &state.ids {
+                    match client.set_category(*id, Some(category.to_owned())) {
+                        Ok(receiver) => state.pending.push(receiver),
+                        Err(err) => notices.push(UiNotice {
+                            text: strings::command_failed(&err.to_string()),
+                            is_error: true,
+                        }),
+                    }
+                }
+            }
+            state.open = false;
+        }
+        MetaDialogKind::AddTags => {
+            let tags = parse_tag_input(&state.input);
+            if tags.is_empty() {
+                state.error = Some(t(strings::META_ERR_EMPTY).to_owned());
+                return;
+            }
+            for id in &state.ids {
+                match client.add_tags(*id, tags.clone()) {
+                    Ok(receiver) => state.pending.push(receiver),
+                    Err(err) => notices.push(UiNotice {
+                        text: strings::command_failed(&err.to_string()),
+                        is_error: true,
+                    }),
+                }
+            }
+            state.open = false;
+        }
+        MetaDialogKind::RemoveTags => {
+            let tags: Vec<String> = state.selected_tags.clone();
+            if tags.is_empty() {
+                state.error = Some(t(strings::META_ERR_EMPTY).to_owned());
+                return;
+            }
+            for id in &state.ids {
+                match client.remove_tags(*id, tags.clone()) {
+                    Ok(receiver) => state.pending.push(receiver),
+                    Err(err) => notices.push(UiNotice {
+                        text: strings::command_failed(&err.to_string()),
+                        is_error: true,
+                    }),
+                }
+            }
+            state.open = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 自动管理规则（Task 2）与带宽调度 / 替代限速（Task 5）的设置分区
+// ---------------------------------------------------------------------------
+
+/// 规则编辑草稿：文本字段以字符串保存，提交时统一裁剪与校验。
+#[derive(Debug, Clone, Default)]
+struct AutoRuleEditor {
+    /// 正在编辑的规则在列表中的下标（`None` 表示新建）。
+    index: Option<usize>,
+    name: String,
+    match_tracker: String,
+    match_save_path: String,
+    match_name: String,
+    match_name_regex: String,
+    category: String,
+    save_path: String,
+    /// 启动方式：0 = 不改变，1 = 暂停，2 = 立即开始。
+    start_mode: usize,
+    add_tags: String,
+    enabled: bool,
+    apply_to_existing: bool,
+    error: Option<String>,
+}
+
+impl AutoRuleEditor {
+    /// 由已有规则构造编辑草稿。
+    fn from_rule(index: usize, rule: &AutoRule) -> Self {
+        Self {
+            index: Some(index),
+            name: rule.name.clone(),
+            match_tracker: rule.match_tracker.clone().unwrap_or_default(),
+            match_save_path: rule.match_save_path.clone().unwrap_or_default(),
+            match_name: rule.match_name.clone().unwrap_or_default(),
+            match_name_regex: rule.match_name_regex.clone().unwrap_or_default(),
+            category: rule.category.clone().unwrap_or_default(),
+            save_path: rule
+                .save_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            start_mode: match rule.start_paused {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            },
+            add_tags: rule.add_tags.join(", "),
+            enabled: rule.enabled,
+            apply_to_existing: rule.apply_to_existing,
+            error: None,
+        }
+    }
+
+    /// 新建规则的编辑草稿（默认启用，id 在保存时分配）。
+    fn new_rule() -> Self {
+        Self {
+            index: None,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// 裁剪文本：空白视为未设置。
+    fn trimmed(value: &str) -> Option<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    /// 构造规则并做界面级校验（名称非空、保存路径为绝对路径）。
+    fn build_rule(&self, id: u64) -> Result<AutoRule, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(t(strings::RULES_ERR_NAME).to_owned());
+        }
+        let save_path = Self::trimmed(&self.save_path);
+        if let Some(path) = save_path.as_ref()
+            && !PathBuf::from(path).is_absolute()
+        {
+            return Err(t(strings::RULES_ERR_SAVE_PATH).to_owned());
+        }
+        Ok(AutoRule {
+            id,
+            name: name.to_owned(),
+            enabled: self.enabled,
+            match_tracker: Self::trimmed(&self.match_tracker),
+            match_save_path: Self::trimmed(&self.match_save_path),
+            match_name: Self::trimmed(&self.match_name),
+            match_name_regex: Self::trimmed(&self.match_name_regex),
+            category: Self::trimmed(&self.category),
+            save_path: save_path.map(PathBuf::from),
+            start_paused: match self.start_mode {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
+            add_tags: parse_tag_input(&self.add_tags),
+            apply_to_existing: self.apply_to_existing,
+        })
+    }
+}
+
+/// 自动管理规则的界面状态：规则列表、编辑草稿与在途命令。
+#[derive(Debug, Default)]
+pub struct AutoRulesState {
+    /// 规则列表（按 id 升序）。
+    pub rules: Vec<AutoRule>,
+    /// 正在编辑的规则（`None` 表示列表视图）。
+    editor: Option<AutoRuleEditor>,
+    /// 保存规则命令的回执。
+    pending_save: Option<oneshot::Receiver<Result<(), SessionError>>>,
+    /// “对现有任务重新应用”命令的回执。
+    pending_apply: Option<oneshot::Receiver<Result<usize, SessionError>>>,
+}
+
+impl AutoRulesState {
+    /// 以给定规则列表初始化。
+    fn new(rules: Vec<AutoRule>) -> Self {
+        Self {
+            rules,
+            ..Default::default()
+        }
+    }
+
+    /// 新规则的自增 id（按现有最大 id + 1）。
+    fn next_id(&self) -> u64 {
+        self.rules
+            .iter()
+            .map(|rule| rule.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// 删除指定规则（连同正在编辑的草稿）。
+    fn remove(&mut self, index: usize) {
+        if index >= self.rules.len() {
+            return;
+        }
+        self.rules.remove(index);
+        if self.editor.as_ref().and_then(|editor| editor.index) == Some(index) {
+            self.editor = None;
+        }
+    }
+}
+
+/// 渲染自动管理规则分区：规则列表 + 新建 / 编辑 / 删除 + 对现有任务重新应用。
+fn show_auto_rules_section(
+    ui: &mut egui::Ui,
+    state: &mut AutoRulesState,
+    client: &SessionClient,
+    notices: &mut Vec<UiNotice>,
+) {
+    let palette = theme::current(ui);
+    ui.label(
+        egui::RichText::new(t(strings::RULES_TITLE))
+            .strong()
+            .color(palette.text),
+    );
+    if state.rules.is_empty() {
+        ui.label(
+            egui::RichText::new(t(strings::RULES_EMPTY))
+                .small()
+                .color(palette.weak_text),
+        );
+    }
+    // 先复制列表快照再渲染：按钮回调需要可变访问 state（避免借用冲突）。
+    let rows: Vec<(usize, String, bool, String)> = state
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| (index, rule.name.clone(), rule.enabled, rule_summary(rule)))
+        .collect();
+    let mut delete_index: Option<usize> = None;
+    let mut edit_index: Option<usize> = None;
+    for (index, name, enabled, summary) in rows {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(name).color(palette.text));
+            if !enabled {
+                ui.label(
+                    egui::RichText::new(t(strings::RULES_ENABLED))
+                        .small()
+                        .color(palette.weak_text),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(t(strings::RULES_DELETE)).clicked() {
+                    delete_index = Some(index);
+                }
+                if ui.button(t(strings::RULES_EDIT)).clicked() {
+                    edit_index = Some(index);
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(summary)
+                .small()
+                .color(palette.weak_text),
+        );
+    }
+    if let Some(index) = delete_index {
+        state.remove(index);
+    }
+    if let Some(index) = edit_index
+        && let Some(rule) = state.rules.get(index)
+    {
+        state.editor = Some(AutoRuleEditor::from_rule(index, rule));
+    }
+
+    ui.horizontal(|ui| {
+        if ui.button(t(strings::RULES_NEW)).clicked() {
+            state.editor = Some(AutoRuleEditor::new_rule());
+        }
+        if ui.button(t(strings::RULES_SAVE)).clicked() {
+            match client.set_auto_rules(state.rules.clone()) {
+                Ok(receiver) => state.pending_save = Some(receiver),
+                Err(err) => notices.push(UiNotice {
+                    text: strings::command_failed(&err.to_string()),
+                    is_error: true,
+                }),
+            }
+        }
+        if ui.button(t(strings::RULES_APPLY_EXISTING)).clicked() {
+            match client.apply_auto_rules() {
+                Ok(receiver) => state.pending_apply = Some(receiver),
+                Err(err) => notices.push(UiNotice {
+                    text: strings::command_failed(&err.to_string()),
+                    is_error: true,
+                }),
+            }
+        }
+    });
+
+    // 编辑草稿先从 state 取出（渲染结束后再写回），避免与 state 的可变借用冲突。
+    let mut editor = state.editor.take();
+    let mut save_requested = false;
+    let mut cancel_requested = false;
+    if let Some(editor) = editor.as_mut() {
+        ui.separator();
+        egui::Grid::new("auto_rule_editor_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(t(strings::RULES_NAME)).color(palette.text));
+                ui.add(egui::TextEdit::singleline(&mut editor.name).desired_width(220.0));
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new(t(strings::RULES_MATCH_TRACKER)).color(palette.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.match_tracker).desired_width(220.0),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new(t(strings::RULES_MATCH_SAVE_PATH)).color(palette.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.match_save_path).desired_width(220.0),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new(t(strings::RULES_MATCH_NAME)).color(palette.text),
+                );
+                ui.add(egui::TextEdit::singleline(&mut editor.match_name).desired_width(220.0));
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new(t(strings::RULES_MATCH_NAME_REGEX)).color(palette.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.match_name_regex).desired_width(220.0),
+                );
+                ui.end_row();
+
+                ui.label(egui::RichText::new(t(strings::RULES_CATEGORY)).color(palette.text));
+                ui.add(egui::TextEdit::singleline(&mut editor.category).desired_width(220.0));
+                ui.end_row();
+
+                ui.label(egui::RichText::new(t(strings::RULES_SAVE_PATH)).color(palette.text));
+                ui.add(egui::TextEdit::singleline(&mut editor.save_path).desired_width(220.0));
+                ui.end_row();
+
+                ui.label(egui::RichText::new(t(strings::RULES_START_PAUSED)).color(palette.text));
+                egui::ComboBox::from_id_salt("auto_rule_start_mode")
+                    .selected_text(t(strings::RULES_START_KEEP))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut editor.start_mode, 0, t(strings::RULES_START_KEEP));
+                        ui.selectable_value(
+                            &mut editor.start_mode,
+                            1,
+                            t(strings::RULES_START_PAUSED_VALUE),
+                        );
+                        ui.selectable_value(
+                            &mut editor.start_mode,
+                            2,
+                            t(strings::RULES_START_ACTIVE),
+                        );
+                    });
+                ui.end_row();
+
+                ui.label(egui::RichText::new(t(strings::RULES_ADD_TAGS)).color(palette.text));
+                ui.add(egui::TextEdit::singleline(&mut editor.add_tags).desired_width(220.0));
+                ui.end_row();
+
+                ui.label(egui::RichText::new(t(strings::RULES_ENABLED)).color(palette.text));
+                ui.checkbox(&mut editor.enabled, "");
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new(t(strings::RULES_APPLY_TO_EXISTING)).color(palette.text),
+                );
+                ui.checkbox(&mut editor.apply_to_existing, "");
+                ui.end_row();
+            });
+        if let Some(message) = editor.error.as_deref() {
+            ui.colored_label(palette.error, message);
+        }
+        ui.horizontal(|ui| {
+            if ui.button(t(strings::DIALOG_CONFIRM)).clicked() {
+                save_requested = true;
+            }
+            if ui.button(t(strings::DIALOG_CANCEL)).clicked() {
+                cancel_requested = true;
+            }
+        });
+    }
+    if save_requested {
+        let built = match editor.as_ref() {
+            Some(editor) => {
+                let id = match editor.index {
+                    Some(index) => state
+                        .rules
+                        .get(index)
+                        .map(|rule| rule.id)
+                        .unwrap_or_else(|| state.next_id()),
+                    None => state.next_id(),
+                };
+                Some(editor.build_rule(id))
+            }
+            None => None,
+        };
+        match built {
+            Some(Ok(rule)) => {
+                match editor.as_ref().and_then(|editor| editor.index) {
+                    Some(index) if index < state.rules.len() => state.rules[index] = rule,
+                    _ => state.rules.push(rule),
+                }
+                state.rules.sort_by_key(|rule| rule.id);
+                editor = None;
+            }
+            Some(Err(message)) => {
+                if let Some(editor) = editor.as_mut() {
+                    editor.error = Some(message);
+                }
+            }
+            None => {}
+        }
+    }
+    if cancel_requested {
+        editor = None;
+    }
+    state.editor = editor;
+
+}
+
+/// 规则的匹配条件与执行动作摘要（用于列表展示）。
+fn rule_summary(rule: &AutoRule) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(tracker) = rule.match_tracker.as_deref() {
+        parts.push(format!("{}={tracker}", t(strings::RULES_MATCH_TRACKER)));
+    }
+    if let Some(path) = rule.match_save_path.as_deref() {
+        parts.push(format!("{}={path}", t(strings::RULES_MATCH_SAVE_PATH)));
+    }
+    if let Some(name) = rule.match_name.as_deref() {
+        parts.push(format!("{}={name}", t(strings::RULES_MATCH_NAME)));
+    }
+    if let Some(pattern) = rule.match_name_regex.as_deref() {
+        parts.push(format!("{}={pattern}", t(strings::RULES_MATCH_NAME_REGEX)));
+    }
+    if let Some(category) = rule.category.as_deref() {
+        parts.push(format!("{}={category}", t(strings::RULES_CATEGORY)));
+    }
+    if !rule.add_tags.is_empty() {
+        parts.push(format!(
+            "{}={}",
+            t(strings::RULES_ADD_TAGS),
+            rule.add_tags.join(",")
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// 调度生效日的显示名（周一..周日）。
+fn schedule_day_labels() -> [&'static str; 7] {
+    [
+        t_static(strings::SCHEDULE_DAY_MON),
+        t_static(strings::SCHEDULE_DAY_TUE),
+        t_static(strings::SCHEDULE_DAY_WED),
+        t_static(strings::SCHEDULE_DAY_THU),
+        t_static(strings::SCHEDULE_DAY_FRI),
+        t_static(strings::SCHEDULE_DAY_SAT),
+        t_static(strings::SCHEDULE_DAY_SUN),
+    ]
+}
+
+/// 选中星期的摘要文本（以 “/” 分隔）。
+fn schedule_days_summary(days: &[bool; 7]) -> String {
+    let labels = schedule_day_labels();
+    days.iter()
+        .enumerate()
+        .filter(|(_, selected)| **selected)
+        .map(|(index, _)| labels[index])
+        .collect::<Vec<&str>>()
+        .join("/")
+}
+
+/// 限速值文本（字节/秒 → 展示文本；`None` 表示不限速）。
+fn schedule_limit_text(limit: Option<u64>) -> String {
+    match limit {
+        Some(bytes) => format!("{} KiB/s", bytes / 1024),
+        None => t(strings::SCHEDULE_UNLIMITED).to_owned(),
+    }
+}
+
+/// 带宽调度条目的编辑草稿。
+#[derive(Debug, Clone, Default)]
+struct ScheduleEntryEditor {
+    /// 正在编辑的条目下标（`None` 表示新建）。
+    index: Option<usize>,
+    days: [bool; 7],
+    start: String,
+    end: String,
+    download_limit_kib: String,
+    upload_limit_kib: String,
+    use_alt_limits: bool,
+}
+
+impl ScheduleEntryEditor {
+    /// 由已有条目构造编辑草稿。
+    fn from_entry(index: usize, entry: &ScheduleEntry) -> Self {
+        Self {
+            index: Some(index),
+            days: entry.days,
+            start: entry.start.clone(),
+            end: entry.end.clone(),
+            download_limit_kib: limit_to_kib_text(entry.download_limit),
+            upload_limit_kib: limit_to_kib_text(entry.upload_limit),
+            use_alt_limits: entry.use_alt_limits,
+        }
+    }
+
+    /// 构造条目并做界面级校验（时间格式与至少选择一天）。
+    fn build_entry(&self) -> Result<ScheduleEntry, String> {
+        let entry = ScheduleEntry {
+            days: self.days,
+            start: self.start.trim().to_owned(),
+            end: self.end.trim().to_owned(),
+            download_limit: parse_kib_limit(&self.download_limit_kib)?,
+            upload_limit: parse_kib_limit(&self.upload_limit_kib)?,
+            use_alt_limits: self.use_alt_limits,
+        };
+        entry
+            .validate()
+            .map_err(|_| t(strings::SCHEDULE_ERR_TIME).to_owned())?;
+        if !entry.days.iter().any(|day| *day) {
+            return Err(t(strings::SCHEDULE_ERR_DAYS).to_owned());
+        }
+        Ok(entry)
+    }
+}
+
+/// 带宽调度的界面状态：启用开关、时段列表、替代限速值与在途命令。
+#[derive(Debug, Default)]
+pub struct ScheduleState {
+    /// 是否启用带宽调度。
+    pub enabled: bool,
+    /// 时段条目。
+    pub entries: Vec<ScheduleEntry>,
+    /// 正在编辑的条目（`None` 表示列表视图）。
+    editor: Option<ScheduleEntryEditor>,
+    /// 替代下载限速（KiB/s 文本）。
+    pub alt_download_kib: String,
+    /// 替代上传限速（KiB/s 文本）。
+    pub alt_upload_kib: String,
+    /// 校验错误。
+    pub error: Option<String>,
+    /// 保存调度命令的回执。
+    pending_save: Option<oneshot::Receiver<Result<(), SessionError>>>,
+    /// 保存替代限速值的命令回执。
+    pending_alt: Option<oneshot::Receiver<Result<(), SessionError>>>,
+}
+
+impl ScheduleState {
+    /// 由会话配置初始化草稿。
+    fn from_config(config: &SessionConfig) -> Self {
+        Self {
+            enabled: config.schedule.enabled,
+            entries: config.schedule.entries.clone(),
+            editor: None,
+            alt_download_kib: limit_to_kib_text(config.alt_download_limit),
+            alt_upload_kib: limit_to_kib_text(config.alt_upload_limit),
+            error: None,
+            pending_save: None,
+            pending_alt: None,
+        }
+    }
+
+    /// 构造待保存的调度配置。
+    fn to_schedule(&self) -> Result<BandwidthSchedule, String> {
+        let schedule = BandwidthSchedule {
+            enabled: self.enabled,
+            entries: self.entries.clone(),
+        };
+        schedule
+            .validate()
+            .map_err(|err| err.to_string())
+            .map(|()| schedule)
+    }
+}
+
+/// 渲染带宽调度分区：时段表格 + 新建 / 编辑 / 删除 + 替代限速值。
+fn show_schedule_section(
+    ui: &mut egui::Ui,
+    state: &mut ScheduleState,
+    client: &SessionClient,
+    notices: &mut Vec<UiNotice>,
+) {
+    let palette = theme::current(ui);
+    ui.checkbox(&mut state.enabled, t(strings::SCHEDULE_ENABLE));
+    ui.label(
+        egui::RichText::new(t(strings::SCHEDULE_TITLE))
+            .strong()
+            .color(palette.text),
+    );
+    if state.entries.is_empty() {
+        ui.label(
+            egui::RichText::new(t(strings::SCHEDULE_EMPTY))
+                .small()
+                .color(palette.weak_text),
+        );
+    }
+    // 先复制列表快照再渲染：按钮回调需要可变访问 state（避免借用冲突）。
+    let rows: Vec<(usize, String)> = state
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (index, schedule_entry_summary_text(entry)))
+        .collect();
+    let mut delete_index: Option<usize> = None;
+    let mut edit_index: Option<usize> = None;
+    for (index, summary) in rows {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(summary)
+                    .small()
+                    .color(palette.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(t(strings::SCHEDULE_DELETE)).clicked() {
+                    delete_index = Some(index);
+                }
+                if ui.button(t(strings::SCHEDULE_EDIT)).clicked() {
+                    edit_index = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = delete_index {
+        if index < state.entries.len() {
+            state.entries.remove(index);
+        }
+        if state.editor.as_ref().and_then(|editor| editor.index) == Some(index) {
+            state.editor = None;
+        }
+    }
+    if let Some(index) = edit_index
+        && let Some(entry) = state.entries.get(index)
+    {
+        state.editor = Some(ScheduleEntryEditor::from_entry(index, entry));
+    }
+
+    egui::Grid::new("schedule_alt_limits_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(strings::SCHEDULE_ALT_DOWNLOAD)).color(palette.text),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.alt_download_kib).desired_width(140.0),
+            );
+            ui.end_row();
+            ui.label(
+                egui::RichText::new(t(strings::SCHEDULE_ALT_UPLOAD)).color(palette.text),
+            );
+            ui.add(egui::TextEdit::singleline(&mut state.alt_upload_kib).desired_width(140.0));
+            ui.end_row();
+        });
+
+    ui.horizontal(|ui| {
+        if ui.button(t(strings::SCHEDULE_NEW)).clicked() {
+            state.editor = Some(ScheduleEntryEditor {
+                days: [true; 7],
+                start: "00:00".to_owned(),
+                end: "00:00".to_owned(),
+                ..Default::default()
+            });
+        }
+        if ui.button(t(strings::SCHEDULE_SAVE)).clicked() {
+            match state.to_schedule() {
+                Ok(schedule) => {
+                    state.error = None;
+                    match client.set_schedule(schedule) {
+                        Ok(receiver) => state.pending_save = Some(receiver),
+                        Err(err) => notices.push(UiNotice {
+                            text: strings::command_failed(&err.to_string()),
+                            is_error: true,
+                        }),
+                    }
+                    match parse_kib_limit(&state.alt_download_kib)
+                        .and_then(|download| {
+                            parse_kib_limit(&state.alt_upload_kib).map(|upload| (download, upload))
+                        })
+                    {
+                        Ok((download, upload)) => match client.set_alt_limits_values(download, upload)
+                        {
+                            Ok(receiver) => state.pending_alt = Some(receiver),
+                            Err(err) => notices.push(UiNotice {
+                                text: strings::command_failed(&err.to_string()),
+                                is_error: true,
+                            }),
+                        },
+                        Err(err) => {
+                            state.error = Some(err);
+                        }
+                    }
+                }
+                Err(message) => state.error = Some(message),
+            }
+        }
+    });
+
+    if let Some(message) = state.error.as_deref() {
+        ui.colored_label(palette.error, message);
+    }
+
+    // 编辑草稿先从 state 取出（渲染结束后再写回），避免与 state 的可变借用冲突。
+    let mut editor = state.editor.take();
+    let mut save_requested = false;
+    let mut cancel_requested = false;
+    if let Some(editor) = editor.as_mut() {
+        ui.separator();
+        ui.label(
+            egui::RichText::new(t(strings::SCHEDULE_DAYS))
+                .strong()
+                .color(palette.text),
+        );
+        ui.horizontal(|ui| {
+            for (index, label) in schedule_day_labels().iter().enumerate() {
+                ui.checkbox(&mut editor.days[index], *label);
+            }
+        });
+        egui::Grid::new("schedule_entry_editor_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(t(strings::SCHEDULE_START)).color(palette.text));
+                ui.add(egui::TextEdit::singleline(&mut editor.start).desired_width(120.0));
+                ui.end_row();
+                ui.label(egui::RichText::new(t(strings::SCHEDULE_END)).color(palette.text));
+                ui.add(egui::TextEdit::singleline(&mut editor.end).desired_width(120.0));
+                ui.end_row();
+                ui.label(
+                    egui::RichText::new(t(strings::SCHEDULE_DOWNLOAD_LIMIT)).color(palette.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.download_limit_kib)
+                        .desired_width(120.0),
+                );
+                ui.end_row();
+                ui.label(
+                    egui::RichText::new(t(strings::SCHEDULE_UPLOAD_LIMIT)).color(palette.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.upload_limit_kib)
+                        .desired_width(120.0),
+                );
+                ui.end_row();
+                ui.label(egui::RichText::new(t(strings::SCHEDULE_USE_ALT)).color(palette.text));
+                ui.checkbox(&mut editor.use_alt_limits, "");
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            if ui.button(t(strings::DIALOG_CONFIRM)).clicked() {
+                save_requested = true;
+            }
+            if ui.button(t(strings::DIALOG_CANCEL)).clicked() {
+                cancel_requested = true;
+            }
+        });
+    }
+    if save_requested {
+        let built = editor.as_ref().map(|editor| editor.build_entry());
+        match built {
+            Some(Ok(entry)) => {
+                match editor.as_ref().and_then(|editor| editor.index) {
+                    Some(index) if index < state.entries.len() => {
+                        state.entries[index] = entry;
+                    }
+                    _ => state.entries.push(entry),
+                }
+                editor = None;
+            }
+            Some(Err(message)) => state.error = Some(message),
+            None => {}
+        }
+    }
+    if cancel_requested {
+        editor = None;
+    }
+    state.editor = editor;
+}
+
+/// 带宽调度条目的摘要文本（星期 / 时间窗 / 限速）。
+fn schedule_entry_summary_text(entry: &ScheduleEntry) -> String {
+    let days = schedule_days_summary(&entry.days);
+    let time_range = strings::schedule_time_range(&entry.start, &entry.end);
+    let limits = strings::schedule_limits(
+        &schedule_limit_text(entry.download_limit),
+        &schedule_limit_text(entry.upload_limit),
+    );
+    strings::schedule_entry_summary(&days, &time_range, &limits)
 }
 
 /// 测试专用几何探针：记录删除确认框“删除/取消”按钮矩形，供无头点击测试定位。
@@ -2911,7 +4101,7 @@ mod tests {
 
         let mut reopened_config = config.clone();
         reopened_config.download_dir = PathBuf::from(r"C:\downloads\other");
-        state.reopen(&reopened_config);
+        state.reopen(&reopened_config, &[]);
         assert!(state.open);
         assert!(state.pending_save.is_some());
         assert!(state.error.is_none());
@@ -3669,7 +4859,7 @@ mod tests {
         let mut state = SettingsDialogState::from_config(&SessionConfig::default());
         state.registry_confirm = Some(RegistryAction::TorrentAssociation);
         state.notice = Some((t(strings::REGISTRY_ACTION_TORRENT).to_owned(), false));
-        state.reopen(&SessionConfig::default());
+        state.reopen(&SessionConfig::default(), &[]);
         assert!(state.registry_confirm.is_none());
         assert!(state.notice.is_none());
     }
@@ -4545,6 +5735,10 @@ mod tests {
             )),
             ..Default::default()
         };
+        let (_runtime, client) = test_client();
+        let mut rules = AutoRulesState::default();
+        let mut schedule = ScheduleState::default();
+        let mut notices = Vec::new();
         // 直接渲染设置分区（不经滚动区）：界面语言下拉位于“外观”分区。
         let out = ctx.run_ui(input, |ui| {
             show_settings_sections(
@@ -4555,6 +5749,10 @@ mod tests {
                 &[],
                 &mut focus_field,
                 &mut enter_submit,
+                &mut rules,
+                &mut schedule,
+                &client,
+                &mut notices,
             );
         });
         let texts = collect_shape_texts(&out.shapes);
@@ -4890,5 +6088,99 @@ mod tests {
                 "settings dialog not centered ({dark_mode}): {rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_tag_input_splits_dedupes_and_ignores_empty_items() {
+        assert_eq!(parse_tag_input("a, b  c"), vec!["a", "b", "c"]);
+        assert_eq!(parse_tag_input("a, a ,b"), vec!["a", "b"]);
+        assert_eq!(parse_tag_input("  "), Vec::<String>::new());
+        assert_eq!(parse_tag_input(""), Vec::<String>::new());
+        assert_eq!(parse_tag_input("中文，标签"), vec!["中文", "标签"]);
+    }
+
+    #[test]
+    fn auto_rule_editor_rejects_empty_name_and_relative_save_path() {
+        let mut editor = AutoRuleEditor::new_rule();
+        editor.name = "   ".to_owned();
+        assert!(editor.build_rule(1).is_err());
+
+        editor.name = "规则".to_owned();
+        editor.save_path = "relative/path".to_owned();
+        assert!(editor.build_rule(1).is_err());
+
+        editor.save_path = std::env::temp_dir().join("downloads").display().to_string();
+        let rule = editor.build_rule(7).expect("valid rule");
+        assert_eq!(rule.id, 7);
+        assert_eq!(rule.name, "规则");
+        assert!(rule.enabled);
+        assert!(rule.save_path.is_some_and(|path| path.is_absolute()));
+        assert_eq!(rule.match_tracker, None);
+        assert_eq!(rule.start_paused, None);
+    }
+
+    #[test]
+    fn auto_rule_editor_maps_start_mode_and_tags() {
+        let mut editor = AutoRuleEditor::new_rule();
+        editor.name = "规则".to_owned();
+        editor.start_mode = 1;
+        editor.add_tags = "a, b".to_owned();
+        editor.match_tracker = " tracker ".to_owned();
+        let rule = editor.build_rule(2).expect("valid rule");
+        assert_eq!(rule.start_paused, Some(true));
+        assert_eq!(rule.add_tags, vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(rule.match_tracker.as_deref(), Some("tracker"));
+    }
+
+    #[test]
+    fn schedule_entry_editor_validates_time_and_days() {
+        let mut editor = ScheduleEntryEditor {
+            days: [true; 7],
+            start: "09:00".to_owned(),
+            end: "17:00".to_owned(),
+            ..Default::default()
+        };
+        let entry = editor.build_entry().expect("valid entry");
+        assert_eq!(entry.start, "09:00");
+        assert_eq!(entry.end, "17:00");
+        assert!(entry.download_limit.is_none());
+
+        editor.start = "9:00".to_owned();
+        assert!(editor.build_entry().is_err());
+
+        editor.start = "09:00".to_owned();
+        editor.days = [false; 7];
+        assert!(editor.build_entry().is_err());
+    }
+
+    #[test]
+    fn schedule_days_summary_lists_selected_days() {
+        let mut days = [false; 7];
+        days[0] = true;
+        days[6] = true;
+        let summary = schedule_days_summary(&days);
+        assert!(summary.contains(t_static(strings::SCHEDULE_DAY_MON)));
+        assert!(summary.contains(t_static(strings::SCHEDULE_DAY_SUN)));
+        assert!(!summary.contains(t_static(strings::SCHEDULE_DAY_TUE)));
+    }
+
+    #[test]
+    fn known_categories_merges_global_list_and_task_categories() {
+        use crate::session::{TorrentId, TorrentState, TorrentStatus};
+        let mut status = TorrentStatus {
+            id: TorrentId(1),
+            state: TorrentState::Downloading,
+            name: "a".to_owned(),
+            ..Default::default()
+        };
+        status.category = Some("电影".to_owned());
+        let snapshot = SessionSnapshot {
+            torrents: vec![status],
+            categories: vec!["书籍".to_owned()],
+            ..Default::default()
+        };
+        let categories = known_categories(&snapshot);
+        assert!(categories.contains(&"书籍".to_owned()));
+        assert!(categories.contains(&"电影".to_owned()));
     }
 }

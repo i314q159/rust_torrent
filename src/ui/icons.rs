@@ -39,6 +39,8 @@ pub enum Icon {
     /// 重新校验（环形箭头）。
     /// 设置（蓝色齿轮）。
     Settings,
+    /// 替代限速（半圆仪表盘 + 指针）。
+    AltLimits,
     // ---- 侧栏状态筛选 ----
     StatusAll,
     StatusDownloading,
@@ -95,6 +97,7 @@ fn semantic_color(icon: Icon) -> Color32 {
         Icon::StatusStopped | Icon::TrackerMissing => GREY,
         Icon::StatusActive | Icon::StatusPaused => GREEN,
         Icon::StatusChecking => TEAL,
+        Icon::AltLimits => TEAL,
         Icon::StatusMoving
         | Icon::Category
         | Icon::Tag
@@ -222,9 +225,34 @@ fn paint_shape(painter: &Painter, center: Pos2, s: f32, icon: Icon, color: Color
         Icon::DetailsHttp => paint_http_sources(painter, center, s, color),
         Icon::DetailsFiles => paint_files(painter, center, s, color),
         Icon::Speed => paint_speed(painter, center, s, color),
+        Icon::AltLimits => paint_gauge(painter, center, s, color),
         Icon::Flame => paint_flame(painter, center, s, color),
         Icon::Globe => paint_globe(painter, center, s, color),
     }
+}
+
+/// 替代限速图标：半圆仪表盘 + 指向右上方的指针。
+fn paint_gauge(painter: &Painter, center: Pos2, s: f32, color: Color32) {
+    let radius = 6.0 * s;
+    let mut arc = Vec::with_capacity(13);
+    for index in 0..=12 {
+        let angle = std::f32::consts::PI * (index as f32 / 12.0);
+        arc.push(Pos2::new(
+            center.x - radius * angle.cos(),
+            center.y - radius * angle.sin(),
+        ));
+    }
+    painter.add(Shape::line(arc, Stroke::new(1.5 * s, color)));
+    polyline(
+        painter,
+        vec![
+            Pos2::new(center.x, center.y),
+            Pos2::new(center.x + 4.0 * s, center.y - 3.6 * s),
+        ],
+        1.5 * s,
+        color,
+    );
+    painter.circle_filled(center, 1.1 * s, color);
 }
 
 /// 填充三角形（带同色细描边使边缘饱满）。
