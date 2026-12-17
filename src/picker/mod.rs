@@ -6,6 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 mod tests;
 
+/// 一条在途块请求及其发起时刻（用于陈旧请求驱逐，BF-PS-01）。
+#[derive(Debug, Clone, Copy)]
+struct InFlightRequest {
+    peer: u64,
+    started_at: std::time::Instant,
+}
+
 /// 块请求大小上限（16 KiB）。
 pub const BLOCK_SIZE: u32 = 16 * 1024;
 
@@ -59,10 +66,14 @@ pub struct Picker {
     piece_priorities: Vec<FilePriority>,
     peers: HashMap<u64, Vec<bool>>,
     blocks: Vec<BlockId>,
-    block_requests: Vec<Vec<u64>>,
+    block_requests: Vec<Vec<InFlightRequest>>,
     received_blocks: Vec<bool>,
     block_count_per_piece: Vec<u32>,
     owned_count: u32,
+    /// 全局在途请求总数（所有 peer 合计），随请求增删增量维护。
+    in_flight_total: usize,
+    /// 每个 peer 的在途请求数，增量维护，使 `in_flight_for` 为 O(1)（BF-PS-07）。
+    in_flight_by_peer: HashMap<u64, usize>,
     rng_state: u64,
 }
 
@@ -115,6 +126,8 @@ impl Picker {
             received_blocks,
             block_count_per_piece,
             owned_count: 0,
+            in_flight_total: 0,
+            in_flight_by_peer: HashMap::new(),
             rng_state,
         }
     }
@@ -145,16 +158,30 @@ impl Picker {
 
     /// 设置每个分片的优先级；长度不足补 `Normal`，多余忽略。
     /// 变为 `Skip` 的分片会清除在途请求并重置已接收标记。
+    ///
+    /// 空切片表示优先级映射不可用（例如 `piece_priority_map` OOM 降级返回空 Vec）：
+    /// 此时 fail-closed 保留现有优先级，绝不把 `Skip` 静默覆盖为 `Normal`（BF-PS-10）。
     pub fn set_piece_priorities(&mut self, priorities: &[FilePriority]) {
+        if priorities.is_empty() {
+            return;
+        }
         for (index, slot) in self.piece_priorities.iter_mut().enumerate() {
             *slot = priorities.get(index).copied().unwrap_or_default();
         }
-        // 单次遍历所有块，仅清理新优先级为 Skip 的分片的在途请求与已接收标记。
-        for (index, block) in self.blocks.iter().enumerate() {
-            if self.piece_priorities[block.piece as usize] == FilePriority::Skip {
-                self.block_requests[index].clear();
-                self.received_blocks[index] = false;
-            }
+        // 先收集需要清理的块下标（避免在遍历 self.blocks 时可变借用 self），
+        // 再统一清理新优先级为 Skip 的分片的在途请求与已接收标记。
+        let skip_indices: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                self.piece_priorities[block.piece as usize] == FilePriority::Skip
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in skip_indices {
+            self.clear_block_requests(index);
+            self.received_blocks[index] = false;
         }
     }
 
@@ -223,11 +250,14 @@ impl Picker {
     }
 
     /// 返回该 peer 当前在途的块请求数（跨所有块统计）。
+    /// 计数随请求增删增量维护，复杂度 O(1)（BF-PS-07）。
     pub fn in_flight_for(&self, peer: u64) -> usize {
-        self.block_requests
-            .iter()
-            .map(|requests| requests.iter().filter(|&&owner| owner == peer).count())
-            .sum()
+        self.in_flight_by_peer.get(&peer).copied().unwrap_or(0)
+    }
+
+    /// 返回所有 peer 合计的全局在途块请求数（BF-PS-07）。
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight_total
     }
 
     /// 移除 peer：扣减可用性并清除它的在途请求。
@@ -240,9 +270,89 @@ impl Picker {
 
     /// 清除 peer 的所有在途请求（例如被 choke）。
     pub fn cancel_peer(&mut self, peer: u64) {
-        for requests in &mut self.block_requests {
-            requests.retain(|&owner| owner != peer);
+        self.clear_peer_requests(peer);
+    }
+
+    /// 清除发起时刻早于 `now - ttl` 的在途请求 owner（陈旧请求驱逐，BF-PS-01）。
+    ///
+    /// 仅移除超时的请求记录并同步在途计数，保留 `received_blocks` 接收标记；
+    /// 返回被清除的请求数量。被清除的块随后可被重新挑选。年龄按严格大于 `ttl`
+    /// 判定（恰好等于 ttl 不驱逐）；`now` 早于请求发起时刻时年龄按 0 处理。
+    pub fn expire_stale_requests(
+        &mut self,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> usize {
+        // 先把各块的请求列表取出并筛出陈旧请求，避免在遍历 block_requests 时
+        // 经 helper 可变借用整个 self；随后统一扣减计数。
+        let mut expired_peers: Vec<u64> = Vec::new();
+        for block_index in 0..self.block_requests.len() {
+            let requests = std::mem::take(&mut self.block_requests[block_index]);
+            let mut kept = Vec::with_capacity(requests.len());
+            for request in requests {
+                if now.duration_since(request.started_at) > ttl {
+                    expired_peers.push(request.peer);
+                } else {
+                    kept.push(request);
+                }
+            }
+            self.block_requests[block_index] = kept;
         }
+        let expired_count = expired_peers.len();
+        for peer in expired_peers {
+            self.decrement_in_flight(peer);
+        }
+        expired_count
+    }
+
+    /// 记录一条新的在途请求并增量更新全局/per-peer 计数。
+    fn push_in_flight(&mut self, block_index: usize, peer: u64, started_at: std::time::Instant) {
+        self.block_requests[block_index].push(InFlightRequest { peer, started_at });
+        self.in_flight_total += 1;
+        *self.in_flight_by_peer.entry(peer).or_insert(0) += 1;
+    }
+
+    /// 移除指定块上位置 `position` 的请求并增量更新计数。
+    fn remove_in_flight_at(&mut self, block_index: usize, position: usize) -> u64 {
+        let request = self.block_requests[block_index].remove(position);
+        self.decrement_in_flight(request.peer);
+        request.peer
+    }
+
+    /// 扣减一条在途请求的全局/per-peer 计数；per-peer 计数归零时移除键。
+    fn decrement_in_flight(&mut self, peer: u64) {
+        self.in_flight_total = self.in_flight_total.saturating_sub(1);
+        if let Some(count) = self.in_flight_by_peer.get_mut(&peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.in_flight_by_peer.remove(&peer);
+            }
+        }
+    }
+
+    /// 清空某块的全部在途请求并同步计数，返回清除数量。
+    fn clear_block_requests(&mut self, block_index: usize) -> usize {
+        let requests = std::mem::take(&mut self.block_requests[block_index]);
+        let removed = requests.len();
+        for request in requests {
+            self.decrement_in_flight(request.peer);
+        }
+        removed
+    }
+
+    /// 清除某 peer 在所有块上的在途请求并同步计数，返回清除数量。
+    fn clear_peer_requests(&mut self, peer: u64) -> usize {
+        let mut removed = 0;
+        for requests in &mut self.block_requests {
+            let before = requests.len();
+            requests.retain(|request| request.peer != peer);
+            removed += before - requests.len();
+        }
+        if removed > 0 {
+            self.in_flight_total = self.in_flight_total.saturating_sub(removed);
+            self.in_flight_by_peer.remove(&peer);
+        }
+        removed
     }
 
     /// 为该 peer 挑选下一个待请求块。
@@ -302,7 +412,10 @@ impl Picker {
                     continue;
                 }
                 if self.block_requests[index].is_empty()
-                    || self.block_requests[index].contains(&peer)
+                    || self
+                        .block_requests[index]
+                        .iter()
+                        .any(|request| request.peer == peer)
                 {
                     continue;
                 }
@@ -330,7 +443,7 @@ impl Picker {
             rarest[(self.next_u64() as usize) % rarest.len()]
         };
 
-        self.block_requests[chosen].push(peer);
+        self.push_in_flight(chosen, peer, std::time::Instant::now());
         Some(self.blocks[chosen])
     }
 
@@ -340,10 +453,13 @@ impl Picker {
             return false;
         };
         let requests = &mut self.block_requests[index];
-        let Some(position) = requests.iter().position(|&owner| owner == peer) else {
+        let Some(position) = requests
+            .iter()
+            .position(|request| request.peer == peer)
+        else {
             return false;
         };
-        requests.remove(position);
+        self.remove_in_flight_at(index, position);
         true
     }
 
@@ -365,11 +481,15 @@ impl Picker {
         }
         self.owned[index] = true;
         self.owned_count += 1;
-        for (block_index, block) in self.blocks.iter().enumerate() {
-            if block.piece == piece {
-                self.block_requests[block_index].clear();
-                self.received_blocks[block_index] = false;
-            }
+        let block_indices: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(block_index, block)| (block.piece == piece).then_some(block_index))
+            .collect();
+        for block_index in block_indices {
+            self.clear_block_requests(block_index);
+            self.received_blocks[block_index] = false;
         }
         true
     }
@@ -381,11 +501,15 @@ impl Picker {
 
     /// 校验失败后丢弃分片的在途记录，使这些块可被重新挑选。
     pub fn discard_piece(&mut self, piece: u32) {
-        for (block_index, block) in self.blocks.iter().enumerate() {
-            if block.piece == piece {
-                self.block_requests[block_index].clear();
-                self.received_blocks[block_index] = false;
-            }
+        let block_indices: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(block_index, block)| (block.piece == piece).then_some(block_index))
+            .collect();
+        for block_index in block_indices {
+            self.clear_block_requests(block_index);
+            self.received_blocks[block_index] = false;
         }
     }
 
@@ -414,7 +538,9 @@ impl Picker {
 /// 的分片优先级取与所有相交文件优先级的最大值（`Skip` 作为初始值，仅被 `Skip`
 /// 文件覆盖的分片保持 `Skip`；与任意非跳过文件相交的边界分片取非跳过最大值；
 /// 未被任何文件覆盖的分片与缺失优先级的文件按 `Normal`）。
-/// `total_length == 0`（或 `piece_length == 0`）时返回空向量。
+/// `total_length == 0`（或 `piece_length == 0`）时返回空向量；分片槽位分配失败
+/// （OOM）时也返回空向量。调用方必须把空向量视为“映射不可用”，不得据此覆盖已有
+/// 优先级（`Picker::set_piece_priorities` 对空切片 fail-closed，BF-PS-10）。
 pub fn piece_priority_map(
     total_length: u64,
     piece_length: u32,
@@ -431,6 +557,7 @@ pub fn piece_priority_map(
     };
     let mut slots: Vec<Option<FilePriority>> = Vec::new();
     if slots.try_reserve_exact(piece_count).is_err() {
+        // OOM 降级：返回空映射作为“不可用”信号；消费端不得用它覆盖既有优先级。
         return Vec::new();
     }
     slots.resize(piece_count, None);

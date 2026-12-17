@@ -68,5 +68,12 @@ pub(super) fn build_announce_url(base: &str, request: &AnnounceRequest) -> Strin
         url.push_str("&event=");
         url.push_str(event);
     }
+    // BF-TD-04：回传 tracker 下发的 tracker id（BEP 3）。
+    if let Some(tracker_id) = request.tracker_id.as_deref() {
+        if !tracker_id.is_empty() {
+            url.push_str("&trackerid=");
+            url.push_str(&percent_encode(tracker_id.as_bytes()));
+        }
+    }
     url
 }

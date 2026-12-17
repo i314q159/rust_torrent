@@ -276,3 +276,97 @@ async fn set_file_priorities_persists_and_applies_on_restart() {
     seeder_task.abort();
     tracker_task.abort();
 }
+
+/// BF-PS-05：已拥有但被 Skip 的分片，其字节不得计入启动校验后的 `downloaded`，
+/// 使 announce 的 `left` 与选择性下载口径一致。场景：下全量 → 跳过中间文件（片 2、3）
+/// → 持久化并重启 → 断言 downloaded 只含 4 个非 Skip 片（65536），而非全部 6 片（98304）。
+#[tokio::test]
+async fn skipped_owned_pieces_excluded_from_downloaded_stat() {
+    let files_data = [
+        ("part_a.bin", make_bytes(32_768, 251, 1)),
+        ("part_b.bin", make_bytes(32_768, 241, 2)),
+        ("part_c.bin", make_bytes(32_768, 239, 3)),
+    ];
+    let files: Vec<(&str, &[u8])> = files_data
+        .iter()
+        .map(|(name, data)| (*name, data.as_slice()))
+        .collect();
+    let content = concat_files(&files);
+    let placeholder = common::multi_file_torrent(
+        "bundle",
+        &files,
+        16_384,
+        "http://127.0.0.1:1/announce",
+    );
+    let (seeder_addr, seeder_task) = common::spawn_seeder(placeholder, content.clone()).await;
+    let (tracker_addr, _tracker_requests, tracker_task) =
+        common::spawn_http_tracker(vec![seeder_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::multi_file_torrent("bundle", &files, 16_384, &tracker_url);
+
+    let data_dir = common::TempDir::new();
+    let save_dir = common::TempDir::new();
+
+    // Session A：全量下载（所有文件 Normal），downloaded 应为全部 6 片 = 98304。
+    let session = Session::open(&data_dir.path).unwrap();
+    let id = session
+        .add_torrent_with_options(
+            meta.clone(),
+            AddTorrentOptions {
+                save_path: save_dir.path.clone(),
+                file_priorities: vec![Normal, Normal, Normal],
+                start_paused: false,
+            },
+        )
+        .unwrap();
+    session
+        .wait_for_completion(id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    let full_status = session.status(id).unwrap();
+    assert_eq!(full_status.completed_pieces, 6);
+    assert_eq!(
+        full_status.downloaded,
+        6 * 16_384,
+        "baseline full download should count all six pieces"
+    );
+
+    // 跳过中间文件（片 2、3）：owned 位图保留，优先级持久化为 [2,0,2] 并重启。
+    session
+        .set_file_priorities(id, &[Normal, Skip, Normal])
+        .unwrap();
+    session
+        .wait_for_completion(id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    drop(session);
+
+    // Session B：重启后启动校验仍认可磁盘上的全部 6 片，但 downloaded 只累加非 Skip 片。
+    let reopened = Session::open(&data_dir.path).unwrap();
+    assert!(
+        reopened.load_errors().is_empty(),
+        "{:?}",
+        reopened.load_errors()
+    );
+    let restored_id = reopened.snapshot().torrents[0].id;
+    reopened
+        .wait_for_completion(restored_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    let status = reopened.status(restored_id).unwrap();
+    assert_eq!(
+        status.completed_pieces, 6,
+        "all six pieces remain verified owned on disk"
+    );
+    assert_eq!(
+        status.downloaded,
+        4 * 16_384,
+        "Skip-owned pieces 2,3 must be excluded from downloaded: {:?}",
+        status
+    );
+
+    drop(reopened);
+    seeder_task.abort();
+    tracker_task.abort();
+}
+

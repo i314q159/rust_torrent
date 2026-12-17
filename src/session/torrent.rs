@@ -31,12 +31,91 @@ const MAX_UNCHOKED: usize = 4;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 // 单个 peer 连接最多可请求完整 MAX_METADATA_SIZE 元数据（256 * 16 KiB = 4 MiB）。
 const MAX_METADATA_RESPONSES_PER_PEER: u32 = (MAX_METADATA_SIZE / METADATA_PIECE_SIZE) as u32;
+/// 每个 peer 的上传请求队列容量：事件循环只做非阻塞入队，限速等待在 worker 内进行。
+const UPLOAD_QUEUE_CAPACITY: usize = 32;
+/// 运行期磁盘 I/O（写/校验）错误的有限重试次数；超过后判定为不可恢复并置 Failed。
+const MAX_PIECE_IO_RETRIES: u32 = 3;
+/// BF-PS-01：陈旧在途请求驱逐周期与 TTL（生产默认 30s / 60s）。
+const STALE_REQUEST_TICK: Duration = Duration::from_secs(30);
+const STALE_REQUEST_TTL: Duration = Duration::from_secs(60);
+
+/// 上传任务：事件循环校验通过后非阻塞入队，由该 peer 的上传 worker 取令牌、读盘、发送。
+struct UploadJob {
+    index: u32,
+    begin: u32,
+    length: u32,
+}
+
+/// 上传 worker 完成一个请求后回传事件循环，用于累计上传字节与刷新状态。
+struct UploadDone {
+    length: u32,
+    sent: bool,
+}
+
+/// 块写入任务：限速取令牌与磁盘写在写 worker 内完成，避免阻塞串行 peer 事件循环。
+struct BlockWriteJob {
+    piece: u32,
+    begin: u32,
+    piece_index: usize,
+    data: Vec<u8>,
+}
+
+enum BlockWriteOutcome {
+    Written,
+    /// 任务代际已过期，放弃写入。
+    Aborted,
+    Failed(String),
+}
+
+struct BlockWriteDone {
+    piece: u32,
+    piece_index: usize,
+    outcome: BlockWriteOutcome,
+}
+
+/// 测试 seam：通过环境变量缩短陈旧请求驱逐周期/TTL（仅回环测试使用，默认 30s/60s）。
+fn stale_request_timing() -> (Duration, Duration) {
+    let tick_ms = std::env::var("RUST_TORRENT_STALE_TICK_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    let ttl_ms = std::env::var("RUST_TORRENT_STALE_TTL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    (
+        tick_ms.map(Duration::from_millis).unwrap_or(STALE_REQUEST_TICK),
+        ttl_ms.map(Duration::from_millis).unwrap_or(STALE_REQUEST_TTL),
+    )
+}
+
+/// 判断运行期 I/O 错误是否属于不可恢复错误（磁盘满 / 权限）。
+fn is_unrecoverable_io_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    const MARKERS: &[&str] = &[
+        "no space left",
+        "not enough space",
+        "disk full",
+        "space on the disk",
+        "permission denied",
+        "access is denied",
+        "read-only file system",
+        "read only file system",
+        "只读文件系统",
+        "磁盘空间不足",
+        "空间不足",
+        "权限被拒绝",
+        "拒绝访问",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
 
 struct PeerState {
     addr: SocketAddr,
     cmd_tx: mpsc::Sender<PeerCommand>,
     ctrl_tx: mpsc::UnboundedSender<PeerCommand>,
     task: JoinHandle<()>,
+    /// 该 peer 的上传请求队列与 worker：事件循环只做非阻塞入队。
+    upload_tx: mpsc::Sender<UploadJob>,
+    upload_task: JoinHandle<()>,
     choked: bool,
     am_choking: bool,
     pieces_have: u32,
@@ -236,6 +315,8 @@ async fn discover_magnet_peers(
         // 元数据阶段未知总大小，使用非零占位值避免 tracker 将任务视为已完成。
         left: 1,
         event: AnnounceEvent::Started,
+        // BF-TD-04：session 层尚未持久化 tracker id，首次 announce 传 None。
+        tracker_id: None,
     };
     let mut last_error = None;
     for url in &magnet.trackers {
@@ -310,6 +391,21 @@ struct MetadataPeer {
     handshake_done: bool,
 }
 
+/// 元数据拉取阶段已建立 peer 任务的 Drop 守卫：暂停/删除磁力任务导致
+/// `fetch_metadata` 被取消（或正常返回）时，统一 abort 全部 peer 任务，
+/// 与主下载路径 [`Downloader`] 的 Drop 行为对齐，避免连接与任务泄漏。
+struct MetadataPeerGuard {
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Drop for MetadataPeerGuard {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
 impl MetadataPeer {
     fn send_request(&self, piece: u32) {
         if let Some(remote_id) = self.remote_metadata_id {
@@ -375,7 +471,9 @@ async fn fetch_metadata(
     const METADATA_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
     const MAX_METADATA_ATTEMPTS: usize = 4;
     let (events_tx, mut events_rx) = mpsc::channel::<PeerEvent>(256);
-    let mut handles = Vec::new();
+    let mut peer_guard = MetadataPeerGuard {
+        handles: Vec::new(),
+    };
     let mut peer_links: HashMap<u64, MetadataPeer> = HashMap::new();
     let mut seen = HashSet::new();
     let handshake_payload = ExtendedHandshake {
@@ -416,13 +514,11 @@ async fn fetch_metadata(
                 handshake_done: false,
             },
         );
-        handles.push(handle.task);
+        peer_guard.handles.push(handle.task);
     }
     drop(events_tx);
     if peer_links.is_empty() {
-        for handle in handles {
-            handle.abort();
-        }
+        // guard 在返回时统一 abort（此时为空）。
         return Err("no peers available for metadata".to_owned());
     }
 
@@ -656,9 +752,7 @@ async fn fetch_metadata(
         }
     })
     .await;
-    for handle in handles {
-        handle.abort();
-    }
+    // peer_guard 在函数返回（含被取消）时 abort 全部 metadata peer 任务。
     match exchange {
         Ok(result) => result,
         Err(_) => Err("metadata fetch timed out".to_owned()),
@@ -786,7 +880,11 @@ async fn run_torrent_inner(
     for (index, &owned) in verified_owned.iter().enumerate() {
         if owned && picker.mark_piece_owned(index as u32) {
             progress.completed_pieces += 1;
-            progress.downloaded += storage.piece_length(index as u32) as u64;
+            // BF-PS-05：downloaded 统计口径与选择性下载一致——Skip 分片即使已在磁盘
+            // 上校验通过，其字节也不计入 downloaded（announce left 与选中口径对齐）。
+            if picker.piece_priority(index as u32) != FilePriority::Skip {
+                progress.downloaded += storage.piece_length(index as u32) as u64;
+            }
         }
     }
 
@@ -867,6 +965,8 @@ async fn discover_peers(
         downloaded: progress.downloaded,
         left: meta.total_length.saturating_sub(progress.downloaded),
         event: AnnounceEvent::Started,
+        // BF-TD-04：session 层尚未持久化 tracker id，首次 announce 传 None。
+        tracker_id: None,
     };
     let mut last_error = None;
     for url in &meta.trackers {
@@ -969,6 +1069,20 @@ async fn download(
         .map(|bytes| bytes.to_vec());
 
     let (events_tx, events_rx) = mpsc::channel::<PeerEvent>(EVENT_CHANNEL_CAPACITY);
+    // 上传 worker 完成回传通道（事件循环串行累计 uploaded / 刷新状态）。
+    let (upload_done_tx, upload_done_rx) = mpsc::channel::<UploadDone>(EVENT_CHANNEL_CAPACITY);
+    // 块写入任务通道：事件循环非阻塞入队，单一写 worker 串行执行限速取令牌与磁盘写。
+    let (write_tx, write_rx) = mpsc::unbounded_channel::<BlockWriteJob>();
+    let (write_done_tx, write_done_rx) = mpsc::channel::<BlockWriteDone>(EVENT_CHANNEL_CAPACITY);
+    let write_task = spawn_block_write_worker(
+        write_rx,
+        Arc::clone(storage),
+        Arc::clone(shared),
+        id,
+        generation,
+        write_done_tx,
+    );
+    let (stale_tick, stale_ttl) = stale_request_timing();
     let mut choke = ChokeAlgorithm::new(MAX_UNCHOKED);
     let initial_bitfield = encode_bitfield(&picker.owned_bits());
     let mut peers = HashMap::new();
@@ -998,6 +1112,14 @@ async fn download(
             .ctrl_tx
             .send(PeerCommand::Bitfield(initial_bitfield.clone()));
         let _ = handle.ctrl_tx.send(PeerCommand::Interested);
+        let (upload_tx, upload_rx) = mpsc::channel::<UploadJob>(UPLOAD_QUEUE_CAPACITY);
+        let upload_task = spawn_upload_worker(
+            upload_rx,
+            handle.cmd_tx.clone(),
+            Arc::clone(storage),
+            Arc::clone(shared),
+            upload_done_tx.clone(),
+        );
         peers.insert(
             peer,
             PeerState {
@@ -1005,6 +1127,8 @@ async fn download(
                 cmd_tx: handle.cmd_tx,
                 ctrl_tx: handle.ctrl_tx,
                 task: handle.task,
+                upload_tx,
+                upload_task,
                 choked: true,
                 am_choking: true,
                 pieces_have: 0,
@@ -1033,6 +1157,14 @@ async fn download(
             .collect(),
         events_rx,
         events_tx,
+        upload_done_tx,
+        upload_done_rx,
+        write_tx,
+        write_done_rx,
+        write_task,
+        stale_tick,
+        stale_ttl,
+        io_retries: HashMap::new(),
         next_peer,
         seen_peers: seen,
         ext_handshake,
@@ -1060,6 +1192,20 @@ struct Downloader<'a> {
     received_blocks: Vec<HashSet<u32>>,
     events_rx: mpsc::Receiver<PeerEvent>,
     events_tx: mpsc::Sender<PeerEvent>,
+    /// 上传 worker 完成回传。
+    upload_done_tx: mpsc::Sender<UploadDone>,
+    upload_done_rx: mpsc::Receiver<UploadDone>,
+    /// 块写入任务入队（事件循环非阻塞发送）。
+    write_tx: mpsc::UnboundedSender<BlockWriteJob>,
+    /// 块写入完成回传。
+    write_done_rx: mpsc::Receiver<BlockWriteDone>,
+    /// 块写入 worker 句柄，Drop 时 abort。
+    write_task: JoinHandle<()>,
+    /// BF-PS-01 陈旧在途请求驱逐周期/TTL。
+    stale_tick: Duration,
+    stale_ttl: Duration,
+    /// BF-PS-02 每个分片的运行期 I/O 错误重试计数。
+    io_retries: HashMap<u32, u32>,
     next_peer: u64,
     seen_peers: HashSet<SocketAddr>,
     ext_handshake: Vec<u8>,
@@ -1076,7 +1222,9 @@ impl Drop for Downloader<'_> {
     fn drop(&mut self) {
         for state in self.peers.values() {
             state.task.abort();
+            state.upload_task.abort();
         }
+        self.write_task.abort();
     }
 }
 
@@ -1141,18 +1289,55 @@ impl Downloader<'_> {
     }
 
     async fn run_loop(&mut self) -> Result<(), String> {
+        let mut stale_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.stale_tick,
+            self.stale_tick,
+        );
+        let mut upload_done_open = true;
+        let mut write_done_open = true;
         loop {
-            let Some(event) = self.events_rx.recv().await else {
-                if self.picker.is_complete() {
-                    return Ok(());
+            tokio::select! {
+                maybe_event = self.events_rx.recv() => {
+                    let Some(event) = maybe_event else {
+                        if self.picker.is_complete() {
+                            return Ok(());
+                        }
+                        return Err("all peers disconnected before completion".to_owned());
+                    };
+                    self.handle_peer_event(event).await?;
                 }
-                return Err("all peers disconnected before completion".to_owned());
-            };
-            // peer 首次产生活动事件即视为连接已建立：向其他 peer 广播 PEX added。
-            if !matches!(&event, PeerEvent::Disconnected { .. }) {
-                self.note_peer_activity(event.peer());
+                maybe_done = self.upload_done_rx.recv(), if upload_done_open => {
+                    match maybe_done {
+                        Some(done) => self.handle_upload_done(done),
+                        None => upload_done_open = false,
+                    }
+                }
+                maybe_done = self.write_done_rx.recv(), if write_done_open => {
+                    match maybe_done {
+                        Some(done) => self.handle_block_write_done(done).await?,
+                        None => write_done_open = false,
+                    }
+                }
+                _ = stale_interval.tick() => {
+                    // BF-PS-01：周期性驱逐超时在途请求并重新填充流水线，
+                    // 避免只发 keep-alive 不交付块的 peer 永久占用请求槽。
+                    let expired = self
+                        .picker
+                        .expire_stale_requests(Instant::now(), self.stale_ttl);
+                    if expired > 0 {
+                        self.fill_unchoked().await;
+                    }
+                }
             }
-            match event {
+        }
+    }
+
+    async fn handle_peer_event(&mut self, event: PeerEvent) -> Result<(), String> {
+        // peer 首次产生活动事件即视为连接已建立：向其他 peer 广播 PEX added。
+        if !matches!(&event, PeerEvent::Disconnected { .. }) {
+            self.note_peer_activity(event.peer());
+        }
+        match event {
                 PeerEvent::Bitfield { peer, pieces } => {
                     if let Some(state) = self.peers.get_mut(&peer) {
                         let total_pieces = self.storage.piece_count();
@@ -1243,6 +1428,7 @@ impl Downloader<'_> {
                     }
                     if let Some(state) = self.peers.remove(&peer) {
                         state.task.abort();
+                        state.upload_task.abort();
                         self.seen_peers.remove(&state.addr);
                     }
                     self.picker.remove_peer(peer);
@@ -1271,7 +1457,7 @@ impl Downloader<'_> {
                     self.handle_extended(peer, id, payload).await?;
                 }
             }
-        }
+            Ok(())
     }
 
     async fn handle_extended(&mut self, peer: u64, id: u8, payload: Vec<u8>) -> Result<(), String> {
@@ -1379,6 +1565,14 @@ impl Downloader<'_> {
             .ctrl_tx
             .send(PeerCommand::Bitfield(encode_bitfield(&self.picker.owned_bits())));
         let _ = handle.ctrl_tx.send(PeerCommand::Interested);
+        let (upload_tx, upload_rx) = mpsc::channel::<UploadJob>(UPLOAD_QUEUE_CAPACITY);
+        let upload_task = spawn_upload_worker(
+            upload_rx,
+            handle.cmd_tx.clone(),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.shared),
+            self.upload_done_tx.clone(),
+        );
         self.peers.insert(
             peer,
             PeerState {
@@ -1386,6 +1580,8 @@ impl Downloader<'_> {
                 cmd_tx: handle.cmd_tx,
                 ctrl_tx: handle.ctrl_tx,
                 task: handle.task,
+                upload_tx,
+                upload_task,
                 choked: true,
                 am_choking: true,
                 pieces_have: 0,
@@ -1511,87 +1707,178 @@ impl Downloader<'_> {
                         .is_some_and(|end| end <= expected_len);
                 if valid {
                     self.choke.record_download(peer, u64::from(block.length));
-                }
-                let mut piece_ready = false;
-                if valid && self.received_blocks[piece_index].insert(block.begin) {
-                    self.picker.mark_block_received(&block);
-                    self.shared.download_limiter().acquire(data.len()).await;
-                    let storage = Arc::clone(&self.storage);
-                    let begin = block.begin;
-                    let write_result = tokio::task::spawn_blocking(move || {
-                        storage.write_block(piece, begin, &data)
-                    })
-                    .await;
-                    match write_result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => return Err(format!("storage write failed: {err}")),
-                        Err(err) => return Err(format!("storage task failed: {err}")),
-                    }
-                    if self.received_blocks[piece_index].len()
-                        == self.picker.blocks_per_piece(piece) as usize
-                    {
-                        piece_ready = true;
-                    }
-                }
-                if piece_ready {
-                    let storage = Arc::clone(&self.storage);
-                    let verified = match tokio::task::spawn_blocking(move || {
-                        storage.verify_piece(piece)
-                    })
-                    .await
-                    {
-                        Ok(Ok(verified)) => verified,
-                        Ok(Err(err)) => return Err(format!("storage verify failed: {err}")),
-                        Err(err) => return Err(format!("storage task failed: {err}")),
+                    // BF-RATE-01：校验通过后非阻塞入队写 worker；限速取令牌与磁盘写
+                    // 均在 worker 内进行，事件循环不再 await 限速器。
+                    let job = BlockWriteJob {
+                        piece,
+                        begin: block.begin,
+                        piece_index,
+                        data,
                     };
-                    if verified {
-                        if self.picker.mark_piece_owned(piece) {
-                            let overlaps = files_for_piece(self.meta, piece);
-                            if self.shared.is_current_generation(self.id, self.generation) {
-                                if let Ok(mut details) = self.details.lock() {
-                                    if let Some(owned) =
-                                        details.pieces_owned.get_mut(piece as usize)
-                                    {
-                                        *owned = true;
-                                    }
-                                    for (index, overlap) in overlaps.iter().copied() {
-                                        if let Some(file) = details.files.get_mut(index) {
-                                            file.downloaded =
-                                                file.downloaded.saturating_add(overlap);
-                                        }
-                                    }
-                                }
-                            }
-                            for (index, overlap) in overlaps {
-                                if self.priorities.get(index).copied().unwrap_or_default()
-                                    != FilePriority::Skip
-                                {
-                                    self.progress.selected_downloaded =
-                                        self.progress.selected_downloaded.saturating_add(overlap);
-                                }
-                            }
-                            self.progress.completed_pieces += 1;
-                            self.progress.downloaded += self.storage.piece_length(piece) as u64;
-                            let have = PeerCommand::Have(piece);
-                            for state in self.peers.values() {
-                                let _ = state.ctrl_tx.send(have.clone());
-                            }
-                            self.save_resume().await;
-                            if self.picker.is_complete() {
-                                self.enter_seeding().await?;
-                            } else {
-                                self.publish_state(TorrentState::Downloading, None);
-                            }
-                        }
-                    } else {
-                        self.picker.discard_piece(piece);
-                        self.received_blocks[piece_index].clear();
+                    if self.write_tx.send(job).is_ok()
+                        && self.received_blocks[piece_index].insert(block.begin)
+                    {
+                        // 仅在成功入队后标记 received，避免写队列异常时丢块却占用去重集合。
+                        self.picker.mark_block_received(&block);
                     }
                 }
             }
         }
         self.apply_choke_actions();
         self.fill_unchoked().await;
+        Ok(())
+    }
+
+    /// 处理块写 worker 的完成回传：成功则在整片收齐后校验，失败按 BF-PS-02 容错重试。
+    async fn handle_block_write_done(
+        &mut self,
+        done: BlockWriteDone,
+    ) -> Result<(), String> {
+        let BlockWriteDone {
+            piece,
+            piece_index,
+            outcome,
+        } = done;
+        match outcome {
+            BlockWriteOutcome::Aborted => {
+                // BF-PS-04：任务代际已过期（暂停/删除/重启），放弃该块写入。
+                return Ok(());
+            }
+            BlockWriteOutcome::Failed(message) => {
+                if is_unrecoverable_io_error(&message) {
+                    return Err(format!("storage write failed: {message}"));
+                }
+                let retries = self.io_retries.entry(piece).or_insert(0);
+                *retries += 1;
+                if *retries > MAX_PIECE_IO_RETRIES {
+                    return Err(format!("storage write failed after retries: {message}"));
+                }
+                // 与哈希不符一致：丢弃整片、清空 received，由 fill_unchoked 重新请求。
+                self.picker.discard_piece(piece);
+                if piece_index < self.received_blocks.len() {
+                    self.received_blocks[piece_index].clear();
+                }
+                self.fill_unchoked().await;
+                return Ok(());
+            }
+            BlockWriteOutcome::Written => {}
+        }
+        if piece_index < self.received_blocks.len()
+            && self.received_blocks[piece_index].len()
+                == self.picker.blocks_per_piece(piece) as usize
+            && !self.picker.is_piece_owned(piece)
+        {
+            self.verify_and_finalize_piece(piece, piece_index).await?;
+        }
+        Ok(())
+    }
+
+    /// 整片收齐后执行校验并落地：BF-PS-04 代际门控，BF-PS-02 校验 I/O 错误有限重试。
+    async fn verify_and_finalize_piece(
+        &mut self,
+        piece: u32,
+        piece_index: usize,
+    ) -> Result<(), String> {
+        let storage = Arc::clone(&self.storage);
+        let shared = Arc::clone(&self.shared);
+        let id = self.id;
+        let generation = self.generation;
+        let verify = tokio::task::spawn_blocking(move || {
+            // BF-PS-04：执行前检查代际，过期则放弃校验。
+            if !shared.is_current_generation(id, generation) {
+                return Ok(None);
+            }
+            match storage.verify_piece(piece) {
+                Ok(verified) => {
+                    // 执行后再次检查，避免校验期间任务已被暂停/删除。
+                    if shared.is_current_generation(id, generation) {
+                        Ok(Some(verified))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        })
+        .await;
+        let verified = match verify {
+            Ok(Ok(Some(verified))) => verified,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(message)) => {
+                if is_unrecoverable_io_error(&message) {
+                    return Err(format!("storage verify failed: {message}"));
+                }
+                let retries = self.io_retries.entry(piece).or_insert(0);
+                *retries += 1;
+                if *retries > MAX_PIECE_IO_RETRIES {
+                    return Err(format!("storage verify failed after retries: {message}"));
+                }
+                self.picker.discard_piece(piece);
+                if piece_index < self.received_blocks.len() {
+                    self.received_blocks[piece_index].clear();
+                }
+                self.fill_unchoked().await;
+                return Ok(());
+            }
+            Err(err) => {
+                // spawn_blocking 任务本身异常（panic/join 失败）：按可恢复错误有限重试。
+                let retries = self.io_retries.entry(piece).or_insert(0);
+                *retries += 1;
+                if *retries > MAX_PIECE_IO_RETRIES {
+                    return Err(format!("storage verify task failed: {err}"));
+                }
+                self.picker.discard_piece(piece);
+                if piece_index < self.received_blocks.len() {
+                    self.received_blocks[piece_index].clear();
+                }
+                self.fill_unchoked().await;
+                return Ok(());
+            }
+        };
+        if verified {
+            if self.picker.mark_piece_owned(piece) {
+                self.io_retries.remove(&piece);
+                let overlaps = files_for_piece(self.meta, piece);
+                if self.shared.is_current_generation(self.id, self.generation) {
+                    if let Ok(mut details) = self.details.lock() {
+                        if let Some(owned) =
+                            details.pieces_owned.get_mut(piece as usize)
+                        {
+                            *owned = true;
+                        }
+                        for (index, overlap) in overlaps.iter().copied() {
+                            if let Some(file) = details.files.get_mut(index) {
+                                file.downloaded =
+                                    file.downloaded.saturating_add(overlap);
+                            }
+                        }
+                    }
+                }
+                for (index, overlap) in overlaps {
+                    if self.priorities.get(index).copied().unwrap_or_default()
+                        != FilePriority::Skip
+                    {
+                        self.progress.selected_downloaded =
+                            self.progress.selected_downloaded.saturating_add(overlap);
+                    }
+                }
+                self.progress.completed_pieces += 1;
+                self.progress.downloaded += self.storage.piece_length(piece) as u64;
+                let have = PeerCommand::Have(piece);
+                for state in self.peers.values() {
+                    let _ = state.ctrl_tx.send(have.clone());
+                }
+                self.save_resume().await;
+                if self.picker.is_complete() {
+                    self.enter_seeding().await?;
+                } else {
+                    self.publish_state(TorrentState::Downloading, None);
+                }
+            }
+        } else {
+            self.picker.discard_piece(piece);
+            self.received_blocks[piece_index].clear();
+        }
         Ok(())
     }
 
@@ -1644,26 +1931,22 @@ impl Downloader<'_> {
         if u64::from(begin) + u64::from(length) > piece_len {
             return Ok(());
         }
-        self.shared.upload_limiter().acquire(length as usize).await;
-        let storage = Arc::clone(&self.storage);
-        let data = match tokio::task::spawn_blocking(move || {
-            storage.read_block(index, begin, length)
-        })
-        .await
-        {
-            Ok(Ok(data)) => data,
-            Ok(Err(err)) => return Err(format!("storage read failed: {err}")),
-            Err(err) => return Err(format!("storage task failed: {err}")),
+        // BF-RATE-01：仅做非阻塞入队；限速取令牌、读盘与发送都在该 peer 的上传
+        // worker 内进行，串行事件循环不再被 upload_limiter.acquire 队头阻塞。
+        let job = UploadJob {
+            index,
+            begin,
+            length,
         };
-        let sent = match self.peers.get(&peer) {
-            Some(state) => state
-                .cmd_tx
-                .try_send(PeerCommand::Piece { index, begin, data })
-                .is_ok(),
-            None => false,
-        };
-        if sent {
-            self.progress.uploaded += u64::from(length);
+        // 队列满（worker 正忙于慢速令牌）时丢弃本次请求，对端会重发。
+        let _ = state.upload_tx.try_send(job);
+        Ok(())
+    }
+
+    /// 上传 worker 完成回传：仅在确实发出 Piece 时累计上传字节并刷新状态。
+    fn handle_upload_done(&mut self, done: UploadDone) {
+        if done.sent {
+            self.progress.uploaded += u64::from(done.length);
             self.publish_state(
                 if self.picker.is_complete() {
                     TorrentState::Completed
@@ -1673,8 +1956,103 @@ impl Downloader<'_> {
                 None,
             );
         }
-        Ok(())
     }
+}
+
+/// 每个 peer 一个上传 worker：在 worker 内排队取上传令牌、读盘并发送 Piece。
+/// 读盘失败（BF-PS-02）只跳过该请求，绝不终止 run_loop。
+fn spawn_upload_worker(
+    mut rx: mpsc::Receiver<UploadJob>,
+    cmd_tx: mpsc::Sender<PeerCommand>,
+    storage: Arc<TorrentStorage>,
+    shared: Arc<SessionInner>,
+    done_tx: mpsc::Sender<UploadDone>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            shared.upload_limiter().acquire(job.length as usize).await;
+            let read = tokio::task::spawn_blocking({
+                let storage = Arc::clone(&storage);
+                let (index, begin, length) = (job.index, job.begin, job.length);
+                move || storage.read_block(index, begin, length)
+            })
+            .await;
+            let mut sent = false;
+            match read {
+                Ok(Ok(data)) => {
+                    if cmd_tx
+                        .try_send(PeerCommand::Piece {
+                            index: job.index,
+                            begin: job.begin,
+                            data,
+                        })
+                        .is_ok()
+                    {
+                        sent = true;
+                    }
+                }
+                // BF-PS-02：上传路径 read_block 失败只跳过该请求，不 return Err。
+                Ok(Err(_)) => {}
+                Err(_) => {}
+            }
+            let _ = done_tx
+                .send(UploadDone {
+                    length: job.length,
+                    sent,
+                })
+                .await;
+        }
+    })
+}
+
+/// 全局块写 worker：在 worker 内排队取下载令牌、执行代际门控并写盘，完成后回传。
+fn spawn_block_write_worker(
+    mut rx: mpsc::UnboundedReceiver<BlockWriteJob>,
+    storage: Arc<TorrentStorage>,
+    shared: Arc<SessionInner>,
+    id: TorrentId,
+    generation: u64,
+    done_tx: mpsc::Sender<BlockWriteDone>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            shared.download_limiter().acquire(job.data.len()).await;
+            let storage = Arc::clone(&storage);
+            let shared = Arc::clone(&shared);
+            let piece = job.piece;
+            let begin = job.begin;
+            let data = job.data;
+            let write = tokio::task::spawn_blocking(move || {
+                // BF-PS-04：执行前检查代际，过期即放弃写入。
+                if !shared.is_current_generation(id, generation) {
+                    return BlockWriteOutcome::Aborted;
+                }
+                match storage.write_block(piece, begin, &data) {
+                    Ok(()) => {
+                        // 执行后再次检查，避免写入期间任务被暂停/删除。
+                        if shared.is_current_generation(id, generation) {
+                            BlockWriteOutcome::Written
+                        } else {
+                            BlockWriteOutcome::Aborted
+                        }
+                    }
+                    Err(err) => BlockWriteOutcome::Failed(err.to_string()),
+                }
+            })
+            .await;
+            let outcome = match write {
+                Ok(outcome) => outcome,
+                Err(err) => BlockWriteOutcome::Failed(format!("storage task failed: {err}")),
+            };
+            let _ = done_tx
+                .send(BlockWriteDone {
+                    piece: job.piece,
+                    piece_index: job.piece_index,
+                    outcome,
+                })
+                .await;
+        }
+    })
 }
 
 #[cfg(test)]

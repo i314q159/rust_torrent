@@ -3,7 +3,17 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rust_torrent::session::{DEFAULT_LISTEN_PORT, Session, SessionConfig, SessionError};
+use rust_torrent::session::{
+    DEFAULT_LISTEN_PORT, Session, SessionClient, SessionConfig, SessionError,
+};
+use tokio::sync::oneshot;
+
+async fn reply<T>(rx: oneshot::Receiver<Result<T, SessionError>>) -> Result<T, SessionError> {
+    tokio::time::timeout(Duration::from_secs(15), rx)
+        .await
+        .expect("command reply timed out")
+        .expect("command reply channel dropped")
+}
 
 fn make_bytes(len: usize, modulo: u32, salt: u8) -> Vec<u8> {
     (0..len)
@@ -211,4 +221,80 @@ async fn apply_config_clamps_and_persists() {
     assert_eq!(reopened.download_limit(), None);
     assert_eq!(reopened.upload_limit(), Some(4096));
     drop(reopened);
+}
+
+/// BF-SC-04：在下载进行中（detached blocking 写块可能仍在飞行）remove，
+/// abort+join+settled 删除后数据文件必须消失且不会被在途写复活；actor 仍可服务。
+#[tokio::test]
+async fn remove_during_active_block_writes() {
+    for iteration in 0..6u32 {
+        let content = make_bytes(6_000_000, 251, iteration as u8);
+        let placeholder = common::single_file_torrent(
+            "active.bin",
+            &content,
+            16_384,
+            "http://127.0.0.1:1/announce",
+        );
+        let (seeder_addr, seeder_task) =
+            common::spawn_seeder(placeholder, content.clone()).await;
+        let (tracker_addr, _tracker_requests, tracker_task) =
+            common::spawn_http_tracker(vec![seeder_addr]).await;
+        let tracker_url = format!("http://{tracker_addr}/announce");
+        let meta = common::single_file_torrent("active.bin", &content, 16_384, &tracker_url);
+
+        let data_dir = common::TempDir::new();
+        let save_dir = common::TempDir::new();
+        let session = Session::open(&data_dir.path).unwrap();
+        let id = session.add_torrent(meta, save_dir.path.clone()).unwrap();
+        let client = SessionClient::spawn(session);
+
+        // 等到至少一个分片完成（说明写块已发生），制造 remove 与在途写的竞态窗口。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let poll = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.details(id).unwrap(),
+            )
+            .await;
+            if let Ok(Ok(Some(details))) = poll {
+                if details.pieces_owned.iter().any(|owned| *owned) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 通过 client 走 BF-CMD-01 的异步 Remove（abort+join+settled delete）。
+        let remove_rx = client.remove(id, true).unwrap();
+        reply(remove_rx)
+            .await
+            .unwrap_or_else(|error| panic!("iteration {iteration}: remove failed: {error:?}"));
+
+        let data_path = save_dir.path.join("active.bin");
+        assert!(
+            !data_path.exists(),
+            "iteration {iteration}: data file must be deleted after remove"
+        );
+
+        // 等待 detached blocking 写收尾，确认文件不会被复活。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !data_path.exists(),
+            "iteration {iteration}: data file resurrected by a detached blocking write"
+        );
+
+        // actor 未被删除流程拖死：后续 Details 命令正常回复（id 已移除 → None）。
+        let details = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.details(id).unwrap(),
+        )
+        .await
+        .expect("actor must remain responsive after remove")
+        .expect("details channel dropped");
+        assert!(details.is_none());
+
+        drop(client);
+        seeder_task.abort();
+        tracker_task.abort();
+    }
 }

@@ -47,6 +47,13 @@ impl ExtendedHandshake {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, ExtError> {
+        // BF-BMW-03：解码入口统一强制扩展负载上限，避免新调用方漏检导致
+        // 超大负载进入 bencode 解码（peer 分发处的检查不能替代入口校验）。
+        if payload.len() > MAX_EXTENDED_PAYLOAD {
+            return Err(ExtError::Invalid(
+                "extended payload exceeds 64 KiB limit",
+            ));
+        }
         let value = decode(payload)?;
         let dict = value
             .as_dict()
@@ -110,6 +117,12 @@ impl MetadataMessage {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, ExtError> {
+        // BF-BMW-03：解码入口统一强制扩展负载上限（含尾部 metadata 字节）。
+        if payload.len() > MAX_EXTENDED_PAYLOAD {
+            return Err(ExtError::Invalid(
+                "extended payload exceeds 64 KiB limit",
+            ));
+        }
         let (value, consumed) = decode_prefix(payload)?;
         let dict = value
             .as_dict()
@@ -190,6 +203,12 @@ impl PexMessage {
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, ExtError> {
+        // BF-BMW-03：解码入口统一强制扩展负载上限。
+        if payload.len() > MAX_EXTENDED_PAYLOAD {
+            return Err(ExtError::Invalid(
+                "extended payload exceeds 64 KiB limit",
+            ));
+        }
         let value = decode(payload)?;
         let dict = value
             .as_dict()
@@ -213,8 +232,15 @@ impl PexMessage {
             None => Vec::new(),
         };
         if let Some(value) = dict.get(b"added.f".as_slice()) {
-            if value.as_bytes().is_none() {
-                return Err(ExtError::Invalid("added.f is not a byte string"));
+            let flags = value
+                .as_bytes()
+                .ok_or(ExtError::Invalid("added.f is not a byte string"))?;
+            // BEP 11：`added.f` 是每个 `added` 条目的 1 字节标志数组，长度必须
+            // 与解析出的 `added` 条目数一致；缺失 `added.f` 时仍容忍（兼容旧对端）。
+            if flags.len() != added.len() {
+                return Err(ExtError::Invalid(
+                    "added.f length does not match added peer count",
+                ));
             }
         }
         Ok(Self { added, dropped })
@@ -404,5 +430,61 @@ mod tests {
             Err(ExtError::Invalid(_))
         ));
         assert_eq!(PexMessage::decode(b"de").unwrap(), PexMessage::default());
+    }
+
+    #[test]
+    fn extended_decoders_reject_payload_over_64k() {
+        // BF-BMW-03：三个扩展消息解码器入口都必须在解析前强制 64 KiB 负载上限；
+        // 喂入 64 KiB + 1 字节（全零、非合法 bencode）时返回 Err 且不得 panic。
+        let oversized = vec![0u8; MAX_EXTENDED_PAYLOAD + 1];
+        assert!(matches!(
+            ExtendedHandshake::decode(&oversized),
+            Err(ExtError::Invalid(_))
+        ));
+        assert!(matches!(
+            MetadataMessage::decode(&oversized),
+            Err(ExtError::Invalid(_))
+        ));
+        assert!(matches!(
+            PexMessage::decode(&oversized),
+            Err(ExtError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn pex_decode_rejects_added_f_length_mismatch() {
+        // BF-BMW-04：存在 `added.f` 时，其长度必须等于 `added` 条目数（BEP 11）。
+        let two_peers = vec![
+            0x7f, 0x00, 0x00, 0x01, 0x1a, 0xe1, // 127.0.0.1:6881
+            0x0a, 0x00, 0x00, 0x02, 0x1a, 0xe2, // 10.0.0.2:6882
+        ];
+
+        // 两个 added 条目（12 字节紧凑格式）但 added.f 只有 1 字节 → 拒绝。
+        let mut mismatch = BTreeMap::new();
+        mismatch.insert(b"added".to_vec(), Value::Bytes(two_peers));
+        mismatch.insert(b"added.f".to_vec(), Value::Bytes(vec![0u8]));
+        assert!(matches!(
+            PexMessage::decode(&encode(&Value::Dict(mismatch))),
+            Err(ExtError::Invalid(_))
+        ));
+
+        // 长度一致：1 个 added 条目 + 1 字节标志 → Ok。
+        let mut consistent = BTreeMap::new();
+        consistent.insert(
+            b"added".to_vec(),
+            Value::Bytes(vec![0x7f, 0x00, 0x00, 0x01, 0x1a, 0xe1]),
+        );
+        consistent.insert(b"added.f".to_vec(), Value::Bytes(vec![0u8]));
+        let decoded = PexMessage::decode(&encode(&Value::Dict(consistent))).unwrap();
+        assert_eq!(decoded.added.len(), 1);
+
+        // 缺失 added.f 仍容忍 → Ok。
+        let mut missing = BTreeMap::new();
+        missing.insert(
+            b"added".to_vec(),
+            Value::Bytes(vec![0x7f, 0x00, 0x00, 0x01, 0x1a, 0xe1]),
+        );
+        let decoded = PexMessage::decode(&encode(&Value::Dict(missing))).unwrap();
+        assert_eq!(decoded.added.len(), 1);
     }
 }

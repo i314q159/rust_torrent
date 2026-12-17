@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha1::{Digest, Sha1};
 
-use super::{InfoHash, MetainfoError, validate_path_component};
+use super::{InfoHash, MAX_TORRENT_BYTES, MetainfoError, validate_path_component};
 use crate::bencode::{Value, decode, raw_dict_value};
 
 /// 分片长度上限（32 MiB）。
@@ -31,6 +31,9 @@ impl FileEntry {
 pub struct TorrentMeta {
     pub info_hash: InfoHash,
     pub name: String,
+    /// 单文件种子（info 含 `length`）为 `true`；多文件 `files` 布局为 `false`。
+    /// 由解析入口按 info 实际字段置位，供存储层决定是否拼接 `name` 目录。
+    pub single_file: bool,
     pub piece_length: u32,
     pub pieces: Vec<[u8; 20]>,
     pub files: Vec<FileEntry>,
@@ -44,6 +47,18 @@ pub struct TorrentMeta {
 impl TorrentMeta {
     /// 解析 `.torrent` 字节；当前只支持 BitTorrent v1。
     pub fn from_bytes(data: &[u8]) -> Result<Self, MetainfoError> {
+        // 入口先做长度硬上限校验：超大输入不得进入 bencode 解码，避免广度无界
+        // 解码造成内存放大。本地文件、持久化重载与远端下载共用此上限
+        // （见 `metainfo::MAX_TORRENT_BYTES`）。
+        if data.len() > MAX_TORRENT_BYTES {
+            return Err(invalid(
+                "torrent",
+                format!(
+                    "torrent size {} exceeds maximum of {MAX_TORRENT_BYTES} bytes",
+                    data.len()
+                ),
+            ));
+        }
         let root = decode(data)?;
         let root_dict = root
             .as_dict()
@@ -105,7 +120,10 @@ impl TorrentMeta {
             pieces.push(piece_hash);
         }
 
-        let (files, total_length) = match (
+        // single_file 由 info 实际使用的字段决定：`length` 单文件布局，`files` 多文件布局。
+        // 不能用“文件数为 1 且路径分量等于 name”启发式判断——合法多文件种子可能只有
+        // 一个文件且其单分量路径与根目录同名（此时仍需保留 name 目录层）。
+        let (files, total_length, single_file) = match (
             info_dict.get(b"length".as_slice()),
             info_dict.get(b"files".as_slice()),
         ) {
@@ -116,9 +134,12 @@ impl TorrentMeta {
                     length,
                     offset: 0,
                 }];
-                (files, length)
+                (files, length, true)
             }
-            (None, Some(files_value)) => parse_files(files_value)?,
+            (None, Some(files_value)) => {
+                let (files, total_length) = parse_files(files_value)?;
+                (files, total_length, false)
+            }
             (Some(_), Some(_)) => {
                 return Err(invalid("info", "both length and files present"));
             }
@@ -144,6 +165,7 @@ impl TorrentMeta {
         Ok(TorrentMeta {
             info_hash,
             name: name.to_owned(),
+            single_file,
             piece_length,
             pieces,
             files,

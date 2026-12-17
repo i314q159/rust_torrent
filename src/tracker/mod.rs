@@ -41,6 +41,9 @@ pub struct AnnounceRequest {
     pub downloaded: u64,
     pub left: u64,
     pub event: AnnounceEvent,
+    /// tracker 下发的 tracker id（BEP 3），首次 announce 为 `None`，
+    /// 后续 announce 需原样回传（BF-TD-04）。
+    pub tracker_id: Option<String>,
 }
 
 /// 解析后的 announce 响应。
@@ -52,6 +55,8 @@ pub struct AnnounceResponse {
     pub seeders: Option<u32>,
     pub leechers: Option<u32>,
     pub warning: Option<String>,
+    /// tracker id（BEP 3 `tracker id`），需在后续 announce 的 URL 中回传。
+    pub tracker_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,13 +141,17 @@ pub(super) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, T
         .get(b"warning message".as_slice())
         .and_then(Value::as_bytes)
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let tracker_id = dict
+        .get(b"tracker id".as_slice())
+        .and_then(Value::as_bytes)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
 
     let mut peers = Vec::new();
-    if let Some(bytes) = dict.get(b"peers".as_slice()).and_then(Value::as_bytes) {
-        peers.extend(parse_compact_peers_v4(bytes)?);
+    if let Some(value) = dict.get(b"peers".as_slice()) {
+        peers.extend(parse_peers_field(value, false)?);
     }
-    if let Some(bytes) = dict.get(b"peers6".as_slice()).and_then(Value::as_bytes) {
-        peers.extend(parse_compact_peers_v6(bytes)?);
+    if let Some(value) = dict.get(b"peers6".as_slice()) {
+        peers.extend(parse_peers_field(value, true)?);
     }
 
     Ok(AnnounceResponse {
@@ -152,7 +161,57 @@ pub(super) fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse, T
         seeders,
         leechers,
         warning,
+        tracker_id,
     })
+}
+
+/// 解析 `peers` / `peers6` 字段，兼容两种形态（BEP 3）：
+/// - 紧凑字节串：v4 为 6 字节/条，v6 为 18 字节/条，长度非法时整体报错（保持既有行为）；
+/// - 字典列表：逐项解析 `ip`（4/16 字节）与 `port`，坏条目跳过，不 panic（BF-TD-01）。
+fn parse_peers_field(value: &Value, ipv6: bool) -> Result<Vec<SocketAddr>, TrackerError> {
+    match value {
+        Value::Bytes(bytes) => {
+            if ipv6 {
+                parse_compact_peers_v6(bytes)
+            } else {
+                parse_compact_peers_v4(bytes)
+            }
+        }
+        Value::List(items) => Ok(items
+            .iter()
+            .filter_map(|item| parse_peer_dict_entry(item))
+            .collect()),
+        // 其它类型（整数/字典等）按“无 peer”处理，与历史行为一致。
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// 解析字典形态的单个 peer 条目；任何字段缺失/类型错误/地址长度非法都返回 `None` 跳过。
+fn parse_peer_dict_entry(value: &Value) -> Option<SocketAddr> {
+    let dict = value.as_dict()?;
+    let ip = dict.get(b"ip".as_slice())?.as_bytes()?;
+    let port = dict.get(b"port".as_slice())?.as_int()?;
+    if !(0..=65535).contains(&port) {
+        return None;
+    }
+    let port = port as u16;
+    match ip.len() {
+        4 => {
+            let octets: [u8; 4] = ip.try_into().ok()?;
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(octets)),
+                port,
+            ))
+        }
+        16 => {
+            let octets: [u8; 16] = ip.try_into().ok()?;
+            Some(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(octets)),
+                port,
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn parse_compact_peers_v4(bytes: &[u8]) -> Result<Vec<SocketAddr>, TrackerError> {
