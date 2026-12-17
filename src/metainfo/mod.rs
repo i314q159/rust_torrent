@@ -6,9 +6,14 @@ mod magnet;
 mod path;
 mod torrent;
 
+pub mod create;
+
 #[cfg(test)]
 mod tests;
 
+pub use create::{
+    CreateOptions, TorrentVersion, created_info_hashes, create_torrent, suggest_piece_length,
+};
 pub use magnet::MagnetLink;
 pub use path::validate_path_component;
 pub use torrent::{V2_BLOCK_SIZE, derive_v2_piece_length, FileEntry, TorrentMeta};
