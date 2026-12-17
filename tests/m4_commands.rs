@@ -534,3 +534,150 @@ async fn client_captures_load_errors_at_startup() {
     );
     drop(client);
 }
+
+/// BF-CMD-02：单条命令 panic 不得杀死 actor；panic 命令回复 Internal，随后命令仍正常服务。
+#[tokio::test]
+async fn actor_survives_panicking_command_and_replies_error() {
+    let client = SessionClient::spawn(Session::new(SessionConfig::default()));
+
+    // 第一条 panic 命令：被 catch_unwind 隔离并回复 Internal，actor 循环继续。
+    let err = reply(client.panic_for_test().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::Internal(_)),
+        "expected Internal error from injected panic, got {err:?}"
+    );
+
+    // actor 仍存活：普通 Details 命令正常回复（不存在的 id → None）。
+    let details = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.details(TorrentId(999_999)).unwrap(),
+    )
+    .await
+    .expect("details reply timed out after panic")
+    .expect("details reply channel dropped after panic");
+    assert!(details.is_none());
+
+    // 再来一条 panic 命令，确认循环未因第一次 panic 退出。
+    let err2 = reply(client.panic_for_test().unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, SessionError::Internal(_)));
+
+    let details2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.details(TorrentId(999_998)).unwrap(),
+    )
+    .await
+    .expect("second details reply timed out")
+    .expect("second details channel dropped");
+    assert!(details2.is_none());
+
+    drop(client);
+}
+
+/// BF-CMD-01：删除大量文件（阻塞删盘）期间，actor 必须继续服务后续命令，
+/// 而不是在命令 actor 内同步阻塞到删盘完成。
+#[tokio::test]
+async fn remove_with_many_files_does_not_block_subsequent_commands() {
+    // 构造一个含大量小文件的多文件 torrent，使删盘成为可观测的阻塞操作。
+    let file_count = 1200usize;
+    let owned: Vec<(String, Vec<u8>)> = (0..file_count)
+        .map(|index| {
+            (
+                format!("file_{index:04}.bin"),
+                make_bytes(512, 251, (index % 251) as u8),
+            )
+        })
+        .collect();
+    let files: Vec<(&str, &[u8])> = owned
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+
+    let placeholder = common::multi_file_torrent(
+        "many",
+        &files,
+        16_384,
+        "http://127.0.0.1:1/announce",
+    );
+    let (seeder_addr, seeder_task) =
+        common::spawn_seeder(placeholder, concat_files(&files)).await;
+    let (tracker_addr, _tracker_requests, tracker_task) =
+        common::spawn_http_tracker(vec![seeder_addr]).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let meta = common::multi_file_torrent("many", &files, 16_384, &tracker_url);
+
+    let data_dir = common::TempDir::new();
+    let save_dir = common::TempDir::new();
+    let torrent_dir = common::TempDir::new();
+    let torrent_path = torrent_dir.path.join("many.torrent");
+    std::fs::write(&torrent_path, &meta.raw_bytes).unwrap();
+
+    let session = Session::open(&data_dir.path).unwrap();
+    let client = SessionClient::spawn(session);
+    let mut snapshots = client.snapshot_receiver();
+
+    let options = AddTorrentOptions {
+        save_path: save_dir.path.clone(),
+        file_priorities: vec![],
+        start_paused: false,
+        super_seeding: false,
+    };
+    let id = reply(client.add_torrent_file(torrent_path, options).unwrap())
+        .await
+        .unwrap();
+    wait_for_state(
+        &mut snapshots,
+        id,
+        TorrentState::Completed,
+        Duration::from_secs(15),
+    )
+    .await;
+
+    // 发起 Remove（delete_files=true），不等待其完成。
+    let remove_rx = client.remove(id, true).unwrap();
+
+    // 立即投递一条廉价命令：若 actor 被同步删盘阻塞，这里会超时。
+    let probe_start = tokio::time::Instant::now();
+    let probe = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.details(TorrentId(999_999)).unwrap(),
+    )
+    .await
+    .expect("subsequent command was blocked by remove")
+    .expect("probe channel dropped");
+    let probe_elapsed = probe_start.elapsed();
+    assert!(probe.is_none());
+    assert!(
+        probe_elapsed < Duration::from_secs(5),
+        "actor blocked for {probe_elapsed:?} while removing files"
+    );
+
+    // Remove 最终成功，且所有文件被删除。
+    reply(remove_rx).await.unwrap();
+    let bundle_dir = save_dir.path.join("many");
+    assert!(
+        !bundle_dir.exists(),
+        "bundle directory should be removed after delete"
+    );
+    for index in 0..file_count {
+        assert!(
+            !bundle_dir.join(format!("file_{index:04}.bin")).exists(),
+            "file {index} should be deleted"
+        );
+    }
+
+    drop(client);
+    seeder_task.abort();
+    tracker_task.abort();
+}
+
+fn concat_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut content = Vec::new();
+    for (_, data) in files {
+        content.extend_from_slice(data);
+    }
+    content
+}

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Instant;
 
 use crate::bencode::{BencodeError, Value, decode as bencode_decode, encode as bencode_encode};
 
@@ -97,25 +98,38 @@ pub fn encode_query(transaction: &[u8], sender: NodeId, query: &Query) -> Vec<u8
 pub fn encode_response(transaction: &[u8], data: &ResponseData) -> Vec<u8> {
     let mut r = BTreeMap::new();
     r.insert(b"id".to_vec(), Value::Bytes(data.id.0.to_vec()));
+    // BF-DHT-04：IPv4/IPv6 节点分别编码到 nodes / nodes6（BEP 32），不再静默丢弃 v6。
     let compact_nodes = encode_compact_nodes(&data.nodes);
     if !compact_nodes.is_empty() {
         r.insert(b"nodes".to_vec(), Value::Bytes(compact_nodes));
     }
-    if !data.values.is_empty() {
-        let values = data
-            .values
-            .iter()
-            .filter_map(|addr| match addr {
-                SocketAddr::V4(v4) => {
-                    let mut entry = Vec::with_capacity(6);
-                    entry.extend_from_slice(&v4.ip().octets());
-                    entry.extend_from_slice(&v4.port().to_be_bytes());
-                    Some(Value::Bytes(entry))
-                }
-                SocketAddr::V6(_) => None,
-            })
-            .collect();
-        r.insert(b"values".to_vec(), Value::List(values));
+    let compact_nodes6 = encode_compact_nodes6(&data.nodes);
+    if !compact_nodes6.is_empty() {
+        r.insert(b"nodes6".to_vec(), Value::Bytes(compact_nodes6));
+    }
+    let mut values_v4 = Vec::new();
+    let mut values_v6 = Vec::new();
+    for addr in &data.values {
+        match addr {
+            SocketAddr::V4(v4) => {
+                let mut entry = Vec::with_capacity(6);
+                entry.extend_from_slice(&v4.ip().octets());
+                entry.extend_from_slice(&v4.port().to_be_bytes());
+                values_v4.push(Value::Bytes(entry));
+            }
+            SocketAddr::V6(v6) => {
+                let mut entry = Vec::with_capacity(18);
+                entry.extend_from_slice(&v6.ip().octets());
+                entry.extend_from_slice(&v6.port().to_be_bytes());
+                values_v6.push(Value::Bytes(entry));
+            }
+        }
+    }
+    if !values_v4.is_empty() {
+        r.insert(b"values".to_vec(), Value::List(values_v4));
+    }
+    if !values_v6.is_empty() {
+        r.insert(b"values6".to_vec(), Value::List(values_v6));
     }
     if let Some(token) = &data.token {
         r.insert(b"token".to_vec(), Value::Bytes(token.clone()));
@@ -220,7 +234,7 @@ fn parse_response(
         .and_then(Value::as_dict)
         .ok_or(KrpcError::Invalid("missing response dictionary"))?;
     let id = node_id_from(r, b"id")?;
-    let nodes = match r.get(b"nodes".as_slice()) {
+    let mut nodes = match r.get(b"nodes".as_slice()) {
         Some(value) => {
             let bytes = value
                 .as_bytes()
@@ -229,22 +243,42 @@ fn parse_response(
         }
         None => Vec::new(),
     };
-    let values = match r.get(b"values".as_slice()) {
-        Some(value) => {
-            let list = value
-                .as_list()
-                .ok_or(KrpcError::Invalid("values is not a list"))?;
-            let mut peers = Vec::new();
-            for item in list {
-                let bytes = item
-                    .as_bytes()
-                    .ok_or(KrpcError::Invalid("invalid peer entry"))?;
-                peers.push(parse_compact_peer(bytes)?);
+    // BF-DHT-04：显式解析 BEP 32 nodes6（38 字节/条），不再静默忽略 IPv6 节点。
+    if let Some(value) = r.get(b"nodes6".as_slice()) {
+        let bytes = value
+            .as_bytes()
+            .ok_or(KrpcError::Invalid("nodes6 is not a byte string"))?;
+        nodes.extend(decode_compact_nodes6(bytes)?);
+    }
+    let mut values = Vec::new();
+    if let Some(value) = r.get(b"values".as_slice()) {
+        let list = value
+            .as_list()
+            .ok_or(KrpcError::Invalid("values is not a list"))?;
+        for item in list {
+            // BF-DHT-03：逐条解析，单个坏条目跳过，不丢弃整条 get_peers 响应。
+            let Some(bytes) = item.as_bytes() else {
+                continue;
+            };
+            if let Ok(addr) = parse_compact_peer(bytes) {
+                values.push(addr);
             }
-            peers
         }
-        None => Vec::new(),
-    };
+    }
+    // BF-DHT-04：values6（18 字节/条）同样逐条容错解析。
+    if let Some(value) = r.get(b"values6".as_slice()) {
+        let list = value
+            .as_list()
+            .ok_or(KrpcError::Invalid("values6 is not a list"))?;
+        for item in list {
+            let Some(bytes) = item.as_bytes() else {
+                continue;
+            };
+            if let Ok(addr) = parse_compact_peer6(bytes) {
+                values.push(addr);
+            }
+        }
+    }
     let token = match r.get(b"token".as_slice()) {
         Some(value) => {
             let bytes = value
@@ -335,6 +369,19 @@ fn encode_compact_nodes(nodes: &[Node]) -> Vec<u8> {
     out
 }
 
+/// BEP 32 `nodes6` 编码：每条 38 字节（20 节点 ID + 16 IPv6 + 2 端口）。
+fn encode_compact_nodes6(nodes: &[Node]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if let SocketAddr::V6(v6) = node.addr {
+            out.extend_from_slice(&node.id.0);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    out
+}
+
 fn decode_compact_nodes(bytes: &[u8]) -> Result<Vec<Node>, KrpcError> {
     if bytes.len() % 26 != 0 {
         return Err(KrpcError::Invalid("compact nodes length is not a multiple of 26"));
@@ -348,6 +395,30 @@ fn decode_compact_nodes(bytes: &[u8]) -> Result<Vec<Node>, KrpcError> {
         nodes.push(Node {
             id: NodeId(id),
             addr: SocketAddr::new(IpAddr::V4(ip), port),
+            last_seen: Instant::now(),
+        });
+    }
+    Ok(nodes)
+}
+
+/// BEP 32 `nodes6` 解码：每条 38 字节。
+fn decode_compact_nodes6(bytes: &[u8]) -> Result<Vec<Node>, KrpcError> {
+    if bytes.len() % 38 != 0 {
+        return Err(KrpcError::Invalid(
+            "compact nodes6 length is not a multiple of 38",
+        ));
+    }
+    let mut nodes = Vec::with_capacity(bytes.len() / 38);
+    for chunk in bytes.chunks_exact(38) {
+        let mut id = [0u8; 20];
+        id.copy_from_slice(&chunk[..20]);
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(&chunk[20..36]);
+        let port = u16::from_be_bytes([chunk[36], chunk[37]]);
+        nodes.push(Node {
+            id: NodeId(id),
+            addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port),
+            last_seen: Instant::now(),
         });
     }
     Ok(nodes)
@@ -360,4 +431,15 @@ fn parse_compact_peer(bytes: &[u8]) -> Result<SocketAddr, KrpcError> {
     let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
     let port = u16::from_be_bytes([bytes[4], bytes[5]]);
     Ok(SocketAddr::new(IpAddr::V4(ip), port))
+}
+
+/// BEP 32 `values6` 条目解析：18 字节（16 IPv6 + 2 端口）。
+fn parse_compact_peer6(bytes: &[u8]) -> Result<SocketAddr, KrpcError> {
+    if bytes.len() != 18 {
+        return Err(KrpcError::Invalid("compact IPv6 peer must be 18 bytes"));
+    }
+    let mut ip = [0u8; 16];
+    ip.copy_from_slice(&bytes[..16]);
+    let port = u16::from_be_bytes([bytes[16], bytes[17]]);
+    Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port))
 }

@@ -29,6 +29,16 @@ impl MagnetLink {
         let mut web_seeds: Vec<String> = Vec::new();
         let mut seen_trackers: BTreeSet<String> = BTreeSet::new();
         let mut seen_web_seeds: BTreeSet<String> = BTreeSet::new();
+        // 单值参数的重复策略（BF-BMW-05，固化如下）：
+        // - `tr`/`ws` 是多值参数，重复值去重、首值保留（见 push_unique）；
+        // - `xt`（btih 精确主题）与 `dn`（显示名）是单值参数，同一 URI 中出现
+        //   两次及以上时无法判定唯一身份/名称，采用 fail-closed：整个 URI 拒绝
+        //   并返回 InvalidField，而不是静默 last-wins（与 tr/ws 的去重策略对齐，
+        //   避免重复身份被后者覆盖）。
+        // - 无法识别的 `xt`（如非 btih 的 `urn:btmh:`、畸形哈希）按既有行为忽略，
+        //   不计入重复计数；只有成功解析的 btih `xt` 才参与唯一性判定。
+        let mut seen_btih_xt = false;
+        let mut seen_display_name = false;
 
         for pair in query.split('&') {
             if pair.is_empty() {
@@ -40,11 +50,19 @@ impl MagnetLink {
             match key.as_str() {
                 "xt" => {
                     if let Some(hash) = parse_exact_topic(&value) {
+                        if seen_btih_xt {
+                            return Err(invalid("duplicate xt=urn:btih parameter"));
+                        }
+                        seen_btih_xt = true;
                         info_hash = Some(hash);
                     }
                 }
                 "dn" => {
                     if !value.is_empty() {
+                        if seen_display_name {
+                            return Err(invalid("duplicate dn parameter"));
+                        }
+                        seen_display_name = true;
                         display_name = Some(value);
                     }
                 }

@@ -11,6 +11,7 @@ fn sample_request(event: AnnounceEvent) -> AnnounceRequest {
         downloaded: 10,
         left: 100,
         event,
+        tracker_id: None,
     }
 }
 
@@ -80,6 +81,98 @@ fn parses_ipv6_compact_peers() {
     bytes.extend_from_slice(&[0x1A, 0xE1]);
     let peers = super::parse_compact_peers_v6(&bytes).unwrap();
     assert_eq!(peers, vec!["[::1]:6881".parse::<SocketAddr>().unwrap()]);
+}
+
+#[test]
+fn parses_dictionary_form_peers() {
+    use std::collections::BTreeMap;
+
+    use crate::bencode::{Value, encode};
+
+    let mut dict = BTreeMap::new();
+    dict.insert(b"interval".to_vec(), Value::Int(1800));
+
+    let mut peers = Vec::new();
+    // 合法 v4 字典条目。
+    let mut p1 = BTreeMap::new();
+    p1.insert(b"ip".to_vec(), Value::Bytes(vec![127, 0, 0, 1]));
+    p1.insert(b"port".to_vec(), Value::Int(6881));
+    peers.push(Value::Dict(p1));
+    // 坏条目：缺少 port，跳过。
+    let mut p2 = BTreeMap::new();
+    p2.insert(b"ip".to_vec(), Value::Bytes(vec![10, 0, 0, 1]));
+    peers.push(Value::Dict(p2));
+    // 坏条目：ip 长度非法，跳过。
+    let mut p3 = BTreeMap::new();
+    p3.insert(b"ip".to_vec(), Value::Bytes(vec![1, 2, 3]));
+    p3.insert(b"port".to_vec(), Value::Int(80));
+    peers.push(Value::Dict(p3));
+    // 坏条目：非字典，跳过。
+    peers.push(Value::Int(7));
+    // 合法 v6 字典条目（peers 列表内同样接受 16 字节 ip）。
+    let mut p4 = BTreeMap::new();
+    p4.insert(
+        b"ip".to_vec(),
+        Value::Bytes(vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    );
+    p4.insert(b"port".to_vec(), Value::Int(6882));
+    peers.push(Value::Dict(p4));
+    dict.insert(b"peers".to_vec(), Value::List(peers));
+
+    // peers6 字典形态同样兼容；越界端口条目跳过。
+    let mut peers6 = Vec::new();
+    let mut q1 = BTreeMap::new();
+    q1.insert(
+        b"ip".to_vec(),
+        Value::Bytes(vec![
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]),
+    );
+    q1.insert(b"port".to_vec(), Value::Int(51413));
+    peers6.push(Value::Dict(q1));
+    let mut q2 = BTreeMap::new();
+    q2.insert(b"ip".to_vec(), Value::Bytes(vec![0u8; 16]));
+    q2.insert(b"port".to_vec(), Value::Int(70000));
+    peers6.push(Value::Dict(q2));
+    dict.insert(b"peers6".to_vec(), Value::List(peers6));
+
+    let response = super::parse_announce_response(&encode(&Value::Dict(dict))).unwrap();
+    assert_eq!(
+        response.peers,
+        vec![
+            "127.0.0.1:6881".parse::<SocketAddr>().unwrap(),
+            "[::1]:6882".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::1]:51413".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn parses_tracker_id_and_echoes_in_url() {
+    use std::collections::BTreeMap;
+
+    use crate::bencode::{Value, encode};
+
+    let mut dict = BTreeMap::new();
+    dict.insert(b"interval".to_vec(), Value::Int(1800));
+    dict.insert(
+        b"tracker id".to_vec(),
+        Value::Bytes(b"abc123".to_vec()),
+    );
+    let response = super::parse_announce_response(&encode(&Value::Dict(dict))).unwrap();
+    assert_eq!(response.tracker_id.as_deref(), Some("abc123"));
+
+    let mut request = sample_request(AnnounceEvent::None);
+    request.tracker_id = Some("abc 123".to_owned());
+    let url = super::http::build_announce_url("http://tracker.example/announce", &request);
+    assert!(
+        url.contains("&trackerid=abc%20123"),
+        "trackerid must be percent-encoded and appended: {url}"
+    );
+
+    let request = sample_request(AnnounceEvent::None);
+    let url = super::http::build_announce_url("http://tracker.example/announce", &request);
+    assert!(!url.contains("trackerid="));
 }
 
 #[test]
@@ -253,7 +346,171 @@ async fn udp_announce_against_local_fake_tracker() {
 }
 
 #[tokio::test]
-async fn udp_announce_rejects_mismatched_transaction_id() {
+async fn udp_announce_ignores_stale_packet_and_accepts_later_reply() {
+    use tokio::net::UdpSocket;
+
+    use super::udp::{ACTION_ANNOUNCE, ACTION_CONNECT};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+
+        // connect：先回一个事务 ID 不匹配的迟到包，再回正确响应。
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 16);
+        let connect_tx = be_u32(&buf[..size], 12);
+        let mut stale = [0u8; 16];
+        stale[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        stale[4..8].copy_from_slice(&connect_tx.wrapping_add(1).to_be_bytes());
+        server.send_to(&stale, client).await.unwrap();
+
+        let mut reply = [0u8; 16];
+        reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        reply[4..8].copy_from_slice(&connect_tx.to_be_bytes());
+        reply[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        server.send_to(&reply, client).await.unwrap();
+
+        // announce：同样先回错 tx 的包，再回正确响应。
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 98);
+        let announce_tx = be_u32(&buf[..size], 12);
+
+        let mut stale_announce = Vec::new();
+        stale_announce.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        stale_announce.extend_from_slice(&announce_tx.wrapping_add(1).to_be_bytes());
+        stale_announce.extend_from_slice(&1800u32.to_be_bytes());
+        server.send_to(&stale_announce, client).await.unwrap();
+
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        reply.extend_from_slice(&announce_tx.to_be_bytes());
+        reply.extend_from_slice(&1800u32.to_be_bytes());
+        reply.extend_from_slice(&3u32.to_be_bytes());
+        reply.extend_from_slice(&4u32.to_be_bytes());
+        reply.extend_from_slice(&[127, 0, 0, 1, 0x1A, 0xE1]);
+        server.send_to(&reply, client).await.unwrap();
+    });
+
+    let request = sample_request(AnnounceEvent::Started);
+    let url = format!("udp://{server_addr}/announce");
+    let response = announce(&url, &request).await.unwrap();
+    assert_eq!(
+        response.peers,
+        vec!["127.0.0.1:6881".parse::<SocketAddr>().unwrap()]
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_announce_mismatched_packets_only_times_out() {
+    use tokio::net::UdpSocket;
+
+    use super::udp::{ACTION_CONNECT, UdpConfig, announce_to_addresses};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        loop {
+            let Ok((size, client)) = server.recv_from(&mut buf).await else {
+                break;
+            };
+            let tx = be_u32(&buf[..size], 12);
+            let mut reply = [0u8; 16];
+            reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+            reply[4..8].copy_from_slice(&tx.wrapping_add(1).to_be_bytes());
+            let _ = server.send_to(&reply, client).await;
+        }
+    });
+
+    let request = sample_request(AnnounceEvent::Started);
+    let config = UdpConfig {
+        timeout: Duration::from_millis(100),
+        max_attempts: 1,
+    };
+    let err = announce_to_addresses(&[server_addr], &request, config)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TrackerError::Udp(_)));
+    task.abort();
+}
+
+#[tokio::test]
+async fn udp_announce_parses_action3_error_and_reconnects() {
+    use tokio::net::UdpSocket;
+
+    use super::udp::{ACTION_ANNOUNCE, ACTION_CONNECT};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+
+        // 第一次 connect。
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 16);
+        let connect_tx = be_u32(&buf[..size], 12);
+        let mut reply = [0u8; 16];
+        reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        reply[4..8].copy_from_slice(&connect_tx.to_be_bytes());
+        reply[8..16].copy_from_slice(&0x1111u64.to_be_bytes());
+        server.send_to(&reply, client).await.unwrap();
+
+        // 第一次 announce：action=3 连接 ID 失效错误。
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 98);
+        assert_eq!(
+            u64::from_be_bytes(buf[0..8].try_into().unwrap()),
+            0x1111
+        );
+        let announce_tx = be_u32(&buf[..size], 12);
+        let mut error = Vec::new();
+        error.extend_from_slice(&3u32.to_be_bytes());
+        error.extend_from_slice(&announce_tx.to_be_bytes());
+        error.extend_from_slice(b"invalid connection id");
+        server.send_to(&error, client).await.unwrap();
+
+        // 客户端必须重新 connect 一次。
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 16);
+        let reconnect_tx = be_u32(&buf[..size], 12);
+        let mut reply = [0u8; 16];
+        reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        reply[4..8].copy_from_slice(&reconnect_tx.to_be_bytes());
+        reply[8..16].copy_from_slice(&0x2222u64.to_be_bytes());
+        server.send_to(&reply, client).await.unwrap();
+
+        // 第二次 announce 使用新连接 ID，成功。
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 98);
+        assert_eq!(
+            u64::from_be_bytes(buf[0..8].try_into().unwrap()),
+            0x2222
+        );
+        let announce_tx = be_u32(&buf[..size], 12);
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        reply.extend_from_slice(&announce_tx.to_be_bytes());
+        reply.extend_from_slice(&1800u32.to_be_bytes());
+        reply.extend_from_slice(&1u32.to_be_bytes());
+        reply.extend_from_slice(&2u32.to_be_bytes());
+        reply.extend_from_slice(&[127, 0, 0, 1, 0x1A, 0xE1]);
+        server.send_to(&reply, client).await.unwrap();
+    });
+
+    let request = sample_request(AnnounceEvent::Started);
+    let url = format!("udp://{server_addr}/announce");
+    let response = announce(&url, &request).await.unwrap();
+    assert_eq!(
+        response.peers,
+        vec!["127.0.0.1:6881".parse::<SocketAddr>().unwrap()]
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_announce_surfaces_action3_error_text_without_reconnect() {
     use tokio::net::UdpSocket;
 
     use super::udp::ACTION_CONNECT;
@@ -261,19 +518,31 @@ async fn udp_announce_rejects_mismatched_transaction_id() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let mut buf = [0u8; 128];
+        let mut buf = [0u8; 2048];
         let (size, client) = server.recv_from(&mut buf).await.unwrap();
-        let tx = be_u32(&buf[..size], 12);
+        let connect_tx = be_u32(&buf[..size], 12);
         let mut reply = [0u8; 16];
         reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
-        reply[4..8].copy_from_slice(&tx.wrapping_add(1).to_be_bytes());
+        reply[4..8].copy_from_slice(&connect_tx.to_be_bytes());
+        reply[8..16].copy_from_slice(&0x1111u64.to_be_bytes());
         server.send_to(&reply, client).await.unwrap();
+
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        let announce_tx = be_u32(&buf[..size], 12);
+        let mut error = Vec::new();
+        error.extend_from_slice(&3u32.to_be_bytes());
+        error.extend_from_slice(&announce_tx.to_be_bytes());
+        error.extend_from_slice(b"torrent not registered");
+        server.send_to(&error, client).await.unwrap();
     });
 
     let request = sample_request(AnnounceEvent::Started);
     let url = format!("udp://{server_addr}/announce");
     let err = announce(&url, &request).await.unwrap_err();
-    assert!(matches!(err, TrackerError::Udp(_)));
+    match err {
+        TrackerError::Udp(message) => assert_eq!(message, "torrent not registered"),
+        other => panic!("unexpected error: {other:?}"),
+    }
     task.await.unwrap();
 }
 
@@ -286,6 +555,7 @@ fn sample_request_v2(event: AnnounceEvent) -> AnnounceRequestV2 {
         downloaded: 2,
         left: 3,
         event,
+        tracker_id: None,
     }
 }
 
@@ -434,4 +704,79 @@ async fn v2_http_announce_sends_32_byte_info_hash_to_loopback_tracker() {
         vec!["127.0.0.1:6881".parse::<SocketAddr>().unwrap()]
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_announce_falls_back_to_next_resolved_address() {
+    use tokio::net::UdpSocket;
+
+    use super::udp::{ACTION_ANNOUNCE, ACTION_CONNECT, UdpConfig, announce_to_addresses};
+
+    // 第一个地址是一个开放但不响应的 UDP 端口（模拟不可达/无响应的解析地址）。
+    let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 16);
+        let connect_tx = be_u32(&buf[..size], 12);
+        let mut reply = [0u8; 16];
+        reply[0..4].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+        reply[4..8].copy_from_slice(&connect_tx.to_be_bytes());
+        reply[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        server.send_to(&reply, client).await.unwrap();
+
+        let (size, client) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, 98);
+        let announce_tx = be_u32(&buf[..size], 12);
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        reply.extend_from_slice(&announce_tx.to_be_bytes());
+        reply.extend_from_slice(&1800u32.to_be_bytes());
+        reply.extend_from_slice(&1u32.to_be_bytes());
+        reply.extend_from_slice(&2u32.to_be_bytes());
+        reply.extend_from_slice(&[127, 0, 0, 1, 0x1A, 0xE1]);
+        server.send_to(&reply, client).await.unwrap();
+    });
+
+    let request = sample_request(AnnounceEvent::Started);
+    let config = UdpConfig {
+        timeout: Duration::from_millis(200),
+        max_attempts: 1,
+    };
+    let response = announce_to_addresses(&[dead_addr, server_addr], &request, config)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.peers,
+        vec!["127.0.0.1:6881".parse::<SocketAddr>().unwrap()]
+    );
+
+    // 证明第一个地址确实被尝试过（收到了 connect 包）。
+    let mut buf = [0u8; 128];
+    let (size, _) = tokio::time::timeout(Duration::from_secs(1), dead.recv_from(&mut buf))
+        .await
+        .expect("dead address must have received the connect packet")
+        .unwrap();
+    assert_eq!(size, 16);
+
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_bind_socket_matches_address_family() {
+    use super::udp::bind_and_connect;
+
+    let v4 = bind_and_connect("127.0.0.1:1".parse().unwrap())
+        .await
+        .unwrap();
+    assert!(v4.local_addr().unwrap().is_ipv4());
+
+    let v6 = bind_and_connect("[::1]:1".parse().unwrap())
+        .await
+        .unwrap();
+    assert!(v6.local_addr().unwrap().is_ipv6());
 }

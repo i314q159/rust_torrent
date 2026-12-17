@@ -1,8 +1,34 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
+
+/// 节点超过该时长未被直接确认即视为过期，可在满桶时淘汰（BF-DHT-01）。
+const STALE_NODE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// 从操作系统熵源派生随机字节。
+///
+/// std 未公开 CSPRNG 接口；`RandomState` 的每个实例密钥由 OS 随机源初始化，
+/// 这里用其 SipHash 输出逐块派生，得到的熵来自 OS。M5 引入 `rand` 后可直接
+/// 替换为 `rand::rngs::OsRng`（见 backlog BF-DHT-02 备注）。
+pub(crate) fn os_random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut offset = 0;
+    while offset < N {
+        let state = RandomState::new();
+        let mut hasher = state.build_hasher();
+        // 写入偏移量，保证同一轮内不同块的哈希输入不同。
+        hasher.write_usize(offset);
+        let word = hasher.finish().to_le_bytes();
+        let take = (N - offset).min(word.len());
+        out[offset..offset + take].copy_from_slice(&word[..take]);
+        offset += take;
+    }
+    out
+}
 
 /// 160-bit DHT 节点 ID。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -53,11 +79,33 @@ impl NodeId {
 }
 
 /// 路由表中的节点信息。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Node {
     pub id: NodeId,
     pub addr: SocketAddr,
+    /// 最近一次直接确认该节点存活（成功 RPC / 直接插入）的时间。
+    /// 仅用于满桶淘汰与过期清理，不参与线上编码与节点相等性比较（BF-DHT-01）。
+    pub last_seen: Instant,
 }
+
+impl Node {
+    pub fn new(id: NodeId, addr: SocketAddr) -> Self {
+        Self {
+            id,
+            addr,
+            last_seen: Instant::now(),
+        }
+    }
+}
+
+/// 线上身份只由 id + 地址决定；`last_seen` 是本地淘汰元数据，不参与相等性。
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.addr == other.addr
+    }
+}
+
+impl Eq for Node {}
 
 /// k-bucket 容量。
 pub const K: usize = 8;
@@ -162,8 +210,15 @@ impl RoutingTable {
                 .find(|existing| existing.id == node.id)
             {
                 existing.addr = node.addr;
+                existing.last_seen = Instant::now();
                 return;
             }
+            if self.buckets[index].nodes.len() < K {
+                self.buckets[index].nodes.push(node);
+                return;
+            }
+            // 满桶：先淘汰过期死节点（BF-DHT-01），腾出位置后再插入。
+            self.evict_expired_in_bucket(index, Instant::now());
             if self.buckets[index].nodes.len() < K {
                 self.buckets[index].nodes.push(node);
                 return;
@@ -176,8 +231,30 @@ impl RoutingTable {
                 self.buckets.insert(index, left);
                 continue;
             }
+            // 非本地桶且全部节点仍然新鲜：按 Kademlia 语义丢弃新节点。
             return;
         }
+    }
+
+    /// 淘汰所有桶中超过 [`STALE_NODE_TIMEOUT`] 未被确认的节点，返回淘汰数量。
+    /// 最小实现：仅做时间过期清理，不主动 ping 刷新（完整 refresh_buckets 留待后续）。
+    pub fn refresh_buckets(&mut self, now: Instant) -> usize {
+        let mut removed = 0;
+        for bucket in &mut self.buckets {
+            let before = bucket.nodes.len();
+            bucket
+                .nodes
+                .retain(|node| now.saturating_duration_since(node.last_seen) < STALE_NODE_TIMEOUT);
+            removed += before - bucket.nodes.len();
+        }
+        removed
+    }
+
+    fn evict_expired_in_bucket(&mut self, index: usize, now: Instant) {
+        let bucket = &mut self.buckets[index];
+        bucket
+            .nodes
+            .retain(|node| now.saturating_duration_since(node.last_seen) < STALE_NODE_TIMEOUT);
     }
 
     /// 仅当路由表中不存在该节点 ID 时插入；已存在时保留原有地址，
@@ -242,17 +319,11 @@ impl TokenManager {
     }
 
     pub fn random() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let seed = format!("token-{nanos}-{}-{seq}", std::process::id());
-        let digest = Sha1::digest(seed.as_bytes());
-        let mut secret = [0u8; 16];
-        secret.copy_from_slice(&digest[..16]);
-        Self { secret }
+        // BF-DHT-02：secret 改用 OS 熵源派生的 128-bit 随机值，
+        // 不再使用“时间纳秒 + pid + 计数器”的弱派生。
+        Self {
+            secret: os_random_bytes::<16>(),
+        }
     }
 
     pub fn token_for(&self, addr: &SocketAddr) -> Vec<u8> {
@@ -276,5 +347,133 @@ impl TokenManager {
             diff |= a ^ b;
         }
         diff == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_node(id_byte: u8, port: u16, last_seen: Instant) -> Node {
+        let mut id = [0u8; 20];
+        id[0] = 0x80;
+        id[1] = id_byte;
+        Node {
+            id: NodeId(id),
+            addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            last_seen,
+        }
+    }
+
+    /// 构造一个只含单个“远程桶”（prefix_len=1, prefix[0]=0x80）的路由表，
+    /// 该桶不包含 local_id（local 全 0，bit0=0）。
+    fn table_with_one_remote_bucket() -> RoutingTable {
+        let local = NodeId([0u8; 20]);
+        let mut table = RoutingTable::new(local);
+        let mut prefix = [0u8; 20];
+        prefix[0] = 0x80;
+        table.buckets = vec![KBucket::new(1, prefix)];
+        table
+    }
+
+    #[test]
+    fn bucket_evicts_dead_nodes_when_full() {
+        let mut table = table_with_one_remote_bucket();
+        let now = Instant::now();
+
+        // 填满 K 个新鲜节点。
+        for index in 0..K {
+            table.buckets[0]
+                .nodes
+                .push(make_node(index as u8, 2000 + index as u16, now));
+        }
+        assert_eq!(table.len(), K);
+
+        // 最老的节点（id_byte=0）过期。
+        let stale_at = now - STALE_NODE_TIMEOUT - Duration::from_secs(1);
+        table.buckets[0].nodes[0].last_seen = stale_at;
+
+        // 新节点插入：过期节点被淘汰，桶仍保持 K 个。
+        table.insert(make_node(99, 3000, now));
+        assert_eq!(table.len(), K);
+        assert!(
+            !table
+                .buckets[0]
+                .nodes
+                .iter()
+                .any(|node| node.id.0[1] == 0),
+            "stale node must be evicted"
+        );
+        assert!(
+            table
+                .buckets[0]
+                .nodes
+                .iter()
+                .any(|node| node.id.0[1] == 99),
+            "new node must occupy the freed slot"
+        );
+    }
+
+    #[test]
+    fn full_bucket_with_all_fresh_nodes_keeps_dropping_new_nodes() {
+        let mut table = table_with_one_remote_bucket();
+        let now = Instant::now();
+        for index in 0..K {
+            table.buckets[0]
+                .nodes
+                .push(make_node(index as u8, 2000 + index as u16, now));
+        }
+        table.insert(make_node(99, 3000, now));
+        assert_eq!(table.len(), K);
+        assert!(!table.buckets[0].nodes.iter().any(|node| node.id.0[1] == 99));
+    }
+
+    #[test]
+    fn refresh_buckets_does_not_panic_and_bounded() {
+        let local = NodeId([0u8; 20]);
+        let mut table = RoutingTable::new(local);
+        let now = Instant::now();
+        for index in 0..200u16 {
+            let mut id = [0u8; 20];
+            id[0] = (index >> 8) as u8;
+            id[1] = index as u8;
+            table.insert(Node {
+                id: NodeId(id),
+                addr: format!("127.0.0.1:{}", 10000 + index).parse().unwrap(),
+                last_seen: now,
+            });
+        }
+        let before = table.len();
+        assert!(before <= 200, "routing table must stay bounded by inserts");
+
+        // 新鲜节点不被淘汰，重复刷新不 panic。
+        assert_eq!(table.refresh_buckets(now), 0);
+        assert_eq!(table.len(), before);
+        assert_eq!(table.refresh_buckets(now), 0);
+
+        // 远期刷新：全部过期淘汰。
+        let later = now + STALE_NODE_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(table.refresh_buckets(later), before);
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.refresh_buckets(later), 0);
+    }
+
+    #[test]
+    fn random_token_secret_is_distinct_and_verifies() {
+        let first = TokenManager::random();
+        let second = TokenManager::random();
+        assert_ne!(first.secret, second.secret);
+
+        let addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let token = first.token_for(&addr);
+        assert_eq!(token.len(), 8);
+        assert!(first.verify(&addr, &token));
+        // 不同 secret 派生的 token 不互通。
+        assert!(!second.verify(&addr, &token));
+
+        // OS 熵源辅助函数输出不重复。
+        let a = os_random_bytes::<16>();
+        let b = os_random_bytes::<16>();
+        assert_ne!(a, b);
     }
 }

@@ -21,7 +21,11 @@ use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::FilePriority;
 
 /// .torrent 字节上限（本地文件与远端下载共用）。
-pub const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
+///
+/// 常量统一定义在 metainfo 解析入口（`crate::metainfo::MAX_TORRENT_BYTES`），
+/// 此处仅复用并 re-export，保证 `TorrentMeta::from_bytes` 与文件/下载路径
+/// 使用同一份上限，避免两份拷贝漂移。
+pub use crate::metainfo::MAX_TORRENT_BYTES;
 /// 远端 .torrent 下载的总超时（连接、响应头与响应体合计）。
 pub const TORRENT_URL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 命令通道容量：队列满时非阻塞投递返回 Busy，避免阻塞 UI 线程。
@@ -213,6 +217,40 @@ enum Command {
         id: TorrentId,
         reply: oneshot::Sender<Option<TorrentDetails>>,
     },
+    /// 测试专用：在 actor 内触发 panic，验证 panic 隔离（BF-CMD-02）。
+    PanicForTest {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+}
+
+/// 同步命令的 panic 隔离：catch_unwind 捕获 panic 并回复 `Internal` 错误，
+/// 保证 actor 循环不被单条命令的 panic 拖垮（BF-CMD-02）。
+fn reply_result<T>(
+    reply: oneshot::Sender<Result<T, SessionError>>,
+    action: impl FnOnce() -> Result<T, SessionError>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).unwrap_or_else(
+        |_| Err(SessionError::Internal("command panicked; actor continued".to_owned())),
+    );
+    let _ = reply.send(result);
+}
+
+/// 派生命令任务的 panic 隔离：工作任务 panic/被取消时把 JoinError 映射为 `Internal` 回复，
+/// 调用方恰好收到一次回复，且不影响串行 actor 循环（BF-CMD-02）。
+fn spawn_command_task<T: Send + 'static>(
+    reply: oneshot::Sender<Result<T, SessionError>>,
+    work: impl std::future::Future<Output = Result<T, SessionError>> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let worker = tokio::spawn(work);
+        let result = match worker.await {
+            Ok(result) => result,
+            Err(join_error) => Err(SessionError::Internal(format!(
+                "command task panicked or was cancelled: {join_error}"
+            ))),
+        };
+        let _ = reply.send(result);
+    });
 }
 
 /// 将非阻塞投递失败映射为错误：队列满 → Busy，接收端关闭 → ChannelClosed。
@@ -253,7 +291,11 @@ impl SessionClient {
             Ok(handle) => {
                 handle.spawn(async move {
                     while let Some(command) = rx.recv().await {
-                        handle_command(&session, command);
+                        // BF-CMD-02：每条命令再包一层 catch_unwind 兜底；各命令内部已对
+                        // panic 回复 Internal，这里保证即使有漏网 panic 也不会终止 actor 循环。
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_command(&session, command);
+                        }));
                     }
                 });
             }
@@ -391,6 +433,14 @@ impl SessionClient {
     ) -> Result<oneshot::Receiver<Option<TorrentDetails>>, SessionError> {
         self.send(move |reply| Command::Details { id, reply })
     }
+
+    /// 测试专用：投递一条必然在 actor 内 panic 的命令，用于验证 BF-CMD-02 的 panic 隔离。
+    #[doc(hidden)]
+    pub fn panic_for_test(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(|reply| Command::PanicForTest { reply })
+    }
 }
 
 /// 处理一条命令：快捷会话命令由 actor 串行直接执行并回复；长 I/O 命令（本地文件添加、
@@ -404,7 +454,10 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             options,
             reply,
         } => {
-            let _ = reply.send(session.add_magnet_with_options(magnet, options));
+            let session = Arc::clone(session);
+            reply_result(reply, move || {
+                session.add_magnet_with_options(magnet, options)
+            });
         }
         Command::AddTorrentFile {
             path,
@@ -412,15 +465,13 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            tokio::spawn(async move {
-                let result = spawn_blocking(move || read_and_parse_torrent_file(path))
+            spawn_command_task(reply, async move {
+                let parsed = spawn_blocking(move || read_and_parse_torrent_file(path))
                     .await
                     .map_err(|err| {
                         SessionError::InvalidTorrent(format!("torrent file task failed: {err}"))
-                    })
-                    .and_then(|parsed| parsed)
-                    .and_then(|meta| session.add_torrent_with_options(meta, options));
-                let _ = reply.send(result);
+                    })??;
+                session.add_torrent_with_options(parsed, options)
             });
         }
         Command::AddTorrentUrl {
@@ -429,54 +480,72 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            tokio::spawn(async move {
-                let result = match fetch_torrent_url(&url).await {
-                    Ok(data) => parse_torrent_meta(&data)
-                        .and_then(|meta| session.add_torrent_with_options(meta, options)),
-                    Err(err) => Err(err),
-                };
-                let _ = reply.send(result);
+            spawn_command_task(reply, async move {
+                let data = fetch_torrent_url(&url).await?;
+                let meta = parse_torrent_meta(&data)?;
+                session.add_torrent_with_options(meta, options)
             });
         }
         Command::InspectTorrent { path, reply } => {
-            tokio::spawn(async move {
-                let result = spawn_blocking(move || {
+            spawn_command_task(reply, async move {
+                let inspected = spawn_blocking(move || {
                     let data = read_torrent_file(&path)?;
                     inspect_torrent_bytes(&data)
                 })
                 .await
                 .map_err(|err| {
                     SessionError::InvalidTorrent(format!("torrent inspect task failed: {err}"))
-                })
-                .and_then(|inspected| inspected);
-                let _ = reply.send(result);
+                })??;
+                Ok(inspected)
             });
         }
         Command::Pause { id, reply } => {
-            let _ = reply.send(session.pause_torrent(id));
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.pause_torrent(id));
         }
         Command::Resume { id, reply } => {
-            let _ = reply.send(session.resume_torrent(id));
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.resume_torrent(id));
         }
         Command::Remove {
             id,
             delete_files,
             reply,
         } => {
-            let _ = reply.send(session.remove_torrent(id, delete_files));
+            // BF-CMD-01：阻塞删文件（abort/join/spawn_blocking 删除）卸载到派生任务，
+            // 完成后再 reply，actor 循环不被删盘阻塞；派生任务同样有 panic 隔离（BF-CMD-02）。
+            let session = Arc::clone(session);
+            spawn_command_task(reply, async move {
+                session.remove_torrent_async(id, delete_files).await
+            });
         }
         Command::SetFilePriorities {
             id,
             priorities,
             reply,
         } => {
-            let _ = reply.send(session.set_file_priorities(id, &priorities));
+            let session = Arc::clone(session);
+            reply_result(reply, move || {
+                session.set_file_priorities(id, &priorities)
+            });
         }
         Command::UpdateConfig { config, reply } => {
-            let _ = reply.send(session.apply_config(config));
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.apply_config(config));
         }
         Command::Details { id, reply } => {
-            let _ = reply.send(session.torrent_details(id));
+            let session = Arc::clone(session);
+            // Details 回复的是 Option（非 Result），panic 时回 None，避免通道关闭。
+            let details = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.torrent_details(id)
+            }))
+            .unwrap_or(None);
+            let _ = reply.send(details);
+        }
+        Command::PanicForTest { reply } => {
+            reply_result(reply, || -> Result<(), SessionError> {
+                panic!("injected panic for actor isolation regression test");
+            });
         }
     }
 }

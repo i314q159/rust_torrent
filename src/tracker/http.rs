@@ -77,6 +77,7 @@ pub(super) fn build_announce_url(base: &str, request: &AnnounceRequest) -> Strin
         request.downloaded,
         request.left,
         request.event,
+        request.tracker_id.as_deref(),
     )
 }
 
@@ -91,6 +92,7 @@ pub(super) fn build_announce_url_v2(base: &str, request: &AnnounceRequestV2) -> 
         request.downloaded,
         request.left,
         request.event,
+        request.tracker_id.as_deref(),
     )
 }
 
@@ -103,6 +105,7 @@ fn build_announce_url_with_hash(
     downloaded: u64,
     left: u64,
     event: AnnounceEvent,
+    tracker_id: Option<&str>,
 ) -> String {
     let separator = if base.contains('?') { '&' } else { '?' };
     let mut url = format!(
@@ -117,6 +120,13 @@ fn build_announce_url_with_hash(
     if let Some(event) = event.as_str() {
         url.push_str("&event=");
         url.push_str(event);
+    }
+    // BF-TD-04：回传 tracker 下发的 tracker id（BEP 3）。
+    if let Some(tracker_id) = tracker_id {
+        if !tracker_id.is_empty() {
+            url.push_str("&trackerid=");
+            url.push_str(&percent_encode(tracker_id.as_bytes()));
+        }
     }
     url
 }

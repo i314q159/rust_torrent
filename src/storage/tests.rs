@@ -798,3 +798,191 @@ fn hybrid_storage_keeps_both_bitmaps_consistent() {
     ));
 }
 
+#[test]
+fn truncated_existing_optional_file_reads_zero_padded() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, false]).unwrap();
+    let first = dir.path.join("bundle").join("a.bin");
+    let second = dir.path.join("bundle").join("b.bin");
+
+    let data = [0u8, 1, 2, 3, 4, 5, 6, 7];
+    storage.write_block(0, 0, &data).unwrap();
+    assert_eq!(std::fs::read(&second).unwrap(), &data[4..]);
+
+    // 可选文件已创建但被外部截断为 2 字节：read_block 不得报 UnexpectedEof，
+    // 仅读取实际可用字节，尾部补零。
+    std::fs::write(&second, [40u8, 41]).unwrap();
+    let read = storage.read_block(0, 0, 8).unwrap();
+    assert_eq!(read.as_slice(), &[0u8, 1, 2, 3, 40, 41, 0, 0]);
+
+    // 进一步截断为空文件：该文件区间全部按零处理。
+    std::fs::write(&second, b"").unwrap();
+    let read = storage.read_block(0, 0, 8).unwrap();
+    assert_eq!(read.as_slice(), &[0u8, 1, 2, 3, 0, 0, 0, 0]);
+
+    // 选中文件（非 optional）内容不受影响。
+    assert_eq!(std::fs::read(&first).unwrap(), [0, 1, 2, 3]);
+}
+
+#[test]
+fn multi_file_single_component_named_like_root_uses_name_directory() {
+    let dir = TempDir::new();
+    // 合法多文件种子：files 只有一个单分量文件 "foo"，且根 name 也叫 "foo"。
+    let meta = multi_file_meta("foo", &[("foo", &[1u8, 2, 3, 4])], 8);
+    assert!(!meta.single_file);
+    let storage = TorrentStorage::open(&meta, &dir.path).unwrap();
+
+    let root = dir.path.join("foo");
+    let expected_file = root.join("foo");
+    assert_eq!(storage.file_paths(), vec![expected_file.clone()]);
+    assert!(expected_file.is_file(), "file should land under name directory");
+    // open 仅按声明长度补零建文件；写入分片后内容必须落在 root/foo/foo。
+    storage.write_block(0, 0, &[1u8, 2, 3, 4]).unwrap();
+    assert_eq!(std::fs::read(&expected_file).unwrap(), [1, 2, 3, 4]);
+    assert_eq!(
+        storage.read_block(0, 0, 4).unwrap().as_slice(),
+        &[1u8, 2, 3, 4]
+    );
+    // root/foo 必须是目录而不是被当成单文件落盘的文件。
+    assert!(root.is_dir());
+    assert!(!root.is_file());
+
+    // 对照：真正的单文件种子 single_file=true，直接落在 save_path/name。
+    let single = single_file_meta("single.bin", &[9u8, 8, 7], 8);
+    assert!(single.single_file);
+    let single_dir = TempDir::new();
+    let single_storage = TorrentStorage::open(&single, &single_dir.path).unwrap();
+    let single_path = single_dir.path.join("single.bin");
+    assert_eq!(single_storage.file_paths(), vec![single_path.clone()]);
+    assert!(single_path.is_file());
+}
+
+#[test]
+fn missing_selected_file_stats_returns_zero_not_error() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, true]).unwrap();
+    let first = dir.path.join("bundle").join("a.bin");
+    let second = dir.path.join("bundle").join("b.bin");
+    assert!(first.exists());
+    assert!(second.exists());
+
+    // 选中文件被外部删除：file_stats 仍返回 Ok，缺失项为 (path, 0, None)。
+    std::fs::remove_file(&first).unwrap();
+    let stats = storage.file_stats().unwrap();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(PathBuf::from(&stats[0].0), first);
+    assert_eq!(stats[0].1, 0);
+    assert_eq!(stats[0].2, None);
+    // 仍存在的文件保留真实长度与 mtime。
+    assert_eq!(PathBuf::from(&stats[1].0), second);
+    assert_eq!(stats[1].1, 4);
+    assert!(stats[1].2.is_some());
+}
+
+#[test]
+fn deleted_selected_file_is_recreated_on_write() {
+    let dir = TempDir::new();
+    let meta = two_file_eight_bytes_meta();
+    let storage = TorrentStorage::open_selected(&meta, &dir.path, &[true, true]).unwrap();
+    let first = dir.path.join("bundle").join("a.bin");
+    let second = dir.path.join("bundle").join("b.bin");
+
+    // 选中文件被外部删除后，写路径应重建它（create(true) + set_len）。
+    std::fs::remove_file(&first).unwrap();
+    assert!(!first.exists());
+    let data = [0u8, 1, 2, 3, 4, 5, 6, 7];
+    storage.write_block(0, 0, &data).unwrap();
+
+    assert!(first.exists());
+    assert_eq!(std::fs::metadata(&first).unwrap().len(), 4);
+    assert_eq!(std::fs::read(&first).unwrap(), [0, 1, 2, 3]);
+    assert_eq!(std::fs::read(&second).unwrap(), [4, 5, 6, 7]);
+    assert!(storage.verify_piece(0).unwrap());
+}
+
+#[test]
+fn thousand_files_cross_boundary_blocks_match_linear_mapping() {
+    let dir = TempDir::new();
+    const FILE_COUNT: usize = 1000;
+    let mut paths: Vec<Vec<String>> = Vec::with_capacity(FILE_COUNT);
+    let mut contents: Vec<Vec<u8>> = Vec::with_capacity(FILE_COUNT);
+    for index in 0..FILE_COUNT {
+        paths.push(vec![format!("f{index:04}.bin")]);
+        // 7 字节/文件：与 16 字节分片不对齐，每个分片都跨越多个文件边界。
+        contents.push(vec![(index % 251) as u8; 7]);
+    }
+    let path_strs: Vec<Vec<&str>> = paths
+        .iter()
+        .map(|path| path.iter().map(String::as_str).collect())
+        .collect();
+    let entries: Vec<(&[&str], &[u8])> = path_strs
+        .iter()
+        .zip(contents.iter())
+        .map(|(path, content)| (path.as_slice(), content.as_slice()))
+        .collect();
+    let meta = nested_multi_file_meta("bundle", &entries, 16);
+    let total_length = meta.total_length;
+    assert_eq!(total_length, (FILE_COUNT as u64) * 7);
+
+    let storage = TorrentStorage::open(&meta, &dir.path).unwrap();
+
+    // 线性参考实现：逐文件扫描定位 offset 所属文件。
+    let linear_index = |offset: u64| -> Option<usize> {
+        storage
+            .files
+            .iter()
+            .position(|file| offset >= file.offset && offset < file.offset + file.length)
+    };
+
+    // 二分实现与线性实现对每个字节偏移的定位一致（含全部文件边界）。
+    for offset in 0..total_length {
+        let binary_file = storage.file_for_offset(offset).unwrap();
+        let linear = linear_index(offset).expect("linear mapping covers offset");
+        let linear_file = &storage.files[linear];
+        assert_eq!(binary_file.offset, linear_file.offset, "offset {offset}");
+        assert_eq!(binary_file.length, linear_file.length, "offset {offset}");
+    }
+    // 越界偏移两种实现都报错。
+    assert!(storage.file_for_offset(total_length).is_err());
+    assert!(storage.file_for_offset(total_length + 1).is_err());
+
+    // 拼接完整内容并按分片写入，再逐片读回、校验，跨文件边界结果一致。
+    let mut expected = Vec::with_capacity(total_length as usize);
+    for content in &contents {
+        expected.extend_from_slice(content);
+    }
+    let piece_count = storage.piece_count();
+    for piece in 0..piece_count {
+        let piece_len = storage.piece_length(piece) as usize;
+        let start = piece as usize * 16;
+        let end = start + piece_len;
+        storage
+            .write_block(piece, 0, &expected[start..end])
+            .unwrap();
+    }
+    for piece in 0..piece_count {
+        let piece_len = storage.piece_length(piece) as usize;
+        let start = piece as usize * 16;
+        let end = start + piece_len;
+        let read = storage.read_block(piece, 0, piece_len as u32).unwrap();
+        assert_eq!(read.as_slice(), &expected[start..end], "piece {piece} mismatch");
+        assert!(storage.verify_piece(piece).unwrap(), "piece {piece} hash");
+    }
+
+    // 直接读取若干跨越文件边界的小块（begin/length 跨相邻文件）。
+    for offset in (0..total_length).step_by(7) {
+        let piece = (offset / 16) as u32;
+        let begin = (offset % 16) as u32;
+        let piece_len = storage.piece_length(piece) as u32;
+        let len = 4u32.min(piece_len - begin);
+        if len == 0 {
+            continue;
+        }
+        let read = storage.read_block(piece, begin, len).unwrap();
+        let start = offset as usize;
+        assert_eq!(read.as_slice(), &expected[start..start + len as usize]);
+    }
+}
+

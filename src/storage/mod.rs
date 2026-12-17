@@ -205,9 +205,10 @@ impl TorrentStorage {
             )));
         }
         let root_path = save_path.as_ref().to_path_buf();
-        let single_file = meta.files.len() == 1
-            && meta.files[0].path.len() == 1
-            && meta.files[0].path[0] == meta.name;
+        // 单文件/多文件布局以解析期按 info 字段置位的 `single_file` 为准（BF-PS-03），
+        // 不再用“仅一个文件且其单分量路径等于 name”的启发式：合法多文件种子可能
+        // 只有一个文件且分量与根目录同名，此时仍须保留 name 目录层。
+        let single_file = meta.single_file;
         let mut files = Vec::with_capacity(meta.files.len());
         for (index, entry) in meta.files.iter().enumerate() {
             let mut relative = PathBuf::new();
@@ -328,7 +329,9 @@ impl TorrentStorage {
         for file in &self.files {
             let metadata = match std::fs::metadata(&file.path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
+                // 任何文件（含选中文件）缺失都统一返回零长度/无 mtime，把“文件是否
+                // 存在”与“resume 能否落盘”解耦（BF-PS-06）；其他 I/O 错误仍上报。
+                Err(error) if error.kind() == ErrorKind::NotFound => {
                     stats.push((file.path.to_string_lossy().into_owned(), 0, None));
                     continue;
                 }
@@ -527,7 +530,26 @@ impl TorrentStorage {
             match OpenOptions::new().read(true).open(&file.path) {
                 Ok(mut handle) => {
                     handle.seek(SeekFrom::Start(local_offset))?;
-                    handle.read_exact(&mut out[filled..filled + take])?;
+                    if file.optional {
+                        // 可选文件可能已创建但被外部截断：只读取实际可用字节，
+                        // 不足部分保持 out 的零初始化（尾部补零），不抛 UnexpectedEof。
+                        let file_len = handle.metadata()?.len();
+                        let readable = file_len
+                            .saturating_sub(local_offset)
+                            .min(take as u64) as usize;
+                        if readable > 0 {
+                            if let Err(error) =
+                                handle.read_exact(&mut out[filled..filled + readable])
+                            {
+                                if error.kind() != ErrorKind::UnexpectedEof {
+                                    return Err(error.into());
+                                }
+                                // 读取期间文件再次被截断：已读字节保留，未读尾部补零。
+                            }
+                        }
+                    } else {
+                        handle.read_exact(&mut out[filled..filled + take])?;
+                    }
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound && file.optional => {
                     // 尚未创建的可选文件按全 0 处理；out 已初始化为 0。
@@ -550,10 +572,22 @@ impl TorrentStorage {
     }
 
     fn file_for_offset(&self, offset: u64) -> Result<&StoredFile, StorageError> {
-        self.files
-            .iter()
-            .find(|file| offset >= file.offset && offset < file.offset + file.length)
-            .ok_or_else(|| StorageError::OutOfBounds(format!("offset {offset} is outside all files")))
+        // files 按 offset 升序且连续（解析期顺序分配），用二分定位最后一个
+        // `file.offset <= offset` 的文件；跨文件边界时调用方按块顺序推进到相邻文件。
+        let index = self.files.partition_point(|file| file.offset <= offset);
+        let Some(candidate_index) = index.checked_sub(1) else {
+            return Err(StorageError::OutOfBounds(format!(
+                "offset {offset} is outside all files"
+            )));
+        };
+        let file = &self.files[candidate_index];
+        if offset >= file.offset && offset < file.offset.saturating_add(file.length) {
+            Ok(file)
+        } else {
+            Err(StorageError::OutOfBounds(format!(
+                "offset {offset} is outside all files"
+            )))
+        }
     }
 
     // ---- v2 路径（BEP 52 Merkle） ------------------------------------------
@@ -844,21 +878,19 @@ impl TorrentStorage {
     }
 }
 
-/// 打开文件用于写入：可选文件缺失时创建其父目录与文件；
+/// 打开文件用于写入：缺失（含选中文件被外部删除）时创建其父目录与文件；
 /// 已存在（或刚创建）的文件保证长度为声明的文件长度。
 fn open_file_for_write(file: &StoredFile) -> Result<std::fs::File, StorageError> {
-    let handle = if file.optional {
-        if let Some(parent) = file.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&file.path)?
-    } else {
-        OpenOptions::new().write(true).open(&file.path)?
-    };
+    // 选中文件同样允许 create(true) 重建（BF-PS-08）：truncate(false) 不破坏既有
+    // 内容，随后 set_len 把长度补齐到声明长度；父目录一并幂等创建。
+    if let Some(parent) = file.path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let handle = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&file.path)?;
     if handle.metadata()?.len() != file.length {
         handle.set_len(file.length)?;
     }

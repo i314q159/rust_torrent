@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -13,7 +13,12 @@ use crate::wire::{Handshake, HandshakeFlags, MAX_MESSAGE_LEN, Message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 读空闲超时：对端在该时长内未发来任何帧（含 keep-alive）即判定连接死亡。
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// 单次写包超时：对端只收不读导致发送缓冲阻塞时，超时即断开并上报 Disconnected。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 空闲 keep-alive 周期，须小于读空闲超时，避免健康空闲连接被对端误判超时。
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const WRITE_QUEUE: usize = 64;
 
 /// 握手角色：主动拨号方（Initiator）或入站接受方（Acceptor）。
@@ -23,6 +28,24 @@ pub(super) enum HandshakeRole {
     Initiator,
     /// 接受连接：先读对端握手并校验，再写本端握手。
     Acceptor,
+}
+
+/// peer 连接的超时参数；生产使用 [`PeerTiming::default`]，测试可注入短超时。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PeerTiming {
+    pub(super) read_idle: Duration,
+    pub(super) write_timeout: Duration,
+    pub(super) keepalive_interval: Duration,
+}
+
+impl Default for PeerTiming {
+    fn default() -> Self {
+        Self {
+            read_idle: READ_IDLE_TIMEOUT,
+            write_timeout: WRITE_TIMEOUT,
+            keepalive_interval: KEEPALIVE_INTERVAL,
+        }
+    }
 }
 
 /// 编排器发给 peer writer 的命令。
@@ -124,7 +147,7 @@ pub(super) struct PeerHandle {
 /// 用任意异步字节流（TCP、MSE 包装流、uTP 流、代理流等）启动一个 peer 任务。
 ///
 /// `role` 决定握手顺序；`expected_info_hash` 用于校验对端握手；`our_flags` 是本端在
-/// 保留位中宣告的能力（BEP 5/6/10）。握手完成后进入共用帧循环。
+/// 保留位中宣告的能力（BEP 5/6/10）。握手完成后进入共用帧循环（默认超时参数）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_peer_stream<S>(
     peer: u64,
@@ -136,6 +159,37 @@ pub(super) fn spawn_peer_stream<S>(
     our_flags: HandshakeFlags,
     piece_count: u32,
     events_tx: mpsc::Sender<PeerEvent>,
+) -> PeerHandle
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    spawn_peer_stream_with_timing(
+        peer,
+        remote,
+        stream,
+        role,
+        expected_info_hash,
+        our_peer_id,
+        our_flags,
+        piece_count,
+        events_tx,
+        PeerTiming::default(),
+    )
+}
+
+/// 与 [`spawn_peer_stream`] 相同，但允许注入超时参数（测试可注入短超时）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_peer_stream_with_timing<S>(
+    peer: u64,
+    remote: SocketAddr,
+    stream: S,
+    role: HandshakeRole,
+    expected_info_hash: [u8; 20],
+    our_peer_id: [u8; 20],
+    our_flags: HandshakeFlags,
+    piece_count: u32,
+    events_tx: mpsc::Sender<PeerEvent>,
+    timing: PeerTiming,
 ) -> PeerHandle
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -155,6 +209,7 @@ where
             events_tx.clone(),
             cmd_rx,
             ctrl_rx,
+            timing,
         )
         .await;
         let _ = events_tx
@@ -179,6 +234,27 @@ pub(super) fn spawn_peer(
     our_peer_id: [u8; 20],
     piece_count: u32,
     events_tx: mpsc::Sender<PeerEvent>,
+) -> PeerHandle {
+    spawn_peer_with_timing(
+        peer,
+        addr,
+        info_hash,
+        our_peer_id,
+        piece_count,
+        events_tx,
+        PeerTiming::default(),
+    )
+}
+
+/// 与 [`spawn_peer`] 相同，但允许注入超时参数（仅测试使用短超时）。
+pub(super) fn spawn_peer_with_timing(
+    peer: u64,
+    addr: SocketAddr,
+    info_hash: [u8; 20],
+    our_peer_id: [u8; 20],
+    piece_count: u32,
+    events_tx: mpsc::Sender<PeerEvent>,
+    timing: PeerTiming,
 ) -> PeerHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<PeerCommand>(WRITE_QUEUE);
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<PeerCommand>();
@@ -217,17 +293,43 @@ pub(super) fn spawn_peer(
             events_tx.clone(),
             cmd_rx,
             ctrl_rx,
+            timing,
         )
         .await;
         let _ = events_tx
             .send(PeerEvent::Disconnected { peer, reason })
             .await;
     });
-    PeerHandle {
-        cmd_tx,
-        ctrl_tx,
-        task,
-    }
+    PeerHandle { cmd_tx, ctrl_tx, task }
+}
+
+/// 测试专用：在任意双向字节流（如 `tokio::io::duplex` 内存管道）上启动 peer 任务，
+/// 以便确定性地构造写阻塞/读空闲等场景。
+#[cfg(test)]
+pub(super) fn spawn_peer_on_stream_for_test<S>(
+    stream: S,
+    peer: u64,
+    info_hash: [u8; 20],
+    our_peer_id: [u8; 20],
+    piece_count: u32,
+    events_tx: mpsc::Sender<PeerEvent>,
+    timing: PeerTiming,
+) -> PeerHandle
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_peer_stream_with_timing(
+        peer,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        stream,
+        HandshakeRole::Initiator,
+        info_hash,
+        our_peer_id,
+        HandshakeFlags::all(),
+        piece_count,
+        events_tx,
+        timing,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,6 +345,7 @@ async fn run_peer_stream<S>(
     events_tx: mpsc::Sender<PeerEvent>,
     mut cmd_rx: mpsc::Receiver<PeerCommand>,
     mut ctrl_rx: mpsc::UnboundedReceiver<PeerCommand>,
+    timing: PeerTiming,
 ) -> String
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -294,10 +397,29 @@ where
     let fast_negotiated = our_flags.fast && remote.supports_fast();
 
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let writer_task = tokio::spawn(async move {
+    // writer 因写超时/写错误退出时，通过 oneshot 通知 reader 立即结束，避免 reader
+    // 继续等待读空闲超时（对端可能持续发 keep-alive 使读超时永不触发）。
+    let (write_error_tx, mut write_error_rx) = tokio::sync::oneshot::channel::<String>();
+    let _writer_task = AbortOnDrop(tokio::spawn(async move {
         let mut ctrl_open = true;
         let mut cmd_open = true;
+        let mut last_write = Instant::now();
         while ctrl_open || cmd_open {
+            // 空闲达到 keep-alive 周期：主动发送 4 字节 keep-alive。
+            if last_write.elapsed() >= timing.keepalive_interval {
+                let frame = Message::KeepAlive.encode();
+                match write_all_timed(&mut writer, &frame, timing.write_timeout).await {
+                    Ok(()) => last_write = Instant::now(),
+                    Err(reason) => {
+                        let _ = write_error_tx.send(reason);
+                        break;
+                    }
+                }
+                continue;
+            }
+            let remaining = timing
+                .keepalive_interval
+                .saturating_sub(last_write.elapsed());
             let command = tokio::select! {
                 biased;
                 maybe = ctrl_rx.recv(), if ctrl_open => {
@@ -312,6 +434,7 @@ where
                     }
                     maybe
                 }
+                _ = tokio::time::sleep(remaining) => None,
                 else => None,
             };
             let Some(command) = command else {
@@ -344,38 +467,53 @@ where
                 PeerCommand::HaveAll => Message::HaveAll,
                 PeerCommand::HaveNone => Message::HaveNone,
             };
-            if writer.write_all(&message.encode()).await.is_err() {
-                break;
+            let frame = message.encode();
+            match write_all_timed(&mut writer, &frame, timing.write_timeout).await {
+                Ok(()) => {
+                    last_write = Instant::now();
+                }
+                Err(reason) => {
+                    let _ = write_error_tx.send(reason);
+                    break;
+                }
             }
         }
-    });
+    }));
 
     // 握手后状态消息（Bitfield/HaveAll/HaveNone）的唯一性与顺序校验。
     let mut state_message: Option<StateKind> = None;
     let mut data_seen = false;
     let reason = loop {
-        match timeout(READ_IDLE_TIMEOUT, read_frame(&mut reader)).await {
-            Ok(Ok(None)) => break "connection closed".to_owned(),
-            Ok(Err(err)) => break err,
-            Ok(Ok(Some(message))) => {
-                if let Err(reason) = handle_message(
-                    peer,
-                    piece_count,
-                    message,
-                    fast_negotiated,
-                    &mut state_message,
-                    &mut data_seen,
-                    &events_tx,
-                )
-                .await
-                {
-                    break reason;
+        tokio::select! {
+            result = timeout(timing.read_idle, read_frame(&mut reader)) => {
+                match result {
+                    Ok(Ok(None)) => break "connection closed".to_owned(),
+                    Ok(Err(err)) => break err,
+                    Ok(Ok(Some(message))) => {
+                        if let Err(reason) = handle_message(
+                            peer,
+                            piece_count,
+                            message,
+                            fast_negotiated,
+                            &mut state_message,
+                            &mut data_seen,
+                            &events_tx,
+                        )
+                        .await
+                        {
+                            break reason;
+                        }
+                    }
+                    Err(_) => break "read timed out".to_owned(),
                 }
             }
-            Err(_) => break "read timed out".to_owned(),
+            write_error = &mut write_error_rx => {
+                // writer 已因写超时/写错误退出；若 sender 被丢弃（writer 正常结束），
+                // 也直接断开，避免连接半开占用 peer 槽。
+                break write_error.unwrap_or_else(|_| "peer writer closed".to_owned());
+            }
         }
     };
-    writer_task.abort();
     reason
 }
 
@@ -396,6 +534,29 @@ async fn read_handshake<S: AsyncRead + Unpin>(stream: &mut S) -> Result<[u8; 68]
         Ok(Ok(_)) => Ok(buf),
         Ok(Err(err)) => Err(format!("handshake read failed: {err}")),
         Err(_) => Err("handshake read timed out".to_owned()),
+    }
+}
+
+/// 任务句柄的 Drop 守卫：外层 peer 任务被 abort/取消时，确保其派生的 writer 任务
+/// 也被 abort，避免 writer 半连接泄漏导致 TCP 连接无法关闭、peer 槽被长期占用。
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 带超时的整帧写入；超时或底层错误均返回可读原因，调用方据此断开并上报。
+async fn write_all_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    write_timeout: Duration,
+) -> Result<(), String> {
+    match timeout(write_timeout, writer.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("write failed: {err}")),
+        Err(_) => Err("write timed out".to_owned()),
     }
 }
 
@@ -459,15 +620,14 @@ async fn handle_message(
             }
             send_event(events_tx, PeerEvent::Extended { peer, id, payload }).await?;
         }
-        // ---- 握手后状态消息：必须恰好出现一次，重复或混用即断开 ----
+        // ---- 握手后状态消息 ----
+        // HaveAll/HaveNone 必须恰好出现一次且不能与 Bitfield 混用；Bitfield 允许重复
+        // 出现（部分对端会以更新形式再次通告位图），作为对端拥有的最新视图处理。
         Message::Bitfield(bytes) => {
-            if state_message.is_some() {
+            if matches!(state_message, Some(StateKind::HaveAll | StateKind::HaveNone)) {
                 return Err(
                     "duplicate or mixed bitfield/have-all/have-none state message".to_owned(),
                 );
-            }
-            if *data_seen {
-                return Err("bitfield arrived after data messages".to_owned());
             }
             *state_message = Some(StateKind::Bitfield);
             let pieces = decode_bitfield(&bytes, piece_count);

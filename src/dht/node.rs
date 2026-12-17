@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::krpc::{self, KrpcMessage, Query, QueryMessage, ResponseData};
-use super::routing::{K, Node, NodeId, RoutingTable, TokenManager};
+use super::routing::{K, Node, NodeId, RoutingTable, TokenManager, os_random_bytes};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_UDP_PACKET: usize = 4096;
@@ -50,6 +49,9 @@ pub struct BootstrapFailure {
 struct Pending {
     tx: oneshot::Sender<KrpcMessage>,
     addr: SocketAddr,
+    /// 期望响应节点的 id；`None` 表示调用方事先不知道（如 ping/find_node 首跳），
+    /// 此时仅校验源地址。Some 时响应 `id` 必须匹配，否则按迟到/伪造包忽略（BF-DHT-05）。
+    expected_id: Option<NodeId>,
 }
 
 struct PendingGuard<'a> {
@@ -77,13 +79,12 @@ struct DhtShared {
     tokens: Mutex<TokenManager>,
     peers: Mutex<HashMap<[u8; 20], Vec<StoredPeer>>>,
     pending: Mutex<HashMap<Vec<u8>, Pending>>,
-    next_tx: AtomicU32,
 }
 
 impl DhtShared {
+    /// BF-DHT-05：事务 ID 改用 OS 熵源随机生成，不再使用可预测的单调计数器。
     fn next_transaction(&self) -> Vec<u8> {
-        let id = self.next_tx.fetch_add(1, Ordering::Relaxed);
-        id.to_be_bytes().to_vec()
+        os_random_bytes::<4>().to_vec()
     }
 
     fn note_node(&self, node: Node) {
@@ -122,16 +123,6 @@ impl DhtNode {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let local_addr = socket.local_addr()?;
         let local_id = NodeId::random();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0);
-        let tx_seed = u32::from_be_bytes([
-            local_id.0[0],
-            local_id.0[1],
-            local_id.0[2],
-            local_id.0[3],
-        ]) ^ (nanos as u32);
         let shared = Arc::new(DhtShared {
             local_id,
             socket,
@@ -139,7 +130,6 @@ impl DhtNode {
             tokens: Mutex::new(TokenManager::random()),
             peers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
-            next_tx: AtomicU32::new(tx_seed),
         });
         let receiver_shared = Arc::clone(&shared);
         let receiver = tokio::spawn(async move {
@@ -160,16 +150,18 @@ impl DhtNode {
         self.shared.local_id
     }
 
-    async fn rpc(&self, addr: SocketAddr, query: Query) -> Result<ResponseData, DhtError> {
-        rpc(&self.shared, addr, query, RPC_TIMEOUT).await
+    async fn rpc(
+        &self,
+        addr: SocketAddr,
+        expected_id: Option<NodeId>,
+        query: Query,
+    ) -> Result<ResponseData, DhtError> {
+        rpc(&self.shared, addr, expected_id, query, RPC_TIMEOUT).await
     }
 
     pub async fn ping(&self, addr: SocketAddr) -> Result<NodeId, DhtError> {
-        let data = self.rpc(addr, Query::Ping).await?;
-        self.shared.note_node(Node {
-            id: data.id,
-            addr,
-        });
+        let data = self.rpc(addr, None, Query::Ping).await?;
+        self.shared.note_node(Node::new(data.id, addr));
         Ok(data.id)
     }
 
@@ -298,14 +290,14 @@ impl DhtNode {
             return Err(DhtError::Other("no nodes with token for announce".into()));
         }
         let mut any_ok = false;
-        for (_, addr, token) in tokens.into_iter().take(K) {
+        for (id, addr, token) in tokens.into_iter().take(K) {
             let query = Query::AnnouncePeer {
                 info_hash,
                 port,
                 token,
                 implied_port: false,
             };
-            if self.rpc(addr, query).await.is_ok() {
+            if self.rpc(addr, Some(id), query).await.is_ok() {
                 any_ok = true;
             }
         }
@@ -343,15 +335,13 @@ impl DhtNode {
             }
             rpc_count += 1;
             let Ok(response) = self
-                .rpc(node.addr, Query::GetPeers { info_hash })
+                .rpc(node.addr, Some(node.id), Query::GetPeers { info_hash })
                 .await
             else {
                 continue;
             };
-            self.shared.note_node(Node {
-                id: response.id,
-                addr: node.addr,
-            });
+            self.shared
+                .note_node(Node::new(response.id, node.addr));
             if let Some(token) = response.token {
                 tokens.push((response.id, node.addr, token));
             }
@@ -391,6 +381,7 @@ impl DhtNode {
 async fn rpc(
     shared: &DhtShared,
     addr: SocketAddr,
+    expected_id: Option<NodeId>,
     query: Query,
     wait: Duration,
 ) -> Result<ResponseData, DhtError> {
@@ -401,7 +392,14 @@ async fn rpc(
         let Ok(mut pending) = shared.pending.lock() else {
             return Err(DhtError::Other("pending map poisoned".into()));
         };
-        pending.insert(transaction.clone(), Pending { tx, addr });
+        pending.insert(
+            transaction.clone(),
+            Pending {
+                tx,
+                addr,
+                expected_id,
+            },
+        );
     }
     let _guard = PendingGuard {
         shared,
@@ -436,11 +434,8 @@ async fn find_node_on_shared(
     target: NodeId,
     wait: Duration,
 ) -> Result<Vec<Node>, DhtError> {
-    let data = rpc(shared, addr, Query::FindNode { target }, wait).await?;
-    shared.note_node(Node {
-        id: data.id,
-        addr,
-    });
+    let data = rpc(shared, addr, None, Query::FindNode { target }, wait).await?;
+    shared.note_node(Node::new(data.id, addr));
     for node in &data.nodes {
         shared.note_referral(node.clone());
     }
@@ -462,6 +457,7 @@ async fn bootstrap_on_shared(
         if let Ok(data) = rpc(
             shared,
             node.addr,
+            Some(node.id),
             Query::FindNode {
                 target: shared.local_id,
             },
@@ -469,10 +465,7 @@ async fn bootstrap_on_shared(
         )
         .await
         {
-            shared.note_node(Node {
-                id: data.id,
-                addr: node.addr,
-            });
+            shared.note_node(Node::new(data.id, node.addr));
             for returned in data.nodes {
                 shared.note_referral(returned);
             }
@@ -507,18 +500,48 @@ async fn run_receiver(shared: Arc<DhtShared>) {
                     let _ = shared.socket.send_to(&packet, from).await;
                 }
             }
-            KrpcMessage::Response { transaction, .. } | KrpcMessage::Error { transaction, .. } => {
-                let pending = shared.pending.lock().ok().and_then(|mut pending| {
-                    let matches_source = pending
-                        .get(transaction)
-                        .is_some_and(|entry| entry.addr == from);
-                    if matches_source {
-                        pending.remove(transaction)
-                    } else {
-                        None
+            KrpcMessage::Response {
+                transaction,
+                data,
+            } => {
+                let deliver = {
+                    let Ok(mut pending) = shared.pending.lock() else {
+                        continue;
+                    };
+                    let Some(entry) = pending.get(transaction) else {
+                        continue;
+                    };
+                    // 既有安全校验：源地址必须与请求目标一致，否则忽略并保留 pending。
+                    if entry.addr != from {
+                        continue;
                     }
-                });
-                if let Some(pending) = pending {
+                    // BF-DHT-05：响应节点 id 必须与期望一致；不符则视为迟到/伪造包，
+                    // 忽略但保留 pending，继续等待真正的响应。
+                    if let Some(expected_id) = entry.expected_id {
+                        if expected_id != data.id {
+                            continue;
+                        }
+                    }
+                    pending.remove(transaction)
+                };
+                if let Some(pending) = deliver {
+                    let _ = pending.tx.send(message.clone());
+                }
+            }
+            KrpcMessage::Error { transaction, .. } => {
+                let deliver = {
+                    let Ok(mut pending) = shared.pending.lock() else {
+                        continue;
+                    };
+                    let Some(entry) = pending.get(transaction) else {
+                        continue;
+                    };
+                    if entry.addr != from {
+                        continue;
+                    }
+                    pending.remove(transaction)
+                };
+                if let Some(pending) = deliver {
                     let _ = pending.tx.send(message.clone());
                 }
             }
@@ -527,10 +550,7 @@ async fn run_receiver(shared: Arc<DhtShared>) {
 }
 
 fn handle_query(shared: &DhtShared, from: SocketAddr, query: &QueryMessage) -> Option<QueryReply> {
-    shared.note_node(Node {
-        id: query.sender,
-        addr: from,
-    });
+    shared.note_node(Node::new(query.sender, from));
     let sender_id = shared.local_id;
     match &query.query {
         Query::Ping => Some(QueryReply::Response(
@@ -700,6 +720,7 @@ mod tests {
         let result = b
             .rpc(
                 a.local_addr(),
+                Some(a.node_id()),
                 Query::AnnouncePeer {
                     info_hash,
                     port: 1234,
@@ -717,10 +738,19 @@ mod tests {
         let a = DhtNode::bind(localhost()).await.unwrap();
         let b = DhtNode::bind(localhost()).await.unwrap();
         b.bootstrap(a.local_addr()).await.unwrap();
-        let data = a.rpc(b.local_addr(), Query::Ping).await.unwrap();
+        let data = a
+            .rpc(b.local_addr(), Some(b.node_id()), Query::Ping)
+            .await
+            .unwrap();
         assert_eq!(data.id, b.node_id());
         let data = a
-            .rpc(b.local_addr(), Query::FindNode { target: a.node_id() })
+            .rpc(
+                b.local_addr(),
+                Some(b.node_id()),
+                Query::FindNode {
+                    target: a.node_id(),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(data.id, b.node_id());
@@ -736,11 +766,14 @@ mod tests {
 
         let tx = node.shared.next_transaction();
         let (sender, mut rx) = oneshot::channel();
-        node.shared
-            .pending
-            .lock()
-            .unwrap()
-            .insert(tx.clone(), Pending { tx: sender, addr: legit_addr });
+        node.shared.pending.lock().unwrap().insert(
+            tx.clone(),
+            Pending {
+                tx: sender,
+                addr: legit_addr,
+                expected_id: None,
+            },
+        );
 
         let forged = krpc::encode_response(
             &tx,
@@ -797,7 +830,7 @@ mod tests {
         let silent = UdpSocket::bind(localhost()).await.unwrap();
         let result = timeout(
             Duration::from_millis(50),
-            node.rpc(silent.local_addr().unwrap(), Query::Ping),
+            node.rpc(silent.local_addr().unwrap(), None, Query::Ping),
         )
         .await;
         assert!(result.is_err());
@@ -811,13 +844,18 @@ mod tests {
         b.bootstrap(a.local_addr()).await.unwrap();
         let info_hash = [0x24u8; 20];
         let response = b
-            .rpc(a.local_addr(), Query::GetPeers { info_hash })
+            .rpc(
+                a.local_addr(),
+                Some(a.node_id()),
+                Query::GetPeers { info_hash },
+            )
             .await
             .unwrap();
         let token = response.token.unwrap();
         let announce = b
             .rpc(
                 a.local_addr(),
+                Some(a.node_id()),
                 Query::AnnouncePeer {
                     info_hash,
                     port: 0,
@@ -868,14 +906,10 @@ mod tests {
         let verified_id = NodeId([0x71; 20]);
         let verified_addr: SocketAddr = "127.0.0.1:7000".parse().unwrap();
         let referred_addr: SocketAddr = "127.0.0.1:7001".parse().unwrap();
-        node.shared.note_node(Node {
-            id: verified_id,
-            addr: verified_addr,
-        });
-        node.shared.note_referral(Node {
-            id: verified_id,
-            addr: referred_addr,
-        });
+        node.shared
+            .note_node(Node::new(verified_id, verified_addr));
+        node.shared
+            .note_referral(Node::new(verified_id, referred_addr));
         let closest = node
             .shared
             .routing
@@ -885,12 +919,101 @@ mod tests {
         assert_eq!(closest[0].addr, verified_addr);
 
         let fresh_id = NodeId([0x72; 20]);
-        node.shared.note_referral(Node {
-            id: fresh_id,
-            addr: referred_addr,
-        });
+        node.shared
+            .note_referral(Node::new(fresh_id, referred_addr));
         let closest = node.shared.routing.lock().unwrap().closest(&fresh_id, 1);
         assert_eq!(closest[0].id, fresh_id);
         assert_eq!(closest[0].addr, referred_addr);
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_response_with_mismatched_node_id() {
+        use tokio::net::UdpSocket;
+
+        let node = DhtNode::bind(localhost()).await.unwrap();
+        let legit = UdpSocket::bind(localhost()).await.unwrap();
+        let legit_addr = legit.local_addr().unwrap();
+        let expected_id = NodeId([0x77; 20]);
+
+        let tx = node.shared.next_transaction();
+        let (sender, mut rx) = oneshot::channel();
+        node.shared.pending.lock().unwrap().insert(
+            tx.clone(),
+            Pending {
+                tx: sender,
+                addr: legit_addr,
+                expected_id: Some(expected_id),
+            },
+        );
+
+        // 源地址正确但响应节点 id 不符：必须忽略且保留 pending。
+        let forged = krpc::encode_response(
+            &tx,
+            &ResponseData {
+                id: NodeId([0x99; 20]),
+                nodes: Vec::new(),
+                values: Vec::new(),
+                token: None,
+            },
+        );
+        legit.send_to(&forged, node.local_addr()).await.unwrap();
+
+        // 用一个 ping 查询的应答刷新接收循环，确保上面的响应已被处理。
+        let ping = krpc::encode_query(b"flush2", NodeId([0x55; 20]), &Query::Ping);
+        legit.send_to(&ping, node.local_addr()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (size, _) = timeout(Duration::from_secs(1), legit.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(krpc::decode(&buf[..size]).is_ok());
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(node.shared.pending.lock().unwrap().contains_key(&tx));
+
+        // id 匹配的响应正常投递并清理 pending。
+        let reply = krpc::encode_response(
+            &tx,
+            &ResponseData {
+                id: expected_id,
+                nodes: Vec::new(),
+                values: Vec::new(),
+                token: None,
+            },
+        );
+        legit.send_to(&reply, node.local_addr()).await.unwrap();
+        let message = timeout(Duration::from_secs(1), &mut rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            message,
+            KrpcMessage::Response { data, .. } if data.id == expected_id
+        ));
+        assert!(!node.shared.pending.lock().unwrap().contains_key(&tx));
+    }
+
+    #[tokio::test]
+    async fn transaction_ids_are_not_monotonic() {
+        let node = DhtNode::bind(localhost()).await.unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..64 {
+            ids.push(node.shared.next_transaction());
+        }
+        let unique: std::collections::HashSet<&Vec<u8>> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "transaction ids must be unique");
+
+        let values: Vec<u32> = ids
+            .iter()
+            .map(|id| u32::from_be_bytes(id.as_slice().try_into().unwrap()))
+            .collect();
+        let non_monotonic = values.windows(2).any(|pair| pair[1] <= pair[0]);
+        assert!(
+            non_monotonic,
+            "OS-random transaction ids must not form a monotonic counter"
+        );
     }
 }

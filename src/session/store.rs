@@ -1,9 +1,11 @@
 //! 配置与任务持久化：config.toml、torrents/<infohash>.torrent 与 .resume.json。
 
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -207,7 +209,12 @@ pub fn unpack_bitfield(encoded: &str, piece_count: usize) -> Result<Vec<bool>, S
 }
 
 /// 原子写入：先写同目录唯一临时文件（进程 id + 原子计数，避免并发写共享同一临时路径），
-/// 再重命名覆盖目标（重命名失败时删除目标后重试一次）。
+/// `sync_all` 落盘后再重命名覆盖目标。
+///
+/// 关键不变量（BF-STORE-01）：**rename 成功前绝不删除目标文件**。旧实现"重命名失败时
+/// 先删目标再重试"在 `remove_file` 成功而第二次 rename 失败（崩溃、杀软占用、权限变化）
+/// 时会永久丢失唯一一份旧数据。现在两次 rename 均失败时只清理临时文件并返回错误，目标
+/// 旧文件保持原样。
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = path
@@ -220,15 +227,36 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&temp_path, bytes)?;
-    if fs::rename(&temp_path, path).is_err() {
-        let _ = fs::remove_file(path);
-        if let Err(error) = fs::rename(&temp_path, path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(StoreError::Io(error));
-        }
+
+    // 1) 写临时文件并 fsync，确保 rename 前数据已落盘（BF-STORE-01）。
+    let mut file = fs::File::create(&temp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    // 2) 原子改名；首次失败时原样重试一次（吸收杀软扫描/瞬时共享占用），但绝不先删目标。
+    if let Err(error) = commit_temp_file(&temp_path, path) {
+        // commit 内部已尝试清理临时文件；此处兜底，避免 .tmp 残留。
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
     Ok(())
+}
+
+/// 把已 fsync 的临时文件改名到目标路径；首次失败时原样重试一次。
+///
+/// 全程不删除目标：rename 失败意味着目标仍应保留旧内容，删除它会制造数据丢失窗口。
+fn commit_temp_file(temp_path: &Path, target: &Path) -> Result<(), StoreError> {
+    if fs::rename(temp_path, target).is_ok() {
+        return Ok(());
+    }
+    match fs::rename(temp_path, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(temp_path);
+            Err(StoreError::Io(error))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -396,6 +424,59 @@ impl Persistence {
             return Err(StoreError::InvalidResume("invalid file priority".into()));
         }
         Ok(Some(resume))
+    }
+
+    /// 把损坏的 `config.toml` 备份为 `config.toml.corrupt-<unix_ts>`，返回备份路径。
+    /// 原文件不存在或备份失败时返回 `None`（调用方仍回退默认配置并记录 load_error）。
+    ///
+    /// BF-STORE-02：损坏/类型不匹配的配置不再让整个 `Session::open` 失败；备份保留
+    /// 现场供排查，随后由调用方写入默认配置。
+    pub fn backup_corrupt_config(&self) -> Option<PathBuf> {
+        let source = self.config_path();
+        if !source.exists() {
+            return None;
+        }
+        self.backup_to_timestamped(&source, "config.toml.corrupt")
+    }
+
+    /// 把损坏的 resume 文件备份为 `{info_hash}.resume.json.corrupt-<unix_ts>`。
+    ///
+    /// BF-STORE-03：位图长度/hex 损坏时备份坏文件，避免静默重置为全 false 后覆盖现场。
+    pub fn backup_corrupt_resume(&self, info_hash: &InfoHash) -> Option<PathBuf> {
+        let source = self.resume_path(info_hash);
+        if !source.exists() {
+            return None;
+        }
+        let prefix = format!("{}.resume.json.corrupt", info_hash.to_hex());
+        self.backup_to_timestamped(&source, &prefix)
+    }
+
+    /// 把 `source` 重命名为同目录下 `<prefix>-<unix_ts>[.<n>]`；rename 失败时退回复制
+    /// 后删除原文件。任何失败都返回 `None`，且绝不向调用方传播错误（备份是 best-effort）。
+    fn backup_to_timestamped(&self, source: &Path, prefix: &str) -> Option<PathBuf> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        // 备份放在源文件所在目录（config 在 data_dir/，resume 在 data_dir/torrents/），
+        // 而不是统一放到 Persistence 根目录，避免 resume 备份与源文件分处两地。
+        let backup_dir = source.parent().unwrap_or(self.dir.as_path());
+        let mut backup = backup_dir.join(format!("{prefix}-{timestamp}"));
+        let mut suffix = 1u32;
+        while backup.exists() {
+            backup = backup_dir.join(format!("{prefix}-{timestamp}-{suffix}"));
+            suffix += 1;
+        }
+        match fs::rename(source, &backup) {
+            Ok(()) => Some(backup),
+            Err(_) => match fs::copy(source, &backup) {
+                Ok(_) => {
+                    let _ = fs::remove_file(source);
+                    Some(backup)
+                }
+                Err(_) => None,
+            },
+        }
     }
 }
 
@@ -835,5 +916,88 @@ mod tests {
         assert!(!resume_path.exists());
         // 缺失文件被忽略：重复删除保持成功。
         store.remove_torrent(&meta.info_hash).unwrap();
+    }
+
+    /// BF-STORE-01：rename 失败时绝不能先删目标，旧文件内容必须原样保留。
+    #[test]
+    fn write_atomic_keeps_old_file_when_second_rename_fails() {
+        let dir = TempDir::new();
+        let target = dir.path.join("config.toml");
+        std::fs::write(&target, b"old-content").unwrap();
+
+        // Windows：以不共享删除的方式独占打开目标文件，使 rename 覆盖它必然失败
+        // （ERROR_SHARING_VIOLATION），两次 rename 都失败。
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&target)
+                .unwrap();
+            let result = write_atomic(&target, b"new-content");
+            assert!(result.is_err(), "rename over locked file must fail");
+            // 先释放独占锁，否则本进程也无法 read 该文件（Windows 共享冲突）。
+            drop(_lock);
+            // 关键不变量：目标旧文件仍在且内容未被破坏/删除。
+            assert_eq!(std::fs::read(&target).unwrap(), b"old-content");
+            // 失败后不得残留临时文件。
+            let leftovers: Vec<_> = std::fs::read_dir(&dir.path)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".config.toml."))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        }
+
+        // 非 Windows：用"目标是目录"让 rename 必然失败，断言目标（目录）未被删除。
+        #[cfg(not(windows))]
+        {
+            let dir_target = dir.path.join("a-dir");
+            std::fs::create_dir(&dir_target).unwrap();
+            let result = write_atomic(&dir_target, b"x");
+            assert!(result.is_err());
+            assert!(dir_target.is_dir(), "target must not be deleted on rename failure");
+        }
+    }
+
+    /// BF-STORE-01：多线程并发写同一目标，任何时刻都不得丢失/写坏已有文件，且无临时文件残留。
+    #[test]
+    fn concurrent_write_atomic_never_loses_existing_file() {
+        let dir = TempDir::new();
+        let target = dir.path.join("shared.toml");
+        std::fs::write(&target, b"initial-payload").unwrap();
+
+        let mut handles = Vec::new();
+        for thread in 0..8u32 {
+            let target = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for iteration in 0..40u32 {
+                    let payload = format!("payload-{thread}-{iteration}");
+                    // 并发竞争下个别写可能因瞬时占用失败，这是允许的；关键是不破坏既有文件。
+                    let _ = write_atomic(&target, payload.as_bytes());
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let final_bytes = std::fs::read(&target).unwrap();
+        let final_text = String::from_utf8(final_bytes).unwrap();
+        assert!(
+            final_text == "initial-payload" || final_text.starts_with("payload-"),
+            "final file corrupted: {final_text:?}"
+        );
+        // 所有临时文件都应被清理（成功 rename 或失败兜底删除）。
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

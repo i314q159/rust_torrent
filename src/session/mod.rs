@@ -40,11 +40,19 @@ use sha1::{Digest, Sha1};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::metainfo::{MagnetLink, TorrentMeta};
+use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
 pub use crate::picker::FilePriority;
 use crate::storage::{StorageError, TorrentStorage};
 
 use self::inbound::{InboundPeer, INBOUND_CHANNEL_CAPACITY, bind_listener, spawn_tcp_listener};
+/// remove 时 abort 主任务后等待其结束的最长时间（BF-SC-04）。
+const REMOVE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 删盘阶段等待 detached blocking 写收尾并反复重试删除的最长时间（BF-SC-04）。
+const REMOVE_DELETE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 删盘重试轮询间隔。
+const REMOVE_DELETE_POLL: Duration = Duration::from_millis(20);
+/// 删盘成功后给 detached 写的短暂宽限，用于确认文件没有被复活。
+const REMOVE_DELETE_SETTLE: Duration = Duration::from_millis(80);
 use self::rate::RateLimiter;
 use self::store::{Persistence, ResumeData, StoreError, RESUME_VERSION, pack_bitfield};
 
@@ -252,6 +260,32 @@ struct TorrentEntry {
     details: Arc<Mutex<TorrentDetails>>,
 }
 
+/// 启动任务所需的、从条目克隆出的不可变数据（BF-SC-01/02：在锁内取出，锁外 spawn）。
+enum TaskKind {
+    Torrent(
+        TorrentMeta,
+        Arc<TorrentStorage>,
+        Vec<FilePriority>,
+        Arc<Mutex<TorrentDetails>>,
+    ),
+    Magnet(MagnetLink, PathBuf, Arc<Mutex<TorrentDetails>>),
+}
+
+/// 删盘失败后保留的可重试删除记录（BF-SC-04）：内存状态已移除，但数据文件删除失败，
+/// 保留 storage 供 [`Session::retry_pending_deletions`] 稍后重试。
+struct PendingFileDeletion {
+    storage: Arc<TorrentStorage>,
+}
+
+/// 一次 remove 的内存清理结果，供同步/异步两条删除路径复用。
+struct RemovedTorrent {
+    id: TorrentId,
+    name: String,
+    info_hash: Option<InfoHash>,
+    storage: Option<Arc<TorrentStorage>>,
+    task_handle: Option<JoinHandle<()>>,
+}
+
 /// 速率采样状态：记录上次采样的累计字节、时间与最近速率。
 #[derive(Debug, Clone, Copy)]
 struct RateState {
@@ -289,6 +323,8 @@ struct SessionInner {
     bound_port: AtomicU16,
     /// 入站 TCP accept 循环任务句柄；端口变更时先绑新监听再 abort 旧任务。
     listener: Mutex<Option<JoinHandle<()>>>,
+    /// 删盘失败后保留的可重试删除记录（BF-SC-04）。
+    pending_deletions: Mutex<HashMap<TorrentId, PendingFileDeletion>>,
 }
 
 /// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
@@ -501,15 +537,47 @@ impl SessionInner {
         Arc::clone(&self.seed_slots)
     }
 
-    /// 读取磁盘上的 resume 位图；无持久化目录或读取失败时返回全 false。
+    /// 记录一条加载/恢复错误（BF-STORE-02/03 复用）。
+    pub(super) fn record_load_error(&self, message: String) {
+        if let Ok(mut errors) = self.load_errors.lock() {
+            errors.push(message);
+        }
+    }
+
+    /// 读取磁盘上的 resume 位图；无持久化目录时返回全 false。
+    ///
+    /// BF-STORE-03：resume 读取失败或位图长度/hex 损坏时，不再静默重置为全 false——
+    /// 记录 load_error 并把坏 resume 备份为 `.corrupt-<ts>`，随后按全 false 继续续传。
     pub(super) fn load_resume_owned(&self, meta: &TorrentMeta, piece_count: usize) -> Vec<bool> {
         let Some(persistence) = &self.persistence else {
             return vec![false; piece_count];
         };
-        match persistence.load_resume(&meta.info_hash) {
-            Ok(Some(resume)) => store::unpack_bitfield(&resume.owned_bitfield, piece_count)
-                .unwrap_or_else(|_| vec![false; piece_count]),
-            _ => vec![false; piece_count],
+        let resume = match persistence.load_resume(&meta.info_hash) {
+            Ok(Some(resume)) => resume,
+            Ok(None) => return vec![false; piece_count],
+            Err(err) => {
+                self.record_load_error(format!(
+                    "{}: failed to load resume data: {err}",
+                    meta.info_hash
+                ));
+                // 仅内容损坏（JSON/版本/哈希/优先级）才备份坏文件；纯 I/O 错误（目录占用、
+                // 共享冲突、权限不足）不移动源文件，避免把调用方刻意制造的写入阻塞物移走。
+                if !matches!(err, store::StoreError::Io(_)) {
+                    let _ = persistence.backup_corrupt_resume(&meta.info_hash);
+                }
+                return vec![false; piece_count];
+            }
+        };
+        match store::unpack_bitfield(&resume.owned_bitfield, piece_count) {
+            Ok(bits) => bits,
+            Err(err) => {
+                self.record_load_error(format!(
+                    "{}: corrupt owned bitfield: {err}",
+                    meta.info_hash
+                ));
+                let _ = persistence.backup_corrupt_resume(&meta.info_hash);
+                vec![false; piece_count]
+            }
         }
     }
 
@@ -610,82 +678,99 @@ impl SessionInner {
         meta: TorrentMeta,
         storage: Arc<TorrentStorage>,
     ) -> Result<(), String> {
-        let priorities = vec![FilePriority::Normal; meta.files.len()];
-        let generations = self
-            .generations
-            .lock()
-            .map_err(|_| "generations lock poisoned".to_owned())?;
-        if generations.get(&id).copied() != Some(generation) {
-            return Err("stale metadata generation".to_owned());
+        // 临界区返回 (错误信息, 需在锁外 best-effort 清理的孤儿 storage)。
+        // BF-SC-10：磁力元数据阶段已创建数据文件但条目被 remove（或持久化失败）时，
+        // 必须删除这些孤儿文件，避免文件复活/残留；代际过期时不删（可能已有更新任务接管）。
+        let outcome: Result<(), (String, Option<Arc<TorrentStorage>>)> = (|| {
+            let priorities = vec![FilePriority::Normal; meta.files.len()];
+            let generations = self
+                .generations
+                .lock()
+                .map_err(|_| ("generations lock poisoned".to_owned(), None))?;
+            if generations.get(&id).copied() != Some(generation) {
+                // 代际过期：可能是 pause/resume 后的新任务在同一 save_path 上重建 storage，
+                // 绝不能删除，否则会删掉新任务的文件。
+                return Err(("stale metadata generation".to_owned(), None));
+            }
+            let mut statuses = self
+                .statuses
+                .lock()
+                .map_err(|_| ("statuses lock poisoned".to_owned(), None))?;
+            let mut entries = self
+                .entries
+                .lock()
+                .map_err(|_| ("entries lock poisoned".to_owned(), None))?;
+            if !entries.contains_key(&id) {
+                // 条目已被 remove 移除：本任务刚创建的 storage 是孤儿，安全清理。
+                return Err(("torrent entry missing".to_owned(), Some(storage)));
+            }
+            if !statuses.contains_key(&id) {
+                return Err(("torrent status missing".to_owned(), Some(storage)));
+            }
+            if let Err(err) = self.persist_torrent(&meta, &storage, &priorities) {
+                // 持久化失败且条目尚未更新：清理本次创建的孤儿数据文件。
+                return Err((format!("persist torrent failed: {err}"), Some(storage)));
+            }
+            let Some(entry) = entries.get_mut(&id) else {
+                return Err(("torrent entry missing".to_owned(), Some(storage)));
+            };
+            let Some(status) = statuses.get_mut(&id) else {
+                return Err(("torrent status missing".to_owned(), Some(storage)));
+            };
+            entry.meta = Some(meta.clone());
+            entry.storage = Some(Arc::clone(&storage));
+            entry.magnet = None;
+            entry.priorities = priorities;
+            let details = Arc::clone(&entry.details);
+            if let Ok(mut details) = details.lock() {
+                details.name = meta.name.clone();
+                details.info_hash = Some(meta.info_hash.to_hex());
+                details.save_path = storage.save_path().to_path_buf();
+                details.files = meta
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| FileDetails {
+                        index,
+                        path: file.display_path(),
+                        length: file.length,
+                        downloaded: 0,
+                        priority: FilePriority::Normal,
+                    })
+                    .collect();
+                details.trackers = meta
+                    .trackers
+                    .iter()
+                    .map(|url| TrackerDetails {
+                        url: url.clone(),
+                        message: "未通告".to_owned(),
+                    })
+                    .collect();
+                details.peers.clear();
+                details.pieces_owned = vec![false; storage.piece_count() as usize];
+            }
+            status.name = meta.name.clone();
+            status.total_length = meta.total_length;
+            status.total_pieces = storage.piece_count();
+            status.selected_length = meta.total_length;
+            status.selected_downloaded = 0;
+            status.save_path = storage.save_path().to_path_buf();
+            self.emit_event(SessionEvent::MetadataLoaded {
+                id,
+                name: meta.name.clone(),
+            });
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => Ok(()),
+            Err((message, cleanup)) => {
+                // 锁已随闭包结束释放，在锁外做磁盘清理（BF-SC-10）。
+                if let Some(storage) = cleanup {
+                    let _ = storage.delete_files();
+                }
+                Err(message)
+            }
         }
-        let mut statuses = self
-            .statuses
-            .lock()
-            .map_err(|_| "statuses lock poisoned".to_owned())?;
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| "entries lock poisoned".to_owned())?;
-        if !entries.contains_key(&id) {
-            return Err("torrent entry missing".to_owned());
-        }
-        if !statuses.contains_key(&id) {
-            return Err("torrent status missing".to_owned());
-        }
-        self.persist_torrent(&meta, &storage, &priorities)
-            .map_err(|err| format!("persist torrent failed: {err}"))?;
-        let Some(entry) = entries.get_mut(&id) else {
-            return Err("torrent entry missing".to_owned());
-        };
-        let Some(status) = statuses.get_mut(&id) else {
-            return Err("torrent status missing".to_owned());
-        };
-        entry.meta = Some(meta.clone());
-        entry.storage = Some(Arc::clone(&storage));
-        entry.magnet = None;
-        entry.priorities = priorities;
-        let details = Arc::clone(&entry.details);
-        if let Ok(mut details) = details.lock() {
-            details.name = meta.name.clone();
-            details.info_hash = Some(meta.info_hash.to_hex());
-            details.save_path = storage.save_path().to_path_buf();
-            details.files = meta
-                .files
-                .iter()
-                .enumerate()
-                .map(|(index, file)| FileDetails {
-                    index,
-                    path: file.display_path(),
-                    length: file.length,
-                    downloaded: 0,
-                    priority: FilePriority::Normal,
-                })
-                .collect();
-            details.trackers = meta
-                .trackers
-                .iter()
-                .map(|url| TrackerDetails {
-                    url: url.clone(),
-                    message: "未通告".to_owned(),
-                })
-                .collect();
-            details.peers.clear();
-            details.pieces_owned = vec![false; storage.piece_count() as usize];
-        }
-        status.name = meta.name.clone();
-        status.total_length = meta.total_length;
-        status.total_pieces = storage.piece_count();
-        status.selected_length = meta.total_length;
-        status.selected_downloaded = 0;
-        status.save_path = storage.save_path().to_path_buf();
-        self.emit_event(SessionEvent::MetadataLoaded {
-            id,
-            name: meta.name.clone(),
-        });
-        drop(entries);
-        drop(statuses);
-        drop(generations);
-        Ok(())
     }
 
     /// 以代际门控把当前 torrent 状态置为 Failed（用于磁力元数据阶段失败）。
@@ -861,15 +946,43 @@ impl Session {
     /// `load_errors()` 中并跳过该条目。
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SessionError> {
         let persistence = Arc::new(Persistence::new(data_dir)?);
-        let config = match persistence.load_config()? {
-            Some(config) => config,
-            None => {
+        // BF-STORE-02：损坏/类型不匹配的 config.toml 不再使整个 open 失败：
+        // 备份为 config.toml.corrupt-<ts>、回退默认配置并记录 load_error，随后继续加载
+        // torrent/resume，且仍使用原 data_dir 的 Persistence。
+        let mut startup_errors: Vec<String> = Vec::new();
+        let config = match persistence.load_config() {
+            Ok(Some(config)) => config,
+            Ok(None) => {
                 let config = SessionConfig::default();
                 persistence.save_config(&config)?;
                 config
             }
+            Err(err) => {
+                let backup = persistence.backup_corrupt_config();
+                let detail = match backup {
+                    Some(path) => format!(
+                        "config.toml is corrupt ({err}); backed up to {}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                    None => format!("config.toml is corrupt ({err}); backup failed"),
+                };
+                startup_errors.push(detail);
+                let config = SessionConfig::default();
+                // 坏文件已移走，best-effort 写回默认配置；写失败仅记录，不阻断会话打开。
+                if let Err(save_err) = persistence.save_config(&config) {
+                    startup_errors.push(format!(
+                        "failed to write default config.toml: {save_err}"
+                    ));
+                }
+                config
+            }
         };
         let session = Self::with_persistence(config, Some(Arc::clone(&persistence)));
+        for message in startup_errors {
+            session.record_load_error(message);
+        }
         let (torrents, torrent_errors) = persistence.load_torrents_with_errors();
         for message in torrent_errors {
             session.record_load_error(message);
@@ -878,6 +991,16 @@ impl Session {
             let info_hash = meta.info_hash;
             let (save_path, priorities) = match persistence.load_resume(&info_hash) {
                 Ok(Some(resume)) => {
+                    // BF-STORE-03：位图长度/hex 损坏时不静默重置：记录 load_error、备份坏文件，
+                    // 仍采用其 save_path/优先级加载该 torrent（运行期按全 false 重新续传）。
+                    if let Err(bitfield_err) =
+                        store::unpack_bitfield(&resume.owned_bitfield, meta.pieces.len())
+                    {
+                        session.record_load_error(format!(
+                            "{info_hash}: corrupt owned bitfield: {bitfield_err}"
+                        ));
+                        let _ = persistence.backup_corrupt_resume(&info_hash);
+                    }
                     let priorities =
                         decode_resume_priorities(&resume.file_priorities, meta.files.len());
                     (resume.save_path, priorities)
@@ -954,6 +1077,7 @@ impl Session {
             inbound: Mutex::new(HashMap::new()),
             bound_port: AtomicU16::new(0),
             listener: Mutex::new(None),
+            pending_deletions: Mutex::new(HashMap::new()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             inner.ensure_publisher();
@@ -1043,7 +1167,13 @@ impl Session {
                 &options.save_path,
                 &selected,
             )?);
-            self.inner.persist_torrent(&meta, &storage, &priorities)?;
+            if let Err(error) = self.inner.persist_torrent(&meta, &storage, &priorities) {
+                // BF-SC-10：持久化失败时条目尚未插入；先释放 entries 锁，再 best-effort
+                // 删除本次已创建的数据文件/空目录，避免失败后残留孤儿文件。
+                drop(entries);
+                let _ = storage.delete_files();
+                return Err(SessionError::Store(error));
+            }
             let selected_length = meta
                 .files
                 .iter()
@@ -1238,35 +1368,46 @@ impl Session {
         Ok(id)
     }
 
+    /// 从 entries 锁内克隆启动任务所需数据；调用方负责持有 entries 锁。
+    fn extract_task_data(
+        entries: &BTreeMap<TorrentId, TorrentEntry>,
+        id: TorrentId,
+    ) -> Option<TaskKind> {
+        entries.get(&id).and_then(|entry| {
+            match (&entry.meta, &entry.storage, &entry.magnet) {
+                (Some(meta), Some(storage), _) => Some(TaskKind::Torrent(
+                    meta.clone(),
+                    Arc::clone(storage),
+                    entry.priorities.clone(),
+                    Arc::clone(&entry.details),
+                )),
+                (None, _, Some(magnet)) => Some(TaskKind::Magnet(
+                    magnet.clone(),
+                    entry.save_path.clone(),
+                    Arc::clone(&entry.details),
+                )),
+                _ => None,
+            }
+        })
+    }
+
+    /// 读取条目并克隆任务数据（entries 锁在返回前释放）。
+    fn read_task_data(&self, id: TorrentId) -> Option<TaskKind> {
+        self.inner
+            .entries
+            .lock()
+            .ok()
+            .and_then(|entries| Self::extract_task_data(&entries, id))
+    }
+
+    /// 启动一个新代际任务：占代际 → 锁外 spawn → 原子发布句柄。
+    ///
+    /// BF-SC-02：代际占用与句柄插入不再是两个可交叉的独立临界区。发布时在同一临界区
+    /// （generations -> tasks，tasks 为叶子锁，不存在 tasks -> generations 的反向嵌套）
+    /// 内复核代际仍为本次，再插入句柄并 abort 旧句柄；若代际已被并发 spawn/pause/remove
+    /// 取代，则自毁刚创建的句柄，避免旧代际任务覆盖新句柄或泄漏槽位。
     fn spawn_task(&self, id: TorrentId) {
-        enum TaskKind {
-            Torrent(
-                TorrentMeta,
-                Arc<TorrentStorage>,
-                Vec<FilePriority>,
-                Arc<Mutex<TorrentDetails>>,
-            ),
-            Magnet(MagnetLink, PathBuf, Arc<Mutex<TorrentDetails>>),
-        }
-        let task_data = self.inner.entries.lock().ok().and_then(|entries| {
-            entries.get(&id).and_then(|entry| {
-                match (&entry.meta, &entry.storage, &entry.magnet) {
-                    (Some(meta), Some(storage), _) => Some(TaskKind::Torrent(
-                        meta.clone(),
-                        Arc::clone(storage),
-                        entry.priorities.clone(),
-                        Arc::clone(&entry.details),
-                    )),
-                    (None, _, Some(magnet)) => Some(TaskKind::Magnet(
-                        magnet.clone(),
-                        entry.save_path.clone(),
-                        Arc::clone(&entry.details),
-                    )),
-                    _ => None,
-                }
-            })
-        });
-        let Some(task_data) = task_data else {
+        let Some(task_data) = self.read_task_data(id) else {
             return;
         };
         let generation = self
@@ -1277,8 +1418,21 @@ impl Session {
             let Ok(mut generations) = self.inner.generations.lock() else {
                 return;
             };
+            // 已有更新代际（并发 spawn）时放弃本次，避免旧代际覆盖新代际。
+            if generations
+                .get(&id)
+                .copied()
+                .is_some_and(|current| current > generation)
+            {
+                return;
+            }
             generations.insert(id, generation);
         }
+        self.spawn_with_generation(id, generation, task_data);
+    }
+
+    /// 用已占用的代际启动任务并原子发布句柄（供 resume 原子认领后复用）。
+    fn spawn_with_generation(&self, id: TorrentId, generation: u64, task_data: TaskKind) {
         // 注册该任务的入站 peer 通道（容量 32）；任务结束/暂停/移除时注销。
         let inbound_rx = self.inner.register_inbound(id);
         let inner = Arc::clone(&self.inner);
@@ -1316,10 +1470,33 @@ impl Session {
                 }
             }),
         };
-        if let Ok(mut tasks) = self.inner.tasks.lock() {
-            if let Some(old) = tasks.insert(id, handle) {
-                old.abort();
-            }
+        // 发布前复核代际：pause/remove/更新的 spawn 可能在占代际后、发布前移除/替换它。
+        let Ok(generations) = self.inner.generations.lock() else {
+            handle.abort();
+            return;
+        };
+        if generations.get(&id).copied() != Some(generation) {
+            drop(generations);
+            handle.abort();
+            return;
+        }
+        let Ok(mut tasks) = self.inner.tasks.lock() else {
+            drop(generations);
+            handle.abort();
+            return;
+        };
+        // 持 tasks 期间再次确认代际未变（两把锁之间仍可能被 pause/remove 插入）。
+        if generations.get(&id).copied() != Some(generation) {
+            drop(tasks);
+            drop(generations);
+            handle.abort();
+            return;
+        }
+        let old = tasks.insert(id, handle);
+        drop(tasks);
+        drop(generations);
+        if let Some(old) = old {
+            old.abort();
         }
     }
 
@@ -1350,22 +1527,67 @@ impl Session {
 
     /// 恢复 Paused 或 Failed 的 torrent：清空错误、置为 Queued 并重新启动任务
     /// （会重新读取磁盘续传数据，Failed 任务据此重试）；其他状态为空操作。
+    ///
+    /// BF-SC-01：re-check entry、置状态与占代际在同一个 generations -> statuses -> entries
+    /// 临界区内完成，spawn 移到锁外。这样与 remove 竞态时不会在条目删除后重新插入幽灵
+    /// status，与 pause 竞态时也不会在 pause 之后复活任务（发布前代际复核会自毁）。
     pub fn resume_torrent(&self, id: TorrentId) -> Result<(), SessionError> {
-        if let Ok(entries) = self.inner.entries.lock() {
-            if !entries.contains_key(&id) {
-                return Err(SessionError::UnknownTorrent(id));
-            }
+        let Some((generation, task_data)) = self.resume_claim(id)? else {
+            return Ok(());
+        };
+        self.spawn_with_generation(id, generation, task_data);
+        Ok(())
+    }
+
+    /// 原子认领一次恢复：在同一临界区内 re-check entry/status、置 Queued、占新代际并取出
+    /// 任务数据。返回 `None` 表示当前状态无需恢复（Queued/Downloading/Completed）。
+    fn resume_claim(
+        &self,
+        id: TorrentId,
+    ) -> Result<Option<(u64, TaskKind)>, SessionError> {
+        let mut generations = self
+            .inner
+            .generations
+            .lock()
+            .map_err(|_| SessionError::Internal("generations lock poisoned".to_owned()))?;
+        let mut statuses = self
+            .inner
+            .statuses
+            .lock()
+            .map_err(|_| SessionError::Internal("statuses lock poisoned".to_owned()))?;
+        let entries = self
+            .inner
+            .entries
+            .lock()
+            .map_err(|_| SessionError::Internal("entries lock poisoned".to_owned()))?;
+        // re-check entry：remove 可能已在检查与写入之间移除条目。
+        if !entries.contains_key(&id) {
+            return Err(SessionError::UnknownTorrent(id));
         }
-        let Some(mut status) = self.status(id) else {
+        let Some(status) = statuses.get_mut(&id) else {
+            // entry 存在但 status 缺失属于不一致状态：按未知处理，绝不重新插入幽灵 status。
             return Err(SessionError::UnknownTorrent(id));
         };
-        if matches!(status.state, TorrentState::Paused | TorrentState::Failed) {
-            status.state = TorrentState::Queued;
-            status.error = None;
-            self.inner.set_status(status);
-            self.spawn_task(id);
+        if !matches!(status.state, TorrentState::Paused | TorrentState::Failed) {
+            return Ok(None);
         }
-        Ok(())
+        status.state = TorrentState::Queued;
+        status.error = None;
+        let generation = self
+            .inner
+            .next_generation
+            .fetch_add(1, Ordering::Relaxed);
+        generations.insert(id, generation);
+        let task_data = Self::extract_task_data(&entries, id);
+        drop(entries);
+        drop(statuses);
+        drop(generations);
+        let Some(task_data) = task_data else {
+            return Err(SessionError::Internal(
+                "torrent entry missing task data".to_owned(),
+            ));
+        };
+        Ok(Some((generation, task_data)))
     }
 
     /// 更新任务的文件优先级并立即落盘：读取最新已保存位图，以新优先级写入 resume；
@@ -1535,21 +1757,23 @@ impl Session {
         self.spawn_task(id);
     }
 
-    /// 移除任务：先中止并移除任务句柄，再按 generations -> statuses -> entries 锁序清理内存状态，
-    /// 随后尝试删除持久化文件，并按需删除数据文件；两者相互独立（前者失败不阻止后者），
-    /// 全部尝试完成后返回第一个错误（内存状态与 Removed 事件语义不变）。
-    pub fn remove_torrent(&self, id: TorrentId, delete_files: bool) -> Result<(), SessionError> {
-        match self.inner.tasks.lock() {
-            Ok(mut tasks) => {
-                if let Some(handle) = tasks.remove(&id) {
-                    handle.abort();
-                }
-            }
+    /// 移除任务的内存状态（中止句柄 + generations/statuses/entries 清理），返回删除所需的
+    /// 句柄与存储信息。同步 [`Session::remove_torrent`] 与异步
+    /// [`Session::remove_torrent_async`] 共用，保证两条路径的内存语义一致。
+    ///
+    /// BF-SC-01：entry 缺失但 status 残留（与 resume 竞态产生的幽灵状态）时，仍清理
+    /// status/generation 并返回成功；只有 entry 与 status 都不存在时才返回 UnknownTorrent。
+    fn remove_torrent_memory(&self, id: TorrentId) -> Result<RemovedTorrent, SessionError> {
+        let task_handle = match self.inner.tasks.lock() {
+            Ok(mut tasks) => tasks.remove(&id),
             Err(_) => return Err(SessionError::Internal("tasks lock poisoned".to_owned())),
+        };
+        if let Some(handle) = &task_handle {
+            handle.abort();
         }
         // 任务已中止，注销入站通道。
         self.inner.unregister_inbound(id);
-        let (meta, storage, removed_name) = {
+        let (entry, removed_status) = {
             let mut generations = match self.inner.generations.lock() {
                 Ok(generations) => generations,
                 Err(_) => {
@@ -1570,46 +1794,205 @@ impl Session {
                 Ok(entries) => entries,
                 Err(_) => return Err(SessionError::Internal("entries lock poisoned".to_owned())),
             };
-            let Some(entry) = entries.remove(&id) else {
-                return Err(SessionError::UnknownTorrent(id));
-            };
+            let entry = entries.remove(&id);
             let removed_status = statuses.remove(&id);
             // 在删除持久化文件前移除代际：save_progress_if_current 要么在持锁期间先完成写盘，
             // 要么在代际移除后跳过，因此不会重建已删除的 .resume.json。
             generations.remove(&id);
-            let removed_name = removed_status
-                .map(|status| status.name)
-                .or_else(|| entry.meta.as_ref().map(|meta| meta.name.clone()))
-                .or_else(|| {
-                    entry.magnet.as_ref().map(|magnet| {
-                        magnet
-                            .display_name
-                            .clone()
-                            .unwrap_or_else(|| magnet.info_hash.to_hex())
-                    })
-                })
-                .unwrap_or_default();
-            (entry.meta, entry.storage, removed_name)
+            (entry, removed_status)
         };
+        let Some(entry) = entry else {
+            // BF-SC-01：entry 已缺失时仍清理残留 status（幽灵状态），避免无法删除的 status。
+            let Some(status) = removed_status else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            return Ok(RemovedTorrent {
+                id,
+                name: status.name,
+                info_hash: None,
+                storage: None,
+                task_handle,
+            });
+        };
+        let name = removed_status
+            .as_ref()
+            .map(|status| status.name.clone())
+            .or_else(|| entry.meta.as_ref().map(|meta| meta.name.clone()))
+            .or_else(|| {
+                entry.magnet.as_ref().map(|magnet| {
+                    magnet
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| magnet.info_hash.to_hex())
+                })
+            })
+            .unwrap_or_default();
+        let info_hash = entry
+            .meta
+            .as_ref()
+            .map(|meta| meta.info_hash)
+            .or_else(|| entry.magnet.as_ref().map(|magnet| magnet.info_hash));
+        Ok(RemovedTorrent {
+            id,
+            name,
+            info_hash,
+            storage: entry.storage,
+            task_handle,
+        })
+    }
+
+    /// 删盘失败时保留可重试记录（BF-SC-04）：内存状态已移除，不能再靠 remove 重试，
+    /// 因此把 storage 存入 pending_deletions，供 `retry_pending_deletions` 重试。
+    fn retain_pending_deletion(&self, removed: &RemovedTorrent) {
+        let Some(storage) = removed.storage.clone() else {
+            return;
+        };
+        if let Ok(mut pending) = self.inner.pending_deletions.lock() {
+            pending.insert(removed.id, PendingFileDeletion { storage });
+        }
+    }
+
+    /// 待重试删盘记录数（测试与 UI 诊断用）。
+    pub fn pending_deletion_count(&self) -> usize {
+        self.inner
+            .pending_deletions
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(0)
+    }
+
+    /// 重试所有删盘失败后保留的记录（BF-SC-04）。成功的记录移除，仍失败的保留并返回错误。
+    pub async fn retry_pending_deletions(
+        &self,
+    ) -> Vec<(TorrentId, Result<(), SessionError>)> {
+        let pending = match self.inner.pending_deletions.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => return Vec::new(),
+        };
+        let mut results = Vec::with_capacity(pending.len());
+        for (id, deletion) in pending {
+            let storage = Arc::clone(&deletion.storage);
+            let outcome = tokio::task::spawn_blocking(move || {
+                delete_files_settled_blocking(&storage, REMOVE_DELETE_TIMEOUT)
+            })
+            .await;
+            let result = match outcome {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(SessionError::Storage(err)),
+                Err(join_error) => Err(SessionError::Internal(format!(
+                    "delete task failed: {join_error}"
+                ))),
+            };
+            if result.is_err() {
+                // 仍失败：放回 pending，保留可重试状态。
+                if let Ok(mut pending) = self.inner.pending_deletions.lock() {
+                    pending.insert(id, PendingFileDeletion { storage: deletion.storage });
+                }
+            }
+            results.push((id, result));
+        }
+        results
+    }
+
+    /// 等待 blocking 线程池排空在途阻塞任务的 best-effort 屏障（BF-SC-04）。
+    ///
+    /// abort 主任务后，可能有 detached `spawn_blocking` 写块仍在执行；屏障任务排在这些
+    /// 写块之后入队，await 它可给调度器一个排空窗口。严格的"写后删除"由
+    /// [`delete_files_settled_blocking`] 的重试+复核保证。
+    async fn quiesce_blocking_pool(&self) {
+        let _ = tokio::time::timeout(
+            REMOVE_JOIN_TIMEOUT,
+            tokio::task::spawn_blocking(|| {}),
+        )
+        .await;
+    }
+
+    /// 移除任务（同步入口，保持既有公开行为）：先中止并清理内存状态，再删除持久化文件与
+    /// 数据文件；两者相互独立，全部尝试完成后返回第一个错误。删盘失败时保留可重试记录。
+    ///
+    /// 注意：同步入口无法 await 任务句柄，生产 UI 路径应使用
+    /// [`Session::remove_torrent_async`]（命令 actor 已将 Remove 卸载到派生任务）。
+    pub fn remove_torrent(&self, id: TorrentId, delete_files: bool) -> Result<(), SessionError> {
+        let removed = self.remove_torrent_memory(id)?;
         self.inner.emit_event(SessionEvent::Removed {
             id,
-            name: removed_name,
+            name: removed.name.clone(),
         });
-        // 持久化清理与数据文件删除相互独立：任一步失败仍继续尝试另一步，
-        // 全部完成后返回第一个错误，避免删除持久化失败时跳过用户要求的数据文件删除。
         let mut first_error: Option<SessionError> = None;
-        if let Some(meta) = meta {
+        if let Some(info_hash) = removed.info_hash {
             if let Some(persistence) = &self.inner.persistence {
-                if let Err(err) = persistence.remove_torrent(&meta.info_hash) {
+                if let Err(err) = persistence.remove_torrent(&info_hash) {
                     first_error = Some(err.into());
                 }
             }
         }
         if delete_files {
-            if let Some(storage) = storage {
+            if let Some(storage) = &removed.storage {
                 if let Err(err) = storage.delete_files() {
+                    self.retain_pending_deletion(&removed);
                     if first_error.is_none() {
                         first_error = Some(err.into());
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// 移除任务的异步入口（BF-SC-04 / BF-CMD-01）：abort 后带超时 join 主任务，等待在途
+    /// blocking 写收尾，再在 `spawn_blocking` 中执行带重试与复核的删盘；删盘失败保留可重试
+    /// 状态并返回错误。命令 actor 通过派生任务调用本方法，避免阻塞后续命令。
+    pub async fn remove_torrent_async(
+        &self,
+        id: TorrentId,
+        delete_files: bool,
+    ) -> Result<(), SessionError> {
+        let mut removed = self.remove_torrent_memory(id)?;
+        self.inner.emit_event(SessionEvent::Removed {
+            id,
+            name: removed.name.clone(),
+        });
+        // 1) abort 后 await 句柄结束（带超时），确保主任务已到达取消点。
+        if let Some(handle) = removed.task_handle.take() {
+            let _ = tokio::time::timeout(REMOVE_JOIN_TIMEOUT, handle).await;
+        }
+        // 2) 给 detached blocking 写一个排空窗口。
+        self.quiesce_blocking_pool().await;
+        // 3) 持久化清理（快速同步 I/O），与数据文件删除相互独立。
+        let mut first_error: Option<SessionError> = None;
+        if let Some(info_hash) = removed.info_hash {
+            if let Some(persistence) = &self.inner.persistence {
+                if let Err(err) = persistence.remove_torrent(&info_hash) {
+                    first_error = Some(err.into());
+                }
+            }
+        }
+        // 4) 数据文件删除卸载到 blocking 线程池，带重试与复活复核。
+        if delete_files {
+            if let Some(storage) = removed.storage.clone() {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    delete_files_settled_blocking(&storage, REMOVE_DELETE_TIMEOUT)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        self.retain_pending_deletion(&removed);
+                        if first_error.is_none() {
+                            first_error = Some(err.into());
+                        }
+                    }
+                    Err(join_error) => {
+                        let err = SessionError::Internal(format!(
+                            "delete task failed: {join_error}"
+                        ));
+                        self.retain_pending_deletion(&removed);
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
                     }
                 }
             }
@@ -1774,6 +2157,42 @@ impl Session {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+/// 在 blocking 线程中反复删除数据文件，直到全部消失或超时（BF-SC-04）。
+///
+/// 覆盖两类竞态：(1) Windows 上 detached 写块仍持有文件句柄，`remove_file` 报共享冲突；
+/// (2) 写块在首次删除后才打开文件（storage 对选中文件也允许 `create(true)` 重建）导致文件
+/// 复活。每轮删除后复核 `file_paths` 均不存在，并在最终确认前留一个短暂宽限。
+fn delete_files_settled_blocking(
+    storage: &TorrentStorage,
+    timeout: Duration,
+) -> Result<(), StorageError> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error: Option<StorageError> = None;
+    loop {
+        match storage.delete_files() {
+            Ok(()) => {
+                let all_gone = storage.file_paths().iter().all(|path| !path.exists());
+                if all_gone {
+                    std::thread::sleep(REMOVE_DELETE_SETTLE);
+                    if storage.file_paths().iter().all(|path| !path.exists()) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(err) => last_error = Some(err),
+        }
+        if Instant::now() >= deadline {
+            return Err(last_error.unwrap_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "data files still present after deletion timeout",
+                ))
+            }));
+        }
+        std::thread::sleep(REMOVE_DELETE_POLL);
     }
 }
 

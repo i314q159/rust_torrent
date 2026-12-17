@@ -476,3 +476,196 @@ fn piece_priority_map_handles_zero_piece_length_and_gaps() {
     );
 }
 
+#[test]
+fn stale_in_flight_request_is_evicted_and_repickable() {
+    let mut picker = Picker::new(16, 16);
+    picker.add_peer(1, &[true]);
+    let block = picker.pick_for_peer(1).expect("requested block");
+    assert_eq!(picker.in_flight_for(1), 1);
+
+    // 年龄未超过 ttl：不清除。
+    let now = std::time::Instant::now();
+    assert_eq!(
+        picker.expire_stale_requests(now, std::time::Duration::from_secs(60)),
+        0
+    );
+    assert_eq!(picker.in_flight_for(1), 1);
+
+    // 超过 ttl：清除 owner，块恢复可挑选；received_blocks 保持原样（此处为 false）。
+    let future = now + std::time::Duration::from_secs(3600);
+    assert_eq!(
+        picker.expire_stale_requests(future, std::time::Duration::from_secs(1)),
+        1
+    );
+    assert_eq!(picker.in_flight_for(1), 0);
+    assert!(picker.block_requests[0].is_empty());
+    assert!(!picker.received_blocks[0]);
+    let repicked = picker
+        .pick_for_peer(1)
+        .expect("evicted block is repickable");
+    assert_eq!(repicked, block);
+    assert_eq!(picker.in_flight_for(1), 1);
+
+    // received_blocks 标记在驱逐后保留，不被重置。
+    let mut received = Picker::new(16, 16);
+    received.add_peer(1, &[true]);
+    let received_block = received.pick_for_peer(1).expect("requested block");
+    received.mark_block_received(&received_block);
+    assert!(received.received_blocks[0]);
+    assert_eq!(
+        received.expire_stale_requests(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            std::time::Duration::from_secs(1)
+        ),
+        1
+    );
+    assert!(received.received_blocks[0]);
+    assert_eq!(received.in_flight_for(1), 0);
+
+    // 多 owner 场景：只驱逐陈旧请求，新鲜 owner 保留，计数同步且被驱逐者可重挑。
+    let mut multi = Picker::new(16, 16);
+    multi.add_peer(1, &[true]);
+    multi.add_peer(2, &[true]);
+    let shared = multi.pick_for_peer(1).expect("peer 1 request");
+    // 白盒塞入一条更早发起的 peer 2 请求，模拟陈旧在途。
+    multi.block_requests[0].push(super::InFlightRequest {
+        peer: 2,
+        started_at: std::time::Instant::now() - std::time::Duration::from_secs(100),
+    });
+    multi.in_flight_total += 1;
+    *multi.in_flight_by_peer.entry(2).or_insert(0) += 1;
+    assert_eq!(multi.in_flight_for(1), 1);
+    assert_eq!(multi.in_flight_for(2), 1);
+    assert_eq!(multi.in_flight_count(), 2);
+
+    let cleared = multi.expire_stale_requests(
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(cleared, 1);
+    assert_eq!(multi.in_flight_for(2), 0);
+    assert_eq!(multi.in_flight_for(1), 1);
+    assert_eq!(multi.in_flight_count(), 1);
+    assert_eq!(multi.block_requests[0].len(), 1);
+    assert_eq!(multi.block_requests[0][0].peer, 1);
+
+    let again = multi.pick_for_peer(2).expect("peer 2 repicks after expiry");
+    assert_eq!(again, shared);
+    assert_eq!(multi.in_flight_for(2), 1);
+    assert_eq!(multi.in_flight_count(), 2);
+}
+
+#[test]
+fn in_flight_for_matches_manual_count() {
+    let mut picker = Picker::new(8 * 16, 16);
+    picker.add_peer(1, &[true; 8]);
+    picker.add_peer(2, &[true; 8]);
+    picker.add_peer(3, &[true; 8]);
+
+    let manual_for = |picker: &Picker, peer: u64| -> usize {
+        picker
+            .block_requests
+            .iter()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .filter(|request| request.peer == peer)
+                    .count()
+            })
+            .sum()
+    };
+    let manual_total = |picker: &Picker| -> usize {
+        picker.block_requests.iter().map(Vec::len).sum()
+    };
+    let assert_matches = |picker: &Picker| {
+        for peer in [1u64, 2, 3, 4, 99] {
+            assert_eq!(
+                picker.in_flight_for(peer),
+                manual_for(picker, peer),
+                "peer {peer} count mismatch"
+            );
+        }
+        assert_eq!(picker.in_flight_count(), manual_total(picker));
+    };
+
+    // peer 1 取走全部 8 个块；peer 2/3 在 endgame 重复请求同一批块。
+    let mut first_blocks = Vec::new();
+    while let Some(block) = picker.pick_for_peer(1) {
+        first_blocks.push(block);
+    }
+    assert_eq!(first_blocks.len(), 8);
+    assert_matches(&picker);
+
+    for _ in 0..8 {
+        assert!(picker.pick_for_peer(2).is_some());
+    }
+    assert_matches(&picker);
+
+    for _ in 0..8 {
+        assert!(picker.pick_for_peer(3).is_some());
+    }
+    assert_matches(&picker);
+    assert_eq!(picker.in_flight_for(1), 8);
+    assert_eq!(picker.in_flight_for(2), 8);
+    assert_eq!(picker.in_flight_for(3), 8);
+    assert_eq!(picker.in_flight_count(), 24);
+
+    // take_block 增量扣减；重复 take 不重复扣减。
+    let block = first_blocks[0];
+    assert!(picker.take_block(1, &block));
+    assert_matches(&picker);
+    assert_eq!(picker.in_flight_for(1), 7);
+    assert_eq!(picker.in_flight_count(), 23);
+    assert!(!picker.take_block(1, &block));
+    assert_matches(&picker);
+
+    // cancel_peer 清空该 peer 全部请求并同步全局计数。
+    picker.cancel_peer(2);
+    assert_matches(&picker);
+    assert_eq!(picker.in_flight_for(2), 0);
+    assert_eq!(picker.in_flight_count(), 15);
+
+    // mark_piece_owned 清空该分片所有 owner。
+    picker.mark_piece_owned(block.piece);
+    assert_matches(&picker);
+
+    // discard_piece 同样同步计数。
+    let other = first_blocks[1];
+    picker.discard_piece(other.piece);
+    assert_matches(&picker);
+
+    // remove_peer 走 cancel 路径。
+    picker.remove_peer(3);
+    assert_matches(&picker);
+    assert_eq!(picker.in_flight_for(3), 0);
+}
+
+#[test]
+fn priority_map_oom_does_not_flip_skip_to_normal() {
+    // 先把分片 1 设为 Skip（模拟用户选择性下载）。
+    let mut picker = Picker::new(3 * 16, 16);
+    picker.set_piece_priorities(&[
+        FilePriority::Normal,
+        FilePriority::Skip,
+        FilePriority::High,
+    ]);
+    assert_eq!(picker.piece_priority(1), FilePriority::Skip);
+
+    // 超大 piece_count 触发 try_reserve_exact 失败，映射函数降级为空 Vec（OOM）。
+    let oom_map = piece_priority_map(u64::MAX, 1, &[], &[]);
+    assert!(oom_map.is_empty());
+
+    // 生产路径把该 map 直接交给 set_piece_priorities：fail-closed 下空映射不得
+    // 覆盖既有优先级，Skip 不得被静默翻成 Normal。
+    picker.set_piece_priorities(&oom_map);
+    assert_eq!(picker.piece_priority(0), FilePriority::Normal);
+    assert_eq!(picker.piece_priority(1), FilePriority::Skip);
+    assert_eq!(picker.piece_priority(2), FilePriority::High);
+
+    // 非空映射仍按既有语义覆盖（长度不足补 Normal）。
+    picker.set_piece_priorities(&[FilePriority::Low]);
+    assert_eq!(picker.piece_priority(0), FilePriority::Low);
+    assert_eq!(picker.piece_priority(1), FilePriority::Normal);
+    assert_eq!(picker.piece_priority(2), FilePriority::Normal);
+}
+

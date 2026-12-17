@@ -427,6 +427,44 @@ fn rejects_invalid_magnet_uris() {
 }
 
 #[test]
+fn magnet_duplicate_xt_uses_documented_policy() {
+    // BF-BMW-05：重复的可解析 btih xt 必须 fail-closed 拒绝整个 URI
+    // （InvalidField），不得静默 last-wins；dn 采用同一策略。
+    let hash_a = "0123456789abcdef0123456789abcdef01234567";
+    let hash_b = "fedcba9876543210fedcba9876543210fedcba98";
+
+    let duplicate_xt = format!("magnet:?xt=urn:btih:{hash_a}&xt=urn:btih:{hash_b}");
+    let err = MagnetLink::parse(&duplicate_xt).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MetainfoError::InvalidField { field: "magnet", .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 两个相同的 btih xt 同样属于重复参数，拒绝。
+    let identical_xt = format!("magnet:?xt=urn:btih:{hash_a}&xt=urn:btih:{hash_a}");
+    assert!(MagnetLink::parse(&identical_xt).is_err());
+
+    // 重复 dn 与 xt 策略统一：拒绝。
+    let duplicate_dn = format!("magnet:?xt=urn:btih:{hash_a}&dn=First&dn=Second");
+    assert!(matches!(
+        MagnetLink::parse(&duplicate_dn),
+        Err(MetainfoError::InvalidField { .. })
+    ));
+
+    // 策略固化：无重复时正常解析，tr 重复值仍按既有去重语义保留首值。
+    let ok_uri = format!(
+        "magnet:?xt=urn:btih:{hash_a}&dn=Only&tr=http%3A%2F%2Ft.example%2Fa&tr=http%3A%2F%2Ft.example%2Fa"
+    );
+    let magnet = MagnetLink::parse(&ok_uri).unwrap();
+    assert_eq!(magnet.info_hash.to_hex(), hash_a);
+    assert_eq!(magnet.display_name.as_deref(), Some("Only"));
+    assert_eq!(magnet.trackers, vec!["http://t.example/a".to_string()]);
+}
+
+#[test]
 fn keeps_original_raw_torrent_bytes() {
     let data = b"hello world";
     let info = dict(&[
@@ -866,4 +904,18 @@ proptest::proptest! {
     ) {
         let _ = TorrentMeta::from_bytes(&bytes);
     }
+}
+#[test]
+fn from_bytes_rejects_oversized_torrent() {
+    // BF-BMW-02：超过 10 MiB 硬上限 1 字节的输入必须在 bencode 解码前被拒绝，
+    // 返回 Err 且不得 panic（全零内容同样不得进入解码器）。
+    let oversized = vec![0u8; MAX_TORRENT_BYTES + 1];
+    let err = TorrentMeta::from_bytes(&oversized).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MetainfoError::InvalidField { field: "torrent", .. }
+        ),
+        "unexpected error: {err:?}"
+    );
 }

@@ -17,6 +17,13 @@ use std::fmt;
 
 use crate::bencode::BencodeError;
 
+/// `.torrent` 字节数硬上限（10 MiB）。
+///
+/// 该上限在 `TorrentMeta::from_bytes` 解析入口统一强制，覆盖本地文件读取、
+/// 持久化重载与远端下载等所有解析调用方；`session::client` 的文件读取与
+/// HTTP 抓取复用同一常量，避免两份上限拷贝漂移。
+pub const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
+
 /// BitTorrent v1 info hash（20 字节 SHA-1）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InfoHash(pub [u8; 20]);

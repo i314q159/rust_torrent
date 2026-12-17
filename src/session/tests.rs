@@ -1961,3 +1961,577 @@ async fn resume_torrent_restarts_failed_task_and_clears_error() {
 
     let _ = std::fs::remove_dir_all(&save_dir);
 }
+
+#[tokio::test]
+async fn idle_peer_receives_periodic_keepalive() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let info_hash = [0x11u8; 20];
+    let our_peer_id = [0x22u8; 20];
+    let remote_peer_id = [0x33u8; 20];
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut handshake_buf = [0u8; 68];
+        socket.read_exact(&mut handshake_buf).await.unwrap();
+        socket
+            .write_all(&Handshake::new(info_hash, remote_peer_id).encode())
+            .await
+            .unwrap();
+        // 统计客户端在空闲时主动发来的 keep-alive（4 字节长度前缀为 0）。
+        let mut keepalives = 0u32;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while keepalives < 2 && tokio::time::Instant::now() < deadline {
+            let mut len_buf = [0u8; 4];
+            if socket.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            if u32::from_be_bytes(len_buf) == 0 {
+                keepalives += 1;
+            }
+        }
+        keepalives
+    });
+
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let timing = peer::PeerTiming {
+        read_idle: Duration::from_secs(10),
+        write_timeout: Duration::from_secs(2),
+        keepalive_interval: Duration::from_millis(150),
+    };
+    let handle = peer::spawn_peer_with_timing(
+        21,
+        addr,
+        info_hash,
+        our_peer_id,
+        1,
+        events_tx,
+        timing,
+    );
+
+    let keepalives = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server should observe periodic keepalives")
+        .unwrap();
+    assert!(
+        keepalives >= 2,
+        "idle peer should receive periodic keepalives, got {keepalives}"
+    );
+
+    handle.task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await;
+}
+
+#[tokio::test]
+async fn peer_that_never_reads_but_sends_keepalive_is_reaped() {
+    let info_hash = [0x44u8; 20];
+    let our_peer_id = [0x55u8; 20];
+    let remote_peer_id = [0x66u8; 20];
+
+    // 64 字节内存管道：服务端握手后只写 keep-alive、从不读取，客户端的 Piece 写会在
+    // 缓冲填满后确定性阻塞，从而触发写超时（不依赖真实 TCP 回环的内核缓冲/自动调优）。
+    let (client_stream, mut server_stream) = tokio::io::duplex(64);
+
+    let server = tokio::spawn(async move {
+        let mut handshake_buf = [0u8; 68];
+        server_stream
+            .read_exact(&mut handshake_buf)
+            .await
+            .unwrap();
+        server_stream
+            .write_all(&Handshake::new(info_hash, remote_peer_id).encode())
+            .await
+            .unwrap();
+        // 对端只发 keep-alive 但从不读取：持续发送 keep-alive 维持客户端读空闲，
+        // 随后保持连接，直到客户端因写超时关闭连接。
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            ticker.tick().await;
+            if server_stream.write_all(&[0, 0, 0, 0]).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let timing = peer::PeerTiming {
+        read_idle: Duration::from_secs(10),
+        write_timeout: Duration::from_secs(1),
+        keepalive_interval: Duration::from_secs(60),
+    };
+    let handle = peer::spawn_peer_on_stream_for_test(
+        client_stream,
+        22,
+        info_hash,
+        our_peer_id,
+        1,
+        events_tx,
+        timing,
+    );
+    // 大于管道容量的 Piece 写：服务端不读，写在 64B 缓冲处阻塞直至写超时。
+    let big = vec![0xABu8; 4096];
+    handle
+        .cmd_tx
+        .send(peer::PeerCommand::Piece {
+            index: 0,
+            begin: 0,
+            data: big,
+        })
+        .await
+        .unwrap();
+
+    let mut disconnected_reason = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await {
+            Ok(Some(PeerEvent::Disconnected { reason, .. })) => {
+                disconnected_reason = Some(reason);
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    let reason = disconnected_reason
+        .expect("peer that never reads must be reaped via write timeout");
+    assert!(
+        reason.contains("write timed out") || reason.contains("write failed"),
+        "unexpected disconnect reason: {reason}"
+    );
+
+    handle.task.abort();
+    server.abort();
+}
+
+// ===================== BF-STORE-02 / BF-STORE-03 持久化容错 =====================
+
+#[tokio::test]
+async fn open_with_corrupt_config_falls_back_and_still_loads_torrents() {
+    let data_dir = temp_dir("corrupt_config_data");
+    let save_dir = temp_dir("corrupt_config_save");
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+
+    // 损坏/类型不匹配的 config.toml：TOML 语法错误。
+    std::fs::write(persistence.config_path(), "listen_port = = = not valid toml [[[").unwrap();
+
+    // 同时准备一个合法 torrent + resume，验证坏 config 不影响任务库恢复。
+    let meta = sample_meta();
+    persistence.save_torrent(&meta).unwrap();
+    persistence
+        .save_resume(&store::ResumeData {
+            version: store::RESUME_VERSION,
+            info_hash: meta.info_hash.to_hex(),
+            save_path: save_dir.clone(),
+            owned_bitfield: store::pack_bitfield(&[false]),
+            files: Vec::new(),
+            file_priorities: Vec::new(),
+        })
+        .unwrap();
+
+    // BF-STORE-02：open 不再因坏 config 整体失败。
+    let session = Session::open(&data_dir).expect("corrupt config must not fail open");
+
+    let errors = session.load_errors();
+    assert!(
+        errors.iter().any(|e| e.contains("config.toml is corrupt")),
+        "expected corrupt-config load_error, got {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("backed up")),
+        "expected backup path in load_error, got {errors:?}"
+    );
+
+    // 坏文件已备份为 config.toml.corrupt-<ts>。
+    let mut backup_found = false;
+    for entry in std::fs::read_dir(&data_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("config.toml.corrupt-") {
+            backup_found = true;
+        }
+    }
+    assert!(backup_found, "corrupt config must be backed up");
+
+    // 回退默认配置并写回合法 config.toml，仍使用原 data_dir 的 Persistence。
+    let reloaded_config = persistence.load_config().unwrap();
+    assert!(reloaded_config.is_some(), "default config must be written");
+
+    // torrent/resume 仍被加载。
+    assert_eq!(session.snapshot().torrents.len(), 1);
+    assert_eq!(session.snapshot().torrents[0].name, "a.bin");
+
+    drop(session);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn corrupt_owned_bitfield_is_reported_not_silently_reset() {
+    let data_dir = temp_dir("corrupt_bitfield_data");
+    let save_dir = temp_dir("corrupt_bitfield_save");
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let meta = sample_meta();
+    persistence.save_torrent(&meta).unwrap();
+    // 1 个分片只需要 1 字节（2 个 hex 字符），这里给 2 字节 → 长度不匹配。
+    persistence
+        .save_resume(&store::ResumeData {
+            version: store::RESUME_VERSION,
+            info_hash: meta.info_hash.to_hex(),
+            save_path: save_dir.clone(),
+            owned_bitfield: "0000".to_owned(),
+            files: Vec::new(),
+            file_priorities: Vec::new(),
+        })
+        .unwrap();
+
+    let session = Session::open(&data_dir).expect("open should tolerate corrupt bitfield");
+    let errors = session.load_errors();
+    assert!(
+        errors.iter().any(|e| e.contains("corrupt owned bitfield")),
+        "expected corrupt-bitfield load_error, got {errors:?}"
+    );
+
+    // 坏 resume 已备份。
+    let mut backup_found = false;
+    for entry in std::fs::read_dir(data_dir.join("torrents")).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".resume.json.corrupt-") {
+            backup_found = true;
+        }
+    }
+    assert!(backup_found, "corrupt resume must be backed up");
+
+    // 仍按 save_path/优先级加载该 torrent（不整体跳过）。
+    assert_eq!(session.snapshot().torrents.len(), 1);
+    assert_eq!(session.snapshot().torrents[0].name, "a.bin");
+
+    drop(session);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn load_resume_owned_corrupt_bitfield_records_and_backs_up() {
+    let data_dir = temp_dir("runtime_corrupt_bitfield");
+    let session = Session::open(&data_dir).unwrap();
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let meta = sample_meta();
+    persistence.save_torrent(&meta).unwrap();
+    std::fs::write(
+        persistence.resume_path(&meta.info_hash),
+        serde_json::json!({
+            "version": store::RESUME_VERSION,
+            "info_hash": meta.info_hash.to_hex(),
+            "save_path": std::env::temp_dir(),
+            "owned_bitfield": "zz",
+            "files": [],
+            "file_priorities": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 运行期加载：损坏位图返回全 false，但必须记录错误并备份，而非静默重置。
+    let bits = session
+        .inner
+        .load_resume_owned(&meta, meta.pieces.len());
+    assert_eq!(bits, vec![false; meta.pieces.len()]);
+    let errors = session.load_errors();
+    assert!(
+        errors.iter().any(|e| e.contains("corrupt owned bitfield")),
+        "expected runtime load_error, got {errors:?}"
+    );
+    let mut backup_found = false;
+    for entry in std::fs::read_dir(data_dir.join("torrents")).unwrap().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .contains(".resume.json.corrupt-")
+        {
+            backup_found = true;
+        }
+    }
+    assert!(backup_found);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+// ===================== BF-SC-01 resume/remove/pause 竞态 =====================
+
+#[tokio::test]
+async fn resume_after_remove_does_not_create_ghost_status() {
+    let save_dir = temp_dir("resume_after_remove");
+    let session = Session::new(SessionConfig::default());
+    let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+    session.pause_torrent(id).unwrap();
+    assert!(session.status(id).is_some());
+
+    session.remove_torrent(id, false).unwrap();
+    assert!(session.status(id).is_none());
+    assert!(!session.inner.entries.lock().unwrap().contains_key(&id));
+
+    // remove 之后再 resume：必须返回 UnknownTorrent，且不得重新插入 status（幽灵状态）。
+    assert!(matches!(
+        session.resume_torrent(id),
+        Err(SessionError::UnknownTorrent(_))
+    ));
+    assert!(session.status(id).is_none());
+    assert!(!session.inner.statuses.lock().unwrap().contains_key(&id));
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn remove_cleans_ghost_status_when_entry_missing() {
+    let session = Session::new(SessionConfig::default());
+    let id = TorrentId(777);
+    // 构造 entry 已缺失但 status 残留的幽灵状态（旧竞态产物）。
+    session.inner.statuses.lock().unwrap().insert(
+        id,
+        TorrentStatus {
+            id,
+            state: TorrentState::Paused,
+            name: "ghost".to_owned(),
+            total_length: 0,
+            downloaded: 0,
+            uploaded: 0,
+            total_pieces: 0,
+            completed_pieces: 0,
+            connected_peers: 0,
+            error: None,
+            download_rate: 0,
+            upload_rate: 0,
+            connected_seeds: 0,
+            selected_length: 0,
+            selected_downloaded: 0,
+            save_path: std::path::PathBuf::new(),
+            info_hash_v2: None,
+        },
+    );
+    assert!(session.inner.statuses.lock().unwrap().contains_key(&id));
+
+    // BF-SC-01：entry 缺失时 remove 仍清理残留 status，返回 Ok 而非 UnknownTorrent。
+    session.remove_torrent(id, false).unwrap();
+    assert!(!session.inner.statuses.lock().unwrap().contains_key(&id));
+    assert!(session.status(id).is_none());
+
+    // 彻底不存在的 id 仍返回 UnknownTorrent。
+    assert!(matches!(
+        session.remove_torrent(TorrentId(888), false),
+        Err(SessionError::UnknownTorrent(_))
+    ));
+}
+
+#[tokio::test]
+async fn resume_racing_remove_leaves_no_status() {
+    use std::sync::Arc;
+    for round in 0..8u32 {
+        let save_dir = temp_dir(&format!("resume_race_remove_{round}"));
+        let session = Arc::new(Session::new(SessionConfig::default()));
+        let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+        session.pause_torrent(id).unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let s1 = Arc::clone(&session);
+        let b1 = Arc::clone(&barrier);
+        let resume_task = tokio::spawn(async move {
+            b1.wait().await;
+            for _ in 0..120 {
+                let _ = s1.resume_torrent(id);
+                tokio::task::yield_now().await;
+            }
+        });
+        let s2 = Arc::clone(&session);
+        let b2 = Arc::clone(&barrier);
+        let remove_task = tokio::spawn(async move {
+            b2.wait().await;
+            tokio::task::yield_now().await;
+            let _ = s2.remove_torrent(id, false);
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let _ = resume_task.await;
+            let _ = remove_task.await;
+        })
+        .await
+        .expect("resume/remove race must finish without deadlock");
+
+        // 稳态不变量：entry 与 status 同时存在或同时缺失，绝不允许幽灵 status。
+        let has_entry = session.inner.entries.lock().unwrap().contains_key(&id);
+        let has_status = session.inner.statuses.lock().unwrap().contains_key(&id);
+        assert_eq!(has_entry, has_status, "round {round}: entry/status mismatch");
+        if !has_entry {
+            assert!(session.status(id).is_none());
+            assert!(matches!(
+                session.remove_torrent(id, false),
+                Err(SessionError::UnknownTorrent(_))
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+}
+
+#[tokio::test]
+async fn resume_racing_pause_does_not_revive_task() {
+    use std::sync::Arc;
+    for round in 0..8u32 {
+        let save_dir = temp_dir(&format!("resume_race_pause_{round}"));
+        let session = Arc::new(Session::new(SessionConfig::default()));
+        let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+        session.pause_torrent(id).unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let s1 = Arc::clone(&session);
+        let b1 = Arc::clone(&barrier);
+        let resume_task = tokio::spawn(async move {
+            b1.wait().await;
+            for _ in 0..120 {
+                let _ = s1.resume_torrent(id);
+                tokio::task::yield_now().await;
+            }
+        });
+        let s2 = Arc::clone(&session);
+        let b2 = Arc::clone(&barrier);
+        let pause_task = tokio::spawn(async move {
+            b2.wait().await;
+            for _ in 0..60 {
+                let _ = s2.pause_torrent(id);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let _ = resume_task.await;
+            let _ = pause_task.await;
+        })
+        .await
+        .expect("resume/pause race must finish without deadlock");
+
+        // 最终为 Paused 时，tasks 中不得残留该 id 的句柄（暂停不得被竞态复活）。
+        if let Some(status) = session.status(id) {
+            if status.state == TorrentState::Paused {
+                assert!(
+                    !session.inner.tasks.lock().unwrap().contains_key(&id),
+                    "round {round}: paused torrent has a live task handle"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+}
+
+// ===================== BF-SC-02 spawn 代际/句柄原子化 =====================
+
+#[tokio::test]
+async fn concurrent_spawn_task_generation_matches_handle() {
+    use std::sync::Arc;
+    let save_dir = temp_dir("spawn_generation");
+    let session = Arc::new(Session::new(SessionConfig::default()));
+    let id = session.add_torrent(sample_meta(), save_dir.clone()).unwrap();
+    session.pause_torrent(id).unwrap();
+    // 清空初始代际/句柄，从干净状态开始并发 spawn。
+    session.inner.generations.lock().unwrap().remove(&id);
+    session.inner.tasks.lock().unwrap().remove(&id);
+
+    let threads = 6usize;
+    let barrier = Arc::new(tokio::sync::Barrier::new(threads));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let s = Arc::clone(&session);
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            for _ in 0..20 {
+                s.spawn_task(id);
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    })
+    .await
+    .expect("concurrent spawn must finish");
+
+    // 稳态：恰好一个句柄、一个当前代际；旧句柄已被 abort 替换。
+    let generation = *session
+        .inner
+        .generations
+        .lock()
+        .unwrap()
+        .get(&id)
+        .expect("generation must exist");
+    assert!(generation >= 1);
+    let tasks = session.inner.tasks.lock().unwrap();
+    assert_eq!(tasks.len(), 1, "exactly one handle must remain");
+    assert!(tasks.contains_key(&id));
+    drop(tasks);
+
+    // 暂停能干净中止唯一残留句柄。
+    session.pause_torrent(id).unwrap();
+    assert!(!session.inner.tasks.lock().unwrap().contains_key(&id));
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+// ===================== BF-SC-10 失败清理 =====================
+
+#[tokio::test]
+async fn failed_persist_cleans_created_files() {
+    let data_dir = temp_dir("failed_persist_data");
+    let save_dir = temp_dir("failed_persist_save");
+    let session = Session::open(&data_dir).unwrap();
+    let meta = sample_meta();
+
+    // 用一个目录占用 <hash>.torrent 目标路径，使 save_torrent 的 rename 必然失败。
+    let persistence = store::Persistence::new(&data_dir).unwrap();
+    let blocked_torrent_path = persistence.torrent_path(&meta.info_hash);
+    std::fs::create_dir_all(&blocked_torrent_path).unwrap();
+
+    let data_file = save_dir.join("a.bin");
+    let result = session.add_torrent_with_options(
+        meta,
+        AddTorrentOptions::new(save_dir.clone()),
+    );
+    assert!(result.is_err(), "persist failure must propagate");
+    assert!(
+        !data_file.exists(),
+        "created data file must be cleaned after persist failure"
+    );
+
+    // 失败的 write_atomic 不得残留 .tmp。
+    let torrents_dir = data_dir.join("torrents");
+    let leftovers: Vec<String> = std::fs::read_dir(&torrents_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[tokio::test]
+async fn remove_during_metadata_storage_cleans_files() {
+    let save_dir = temp_dir("metadata_cleanup_save");
+    let session = Session::new(SessionConfig::default());
+    let meta = sample_meta();
+    let storage = std::sync::Arc::new(
+        crate::storage::TorrentStorage::open_selected(&meta, &save_dir, &[true]).unwrap(),
+    );
+    let data_file = storage.file_paths()[0].clone();
+    assert!(data_file.exists(), "open_selected creates the data file");
+
+    // 模拟磁力任务已占代际、但条目已被 remove：代际存在而 entry 缺失。
+    let id = TorrentId(4242);
+    session.inner.generations.lock().unwrap().insert(id, 7);
+
+    let result = session.inner.set_metadata(id, 7, meta, storage);
+    assert!(result.is_err(), "missing entry must be reported");
+    assert!(
+        !data_file.exists(),
+        "orphan metadata storage must be deleted on remove-during-metadata"
+    );
+    let _ = std::fs::remove_dir_all(&save_dir);
+}

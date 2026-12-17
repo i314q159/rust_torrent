@@ -52,18 +52,20 @@ mod unit_tests {
         for index in 1..=10u8 {
             let mut id = [0u8; 20];
             id[1] = index;
-            table.insert(Node {
-                id: NodeId(id),
-                addr: format!("127.0.0.1:{}", 1000 + u16::from(index)).parse().unwrap(),
-            });
+            table.insert(Node::new(
+                NodeId(id),
+                format!("127.0.0.1:{}", 1000 + u16::from(index))
+                    .parse()
+                    .unwrap(),
+            ));
         }
         assert_eq!(table.len(), 10);
         let mut updated_id = [0u8; 20];
         updated_id[1] = 5;
-        table.insert(Node {
-            id: NodeId(updated_id),
-            addr: "127.0.0.1:9999".parse().unwrap(),
-        });
+        table.insert(Node::new(
+            NodeId(updated_id),
+            "127.0.0.1:9999".parse().unwrap(),
+        ));
         assert_eq!(table.len(), 10);
         let mut target_bytes = [0u8; 20];
         target_bytes[1] = 5;
@@ -80,16 +82,15 @@ mod unit_tests {
             let mut id = [0u8; 20];
             id[0] = 0x80;
             id[1] = index;
-            table.insert(Node {
-                id: NodeId(id),
-                addr: format!("127.0.0.1:{}", 2000 + u16::from(index)).parse().unwrap(),
-            });
+            table.insert(Node::new(
+                NodeId(id),
+                format!("127.0.0.1:{}", 2000 + u16::from(index))
+                    .parse()
+                    .unwrap(),
+            ));
         }
         assert_eq!(table.len(), 8);
-        table.insert(Node {
-            id: local,
-            addr: "127.0.0.1:1".parse().unwrap(),
-        });
+        table.insert(Node::new(local, "127.0.0.1:1".parse().unwrap()));
         assert_eq!(table.len(), 8);
     }
 
@@ -102,8 +103,8 @@ mod unit_tests {
         let node_id = NodeId(id_bytes);
         let known: SocketAddr = "127.0.0.1:4000".parse().unwrap();
         let spoofed: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        table.insert(Node { id: node_id, addr: known });
-        table.insert_if_absent(Node { id: node_id, addr: spoofed });
+        table.insert(Node::new(node_id, known));
+        table.insert_if_absent(Node::new(node_id, spoofed));
         assert_eq!(table.len(), 1);
         let closest = table.closest(&node_id, 1);
         assert_eq!(closest[0].id, node_id);
@@ -112,7 +113,7 @@ mod unit_tests {
         let mut other_bytes = [0u8; 20];
         other_bytes[1] = 8;
         let other_id = NodeId(other_bytes);
-        table.insert_if_absent(Node { id: other_id, addr: spoofed });
+        table.insert_if_absent(Node::new(other_id, spoofed));
         assert_eq!(table.len(), 2);
         let closest = table.closest(&other_id, 1);
         assert_eq!(closest[0].id, other_id);
@@ -165,10 +166,7 @@ mod unit_tests {
     #[test]
     fn krpc_responses_and_errors_roundtrip() {
         let id = NodeId([0x44; 20]);
-        let node = Node {
-            id: NodeId([0x55; 20]),
-            addr: "127.0.0.1:6881".parse().unwrap(),
-        };
+        let node = Node::new(NodeId([0x55; 20]), "127.0.0.1:6881".parse().unwrap());
         let response = KrpcMessage::Response {
             transaction: b"t1".to_vec(),
             data: ResponseData {
@@ -248,13 +246,13 @@ mod unit_tests {
                 if data.nodes.is_empty() && data.values.is_empty() && data.token.is_none()
         ));
 
-        // 仅含 IPv6 节点时 nodes 字段不写入，且解码回空列表
+        // BF-DHT-04：仅含 IPv6 节点时写入 nodes6（BEP 32），可完整往返，不再静默丢弃。
         let ipv6_data = ResponseData {
             id: NodeId([0x44; 20]),
-            nodes: vec![Node {
-                id: NodeId([0x55; 20]),
-                addr: "[::1]:6881".parse().unwrap(),
-            }],
+            nodes: vec![Node::new(
+                NodeId([0x55; 20]),
+                "[::1]:6881".parse().unwrap(),
+            )],
             values: Vec::new(),
             token: None,
         };
@@ -268,17 +266,144 @@ mod unit_tests {
             .as_dict()
             .unwrap();
         assert!(!r.contains_key(b"nodes".as_slice()));
+        assert!(r.contains_key(b"nodes6".as_slice()));
+        let decoded = decode(&encoded).unwrap();
         assert_eq!(
-            decode(&encoded).unwrap(),
+            decoded,
             KrpcMessage::Response {
                 transaction: b"v6".to_vec(),
                 data: ResponseData {
                     id: NodeId([0x44; 20]),
-                    nodes: Vec::new(),
+                    nodes: vec![Node::new(
+                        NodeId([0x55; 20]),
+                        "[::1]:6881".parse().unwrap(),
+                    )],
                     values: Vec::new(),
                     token: None,
                 },
             }
         );
+    }
+
+    #[test]
+    fn krpc_response_skips_one_malformed_value_entry() {
+        use crate::bencode::{Value, encode};
+        use std::collections::BTreeMap;
+
+        let mut r = BTreeMap::new();
+        r.insert(b"id".to_vec(), Value::Bytes(vec![1u8; 20]));
+        let mut values = Vec::new();
+        // 合法 v4 条目。
+        values.push(Value::Bytes(vec![127, 0, 0, 1, 0x1A, 0xE1]));
+        // 坏条目：长度错误，跳过。
+        values.push(Value::Bytes(vec![0u8; 5]));
+        // 坏条目：类型错误，跳过。
+        values.push(Value::Int(7));
+        // 合法 v4 条目。
+        values.push(Value::Bytes(vec![10, 0, 0, 2, 0x00, 0x50]));
+        r.insert(b"values".to_vec(), Value::List(values));
+
+        let mut root = BTreeMap::new();
+        root.insert(b"t".to_vec(), Value::Bytes(b"t1".to_vec()));
+        root.insert(b"y".to_vec(), Value::Bytes(b"r".to_vec()));
+        root.insert(b"r".to_vec(), Value::Dict(r));
+        let message = decode(&encode(&Value::Dict(root))).unwrap();
+        let KrpcMessage::Response { data, .. } = message else {
+            panic!("expected response");
+        };
+        assert_eq!(data.values.len(), 2);
+        assert_eq!(data.values[0], "127.0.0.1:6881".parse::<SocketAddr>().unwrap());
+        assert_eq!(data.values[1], "10.0.0.2:80".parse::<SocketAddr>().unwrap());
+
+        // values 字段本身类型错误仍整体报错（仅条目级坏数据被跳过）。
+        let mut r = BTreeMap::new();
+        r.insert(b"id".to_vec(), Value::Bytes(vec![1u8; 20]));
+        r.insert(b"values".to_vec(), Value::Bytes(b"not-a-list".to_vec()));
+        let mut root = BTreeMap::new();
+        root.insert(b"t".to_vec(), Value::Bytes(b"t2".to_vec()));
+        root.insert(b"y".to_vec(), Value::Bytes(b"r".to_vec()));
+        root.insert(b"r".to_vec(), Value::Dict(r));
+        assert!(matches!(
+            decode(&encode(&Value::Dict(root))),
+            Err(KrpcError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn krpc_ipv6_nodes_behavior_is_explicit() {
+        use crate::bencode::{Value, decode as bencode_decode, encode};
+        use std::collections::BTreeMap;
+
+        // 编码侧：v4/v6 节点与 peer 分别进入 nodes/nodes6、values/values6 并可往返。
+        let data = ResponseData {
+            id: NodeId([0x44; 20]),
+            nodes: vec![
+                Node::new(NodeId([0x55; 20]), "127.0.0.1:6881".parse().unwrap()),
+                Node::new(NodeId([0x66; 20]), "[::1]:6882".parse().unwrap()),
+            ],
+            values: vec![
+                "127.0.0.1:6881".parse().unwrap(),
+                "[::1]:6883".parse().unwrap(),
+            ],
+            token: None,
+        };
+        let encoded = encode_response(b"v6", &data);
+        let raw = bencode_decode(&encoded).unwrap();
+        let r = raw
+            .as_dict()
+            .unwrap()
+            .get(b"r".as_slice())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(r.contains_key(b"nodes".as_slice()));
+        assert!(r.contains_key(b"nodes6".as_slice()));
+        assert!(r.contains_key(b"values".as_slice()));
+        assert!(r.contains_key(b"values6".as_slice()));
+
+        let decoded = decode(&encoded).unwrap();
+        let KrpcMessage::Response { data, .. } = decoded else {
+            panic!("expected response");
+        };
+        assert_eq!(data.nodes.len(), 2);
+        assert!(
+            data.nodes
+                .iter()
+                .any(|node| node.addr == "127.0.0.1:6881".parse::<SocketAddr>().unwrap())
+        );
+        assert!(
+            data.nodes
+                .iter()
+                .any(|node| node.addr == "[::1]:6882".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(data.values.len(), 2);
+        assert!(
+            data.values
+                .contains(&"[::1]:6883".parse::<SocketAddr>().unwrap())
+        );
+
+        // 解码侧：原始 nodes6 字节串（38 字节/条）可直接解析。
+        let mut nodes6 = Vec::new();
+        nodes6.extend_from_slice(&[0x77; 20]);
+        nodes6.extend_from_slice(&[0u8; 15]);
+        nodes6.push(1); // ::1
+        nodes6.extend_from_slice(&6884u16.to_be_bytes());
+        let mut r = BTreeMap::new();
+        r.insert(b"id".to_vec(), Value::Bytes(vec![1u8; 20]));
+        r.insert(b"nodes6".to_vec(), Value::Bytes(nodes6));
+        let mut root = BTreeMap::new();
+        root.insert(b"t".to_vec(), Value::Bytes(b"n6".to_vec()));
+        root.insert(b"y".to_vec(), Value::Bytes(b"r".to_vec()));
+        root.insert(b"r".to_vec(), Value::Dict(r));
+        let message = decode(&encode(&Value::Dict(root))).unwrap();
+        let KrpcMessage::Response { data, .. } = message else {
+            panic!("expected response");
+        };
+        assert_eq!(data.nodes.len(), 1);
+        assert_eq!(
+            data.nodes[0].addr,
+            "[::1]:6884".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(data.nodes[0].id, NodeId([0x77; 20]));
     }
 }

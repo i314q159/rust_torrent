@@ -3,14 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use super::{InfoHash, InfoHashV2, MetainfoError, validate_path_component};
+use super::{
+    InfoHash, InfoHashV2, MAX_TORRENT_BYTES, MetainfoError, validate_path_component,
+};
 use crate::bencode::{Value, decode, raw_dict_value};
 
 /// 分片长度上限（32 MiB）。
 const MAX_PIECE_LENGTH: u32 = 32 * 1024 * 1024;
-
-/// `.torrent` 文件硬上限（10 MiB，Global Constraints）。
-const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
 
 /// BEP 52：v2 Merkle 树叶子块大小固定为 16 KiB（2^14）。
 /// 来源：BEP 52「pieces root ... constructed from 16KiB blocks of the file」
@@ -46,6 +45,9 @@ pub struct TorrentMeta {
     /// v1 info hash（info 字典原始字节的 SHA-1）。v2-only 时仍计算，便于统一标识。
     pub info_hash: InfoHash,
     pub name: String,
+    /// 单文件种子（info 含 `length`）为 `true`；多文件 `files` 布局为 `false`。
+    /// 由解析入口按 info 实际字段置位，供存储层决定是否拼接 `name` 目录。
+    pub single_file: bool,
     pub piece_length: u32,
     /// v1 分片哈希（每片 20 字节 SHA-1）；v2-only 为空。
     pub pieces: Vec<[u8; 20]>,
@@ -70,8 +72,17 @@ pub struct TorrentMeta {
 impl TorrentMeta {
     /// 解析 `.torrent` 字节；支持 BitTorrent v1、v2-only 与 hybrid（BEP 52）。
     pub fn from_bytes(data: &[u8]) -> Result<Self, MetainfoError> {
+        // 入口先做长度硬上限校验：超大输入不得进入 bencode 解码，避免广度无界
+        // 解码造成内存放大。本地文件、持久化重载与远端下载共用此上限
+        // （见 `metainfo::MAX_TORRENT_BYTES`）。
         if data.len() > MAX_TORRENT_BYTES {
-            return Err(invalid("torrent", "file exceeds the 10 MiB size limit"));
+            return Err(invalid(
+                "torrent",
+                format!(
+                    "torrent size {} exceeds maximum of {MAX_TORRENT_BYTES} bytes",
+                    data.len()
+                ),
+            ));
         }
         let root = decode(data)?;
         let root_dict = root
@@ -123,9 +134,24 @@ impl TorrentMeta {
             (piece_length, pieces, files, total_length, BTreeMap::new())
         };
 
+        // single_file 由 info 实际使用的字段决定（BF-PS-03）：
+        // - v1：`length` 单文件布局为 true，`files` 多文件布局为 false；
+        // - hybrid：同样由 v1 布局字段（`length` / `files`）决定；
+        // - v2-only：无 v1 布局字段，仅当 file tree 只有一个真实文件且其单分量
+        //   路径等于 name 时视为单文件布局（BEP 52 单文件种子形态）。
+        let single_file = if meta_version == 2
+            && !info_dict.contains_key(b"length".as_slice())
+            && !info_dict.contains_key(b"files".as_slice())
+        {
+            files.len() == 1 && files[0].path.len() == 1 && files[0].path[0] == name
+        } else {
+            info_dict.contains_key(b"length".as_slice())
+        };
+
         Ok(TorrentMeta {
             info_hash,
             name: name.to_owned(),
+            single_file,
             piece_length,
             pieces,
             files,
