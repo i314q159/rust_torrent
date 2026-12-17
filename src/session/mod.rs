@@ -61,6 +61,8 @@ use self::dht_service::{DhtHooks, DhtService, DhtServiceConfig, DhtTorrentNeed};
 use self::inbound::{InboundPeer, INBOUND_CHANNEL_CAPACITY, bind_listener, spawn_tcp_listener};
 #[allow(unused_imports)] // M5 集成波接线后移除 allow
 use self::ipfilter::IpFilter;
+/// M6 类别/标签与自动管理规则数据模型（meta 模块在会话层接入）。
+pub use self::meta::{AutoRule, RuleContext};
 /// remove 时 abort 主任务后等待其结束的最长时间（BF-SC-04）。
 const REMOVE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 删盘阶段等待 detached blocking 写收尾并反复重试删除的最长时间（BF-SC-04）。
@@ -202,7 +204,7 @@ impl Default for SessionConfig {
     }
 }
 
-/// 添加任务时的选项：保存目录、文件优先级（空表示全 Normal）与是否暂停启动。
+/// 添加任务时的选项：保存目录、文件优先级（空表示全 Normal）、是否暂停启动与元数据。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddTorrentOptions {
     pub save_path: PathBuf,
@@ -210,6 +212,10 @@ pub struct AddTorrentOptions {
     pub start_paused: bool,
     /// 是否以 super seeding（BEP 16）模式启动（默认 false；Task 10 接入行为）。
     pub super_seeding: bool,
+    /// 任务类别（`None` 表示未分类；纯空白视为清除，首尾空白会被裁剪）。
+    pub category: Option<String>,
+    /// 任务标签（加入时校验、排序去重）。
+    pub tags: Vec<String>,
 }
 
 impl AddTorrentOptions {
@@ -219,6 +225,8 @@ impl AddTorrentOptions {
             file_priorities: Vec::new(),
             start_paused: false,
             super_seeding: false,
+            category: None,
+            tags: Vec::new(),
         }
     }
 }
@@ -259,6 +267,10 @@ pub struct TorrentStatus {
     pub save_path: PathBuf,
     /// BitTorrent v2（BEP 52）info hash 的 hex 表示；v1 任务为 `None`（Task 9 填充）。
     pub info_hash_v2: Option<String>,
+    /// 任务类别（`None` 表示未分类）。
+    pub category: Option<String>,
+    /// 任务标签（升序去重）。
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -270,6 +282,12 @@ pub struct SessionSnapshot {
     pub dht_status: Option<String>,
     /// 端口映射结果（NAT-PMP/UPnP；Task 13 填充）。
     pub port_mappings: Vec<portmap::MappingResult>,
+    /// 全局类别列表（升序去重）。
+    pub categories: Vec<String>,
+    /// 所有任务标签的并集（升序去重）。
+    pub tags: Vec<String>,
+    /// 自动管理规则（按 id 升序）。
+    pub auto_rules: Vec<AutoRule>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -313,6 +331,8 @@ struct TorrentEntry {
     magnet: Option<MagnetLink>,
     save_path: PathBuf,
     priorities: Vec<FilePriority>,
+    category: Option<String>,
+    tags: Vec<String>,
     details: Arc<Mutex<TorrentDetails>>,
 }
 
@@ -323,10 +343,15 @@ impl TorrentEntry {
                 meta: meta.clone(),
                 storage: Arc::clone(storage),
                 priorities: self.priorities.clone(),
+                save_path: self.save_path.clone(),
+                category: self.category.clone(),
+                tags: self.tags.clone(),
             }),
             _ => self.magnet.as_ref().map(|magnet| PersistTarget::Magnet {
                 magnet: magnet.clone(),
                 save_path: self.save_path.clone(),
+                category: self.category.clone(),
+                tags: self.tags.clone(),
             }),
         }
     }
@@ -338,10 +363,15 @@ enum PersistTarget {
         meta: TorrentMeta,
         storage: Arc<TorrentStorage>,
         priorities: Vec<FilePriority>,
+        save_path: PathBuf,
+        category: Option<String>,
+        tags: Vec<String>,
     },
     Magnet {
         magnet: MagnetLink,
         save_path: PathBuf,
+        category: Option<String>,
+        tags: Vec<String>,
     },
 }
 
@@ -426,6 +456,10 @@ struct SessionInner {
     dht_epoch: AtomicU64,
     /// DHT 状态描述（启动失败/引导失败原因；`None` 表示已启用且无异常）。
     dht_status: Mutex<Option<String>>,
+    /// 全局类别列表（校验后的升序去重列表）。
+    categories: Mutex<Vec<String>>,
+    /// 自动管理规则（按 id 升序）。
+    auto_rules: Mutex<Vec<AutoRule>>,
 }
 
 /// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
@@ -496,6 +530,15 @@ impl SessionInner {
             let Ok(mut statuses) = self.statuses.lock() else {
                 return;
             };
+            // 类别/标签由元数据变更命令维护，任务状态发布不得覆盖已有元数据。
+            let mut status = status;
+            if let Some((category, tags)) = statuses
+                .get(&status.id)
+                .map(|existing| (existing.category.clone(), existing.tags.clone()))
+            {
+                status.category = category;
+                status.tags = tags;
+            }
             let events = transition_events(statuses.get(&status.id), &status);
             statuses.insert(status.id, status);
             events
@@ -830,22 +873,46 @@ impl SessionInner {
                 meta,
                 storage,
                 priorities,
+                save_path,
+                category,
+                tags,
             } => {
                 let piece_count = storage.piece_count() as usize;
                 let owned = self.load_resume_owned(meta, piece_count);
-                self.save_progress(meta, storage, &owned, priorities, paused)
+                self.save_progress(
+                    meta,
+                    storage,
+                    &owned,
+                    priorities,
+                    paused,
+                    save_path,
+                    category.as_deref(),
+                    tags,
+                )
             }
-            PersistTarget::Magnet { magnet, save_path } => {
+            PersistTarget::Magnet {
+                magnet,
+                save_path,
+                category,
+                tags,
+            } => {
                 if let Some(persistence) = &self.persistence {
-                    persistence.save_magnet_state(magnet, save_path, paused)?;
+                    persistence.save_magnet_state_with_meta(
+                        magnet,
+                        save_path,
+                        paused,
+                        category.as_deref(),
+                        tags,
+                    )?;
                 }
                 Ok(())
             }
         }
     }
 
-    /// 保存当前已校验分片位图、文件元数据、文件优先级与暂停标志到 resume 文件；
-    /// 无持久化目录时为空操作。
+    /// 保存当前已校验分片位图、文件元数据、文件优先级、暂停标志与类别/标签到
+    /// resume 文件；无持久化目录时为空操作。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn save_progress(
         &self,
         meta: &TorrentMeta,
@@ -853,6 +920,9 @@ impl SessionInner {
         owned: &[bool],
         priorities: &[FilePriority],
         paused: bool,
+        save_path: &Path,
+        category: Option<&str>,
+        tags: &[String],
     ) -> Result<(), StoreError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -861,7 +931,7 @@ impl SessionInner {
         let resume = ResumeData {
             version: RESUME_VERSION,
             info_hash: meta.info_hash.to_hex(),
-            save_path: storage.save_path().to_path_buf(),
+            save_path: save_path.to_path_buf(),
             owned_bitfield: pack_bitfield(owned),
             files: files
                 .into_iter()
@@ -876,8 +946,169 @@ impl SessionInner {
                 .map(|priority| priority.as_u8())
                 .collect(),
             paused,
+            category: category.map(str::to_owned),
+            tags: tags.to_vec(),
         };
         persistence.save_resume(&resume)
+    }
+
+    /// 读取条目保存的类别/标签/保存路径（条目缺失或锁失败时退回给定路径）。
+    fn entry_metadata_snapshot(
+        &self,
+        id: TorrentId,
+        fallback_save_path: &Path,
+    ) -> (PathBuf, Option<String>, Vec<String>) {
+        match self.entries.lock() {
+            Ok(entries) => match entries.get(&id) {
+                Some(entry) => (
+                    entry.save_path.clone(),
+                    entry.category.clone(),
+                    entry.tags.clone(),
+                ),
+                None => (fallback_save_path.to_path_buf(), None, Vec::new()),
+            },
+            Err(_) => (fallback_save_path.to_path_buf(), None, Vec::new()),
+        }
+    }
+
+    fn categories_snapshot(&self) -> Vec<String> {
+        self.categories
+            .lock()
+            .map(|categories| categories.clone())
+            .unwrap_or_default()
+    }
+
+    fn auto_rules_snapshot(&self) -> Vec<AutoRule> {
+        self.auto_rules
+            .lock()
+            .map(|rules| rules.clone())
+            .unwrap_or_default()
+    }
+
+    /// 按当前规则集与匹配上下文改写添加选项：命中第一条启用且匹配的规则（id 升序）。
+    /// 规则只覆盖其设置了 `Some` 的字段；`add_tags` 与现有标签合并后规范化。
+    fn apply_rules_to_options(
+        &self,
+        options: &mut AddTorrentOptions,
+        tracker: Option<&str>,
+        name: &str,
+    ) -> Result<(), SessionError> {
+        let rules = self.auto_rules_snapshot();
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let ctx = RuleContext::new(tracker, &options.save_path, name);
+        let Some(rule) = meta::first_matching_rule(&rules, &ctx) else {
+            return Ok(());
+        };
+        if let Some(save_path) = &rule.save_path {
+            options.save_path = save_path.clone();
+        }
+        if let Some(start_paused) = rule.start_paused {
+            options.start_paused = start_paused;
+        }
+        if let Some(category) = &rule.category {
+            options.category = normalize_option_category(Some(category.as_str()))?;
+        }
+        if !rule.add_tags.is_empty() {
+            let mut combined = options.tags.clone();
+            combined.extend(rule.add_tags.iter().cloned());
+            options.tags = normalize_tag_list(&combined)?;
+        }
+        Ok(())
+    }
+
+    /// 所有任务标签的并集（升序去重）。
+    fn tags_snapshot(&self) -> Vec<String> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut union = std::collections::BTreeSet::new();
+        for entry in entries.values() {
+            for tag in &entry.tags {
+                union.insert(tag.clone());
+            }
+        }
+        union.into_iter().collect()
+    }
+
+    /// 对单个任务元数据执行一次原子变更：在 `statuses -> entries` 锁内完成校验、
+    /// 落盘与状态/条目/详情同步。返回是否实际发生变化。
+    ///
+    /// - torrent 条目：resume 写盘失败时内存不变并返回错误；
+    /// - 磁力条目：best-effort 写入 `.magnet.json`，写盘失败不影响内存更新。
+    fn mutate_entry_metadata(
+        &self,
+        id: TorrentId,
+        mutate: impl FnOnce(&TorrentEntry) -> Result<(Option<String>, Vec<String>, PathBuf), SessionError>,
+    ) -> Result<bool, SessionError> {
+        let mut statuses = self
+            .statuses
+            .lock()
+            .map_err(|_| SessionError::Internal("statuses lock poisoned".to_owned()))?;
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| SessionError::Internal("entries lock poisoned".to_owned()))?;
+        let Some(entry) = entries.get(&id) else {
+            return Err(SessionError::UnknownTorrent(id));
+        };
+        if !statuses.contains_key(&id) {
+            return Err(SessionError::UnknownTorrent(id));
+        }
+        let (category, tags, save_path) = mutate(entry)?;
+        let changed =
+            entry.category != category || entry.tags != tags || entry.save_path != save_path;
+        if !changed {
+            return Ok(false);
+        }
+        let paused = statuses
+            .get(&id)
+            .is_some_and(|status| status.state == TorrentState::Paused);
+        if let (Some(meta), Some(storage)) = (entry.meta.as_ref(), entry.storage.as_ref()) {
+            let piece_count = storage.piece_count() as usize;
+            let owned = self.load_resume_owned(meta, piece_count);
+            self.save_progress(
+                meta,
+                storage,
+                &owned,
+                &entry.priorities,
+                paused,
+                &save_path,
+                category.as_deref(),
+                &tags,
+            )?;
+        } else if let Some(magnet) = entry.magnet.as_ref() {
+            if let Some(persistence) = &self.persistence {
+                let _ = persistence.save_magnet_state_with_meta(
+                    magnet,
+                    &save_path,
+                    paused,
+                    category.as_deref(),
+                    &tags,
+                );
+            }
+        }
+        let details = match entries.get_mut(&id) {
+            Some(entry) => {
+                entry.category = category.clone();
+                entry.tags = tags.clone();
+                entry.save_path = save_path.clone();
+                Arc::clone(&entry.details)
+            }
+            None => return Err(SessionError::UnknownTorrent(id)),
+        };
+        if let Some(status) = statuses.get_mut(&id) {
+            status.category = category.clone();
+            status.tags = tags.clone();
+            status.save_path = save_path.clone();
+        }
+        if let Ok(mut details) = details.lock() {
+            details.category = category;
+            details.tags = tags;
+            details.save_path = save_path;
+        }
+        Ok(true)
     }
 
     /// 仅当任务代际仍对应当前代际时保存 resume。
@@ -902,15 +1133,30 @@ impl SessionInner {
         if generations.get(&id).copied() != Some(generation) {
             return Ok(());
         }
-        self.save_progress(meta, storage, owned, priorities, paused)
+        let (save_path, category, tags) =
+            self.entry_metadata_snapshot(id, storage.save_path());
+        self.save_progress(
+            meta,
+            storage,
+            owned,
+            priorities,
+            paused,
+            &save_path,
+            category.as_deref(),
+            &tags,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn persist_torrent(
         &self,
         meta: &TorrentMeta,
         storage: &TorrentStorage,
         priorities: &[FilePriority],
         paused: bool,
+        save_path: &Path,
+        category: Option<&str>,
+        tags: &[String],
     ) -> Result<(), StoreError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -918,7 +1164,16 @@ impl SessionInner {
         persistence.save_torrent(meta)?;
         if persistence.load_resume(&meta.info_hash)?.is_none() {
             let empty = vec![false; storage.piece_count() as usize];
-            self.save_progress(meta, storage, &empty, priorities, paused)?;
+            self.save_progress(
+                meta,
+                storage,
+                &empty,
+                priorities,
+                paused,
+                save_path,
+                category,
+                tags,
+            )?;
         }
         Ok(())
     }
@@ -960,15 +1215,28 @@ impl SessionInner {
                 .entries
                 .lock()
                 .map_err(|_| ("entries lock poisoned".to_owned(), None))?;
-            if !entries.contains_key(&id) {
+            let (entry_save_path, entry_category, entry_tags) = match entries.get(&id) {
+                Some(entry) => (
+                    entry.save_path.clone(),
+                    entry.category.clone(),
+                    entry.tags.clone(),
+                ),
                 // 条目已被 remove 移除：本任务刚创建的 storage 是孤儿，安全清理。
-                return Err(("torrent entry missing".to_owned(), Some(storage)));
-            }
+                None => return Err(("torrent entry missing".to_owned(), Some(storage))),
+            };
             let paused = match statuses.get(&id) {
                 Some(status) => status.state == TorrentState::Paused,
                 None => return Err(("torrent status missing".to_owned(), Some(storage))),
             };
-            if let Err(err) = self.persist_torrent(&meta, &storage, &priorities, paused) {
+            if let Err(err) = self.persist_torrent(
+                &meta,
+                &storage,
+                &priorities,
+                paused,
+                &entry_save_path,
+                entry_category.as_deref(),
+                &entry_tags,
+            ) {
                 // 持久化失败且条目尚未更新：清理本次创建的孤儿数据文件。
                 return Err((format!("persist torrent failed: {err}"), Some(storage)));
             }
@@ -1078,9 +1346,15 @@ impl SessionInner {
             .lock()
             .map(|statuses| statuses.values().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        let categories = self.categories_snapshot();
+        let tags = self.tags_snapshot();
+        let auto_rules = self.auto_rules_snapshot();
         let Ok(mut tracker) = self.rate_tracker.lock() else {
             return SessionSnapshot {
                 torrents,
+                categories,
+                tags,
+                auto_rules,
                 ..Default::default()
             };
         };
@@ -1124,6 +1398,9 @@ impl SessionInner {
             torrents,
             dht_nodes,
             dht_status,
+            categories,
+            tags,
+            auto_rules,
             ..Default::default()
         }
     }
@@ -1487,6 +1764,58 @@ fn resume_piece_count(meta: &TorrentMeta) -> usize {
         .sum()
 }
 
+/// 把元数据校验错误映射为 `SessionError::InvalidOptions`。
+fn map_meta_error(err: meta::MetaError) -> SessionError {
+    SessionError::InvalidOptions(err.to_string())
+}
+
+/// 校验并规范化可选类别：`None` 与纯空白字符串表示清除（`None`）。
+fn normalize_option_category(category: Option<&str>) -> Result<Option<String>, SessionError> {
+    match category {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => meta::normalize_category(raw)
+            .map(Some)
+            .map_err(map_meta_error),
+    }
+}
+
+/// 校验并规范化标签列表（去重升序；数量/长度/控制字符由 meta 校验）。
+fn normalize_tag_list(tags: &[String]) -> Result<Vec<String>, SessionError> {
+    meta::normalize_tags(tags).map_err(map_meta_error)
+}
+
+/// 容错清洗持久化记录中的类别/标签：非法值记录 load_error 并回退为空，
+/// 避免单条损坏元数据阻止任务恢复。
+fn sanitize_persisted_meta(
+    session: &Session,
+    label: &str,
+    category: Option<String>,
+    tags: Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    let category = match category {
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => match meta::normalize_category(&raw) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                session.record_load_error(format!(
+                    "{label}: invalid persisted category: {err}"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    let tags = match meta::normalize_tags(&tags) {
+        Ok(tags) => tags,
+        Err(err) => {
+            session.record_load_error(format!("{label}: invalid persisted tags: {err}"));
+            Vec::new()
+        }
+    };
+    (category, tags)
+}
+
 impl Session {
     /// 在 tokio 运行时上下文中创建；`add_torrent` 会调用 `tokio::spawn`。
     pub fn new(config: SessionConfig) -> Self {
@@ -1535,62 +1864,93 @@ impl Session {
         for message in startup_errors {
             session.record_load_error(message);
         }
+        // 全局类别列表（categories.json）：损坏文件容错为空并记录 load_error。
+        let (categories, category_errors) = persistence.load_categories_with_errors();
+        for message in category_errors {
+            session.record_load_error(message);
+        }
+        if let Ok(mut slot) = session.inner.categories.lock() {
+            *slot = categories;
+        }
+        // 自动管理规则（rules.json）：损坏/非法条目跳过并记录 load_error。
+        let (rules, rule_errors) = persistence.load_rules_with_errors();
+        for message in rule_errors {
+            session.record_load_error(message);
+        }
+        if let Ok(mut slot) = session.inner.auto_rules.lock() {
+            *slot = rules;
+        }
         let (torrents, torrent_errors) = persistence.load_torrents_with_errors();
         for message in torrent_errors {
             session.record_load_error(message);
         }
         for meta in torrents {
             let info_hash = meta.info_hash;
-            let (save_path, priorities, start_paused) = match persistence.load_resume(&info_hash) {
-                Ok(Some(resume)) => {
-                    // BF-STORE-03：位图长度/hex 损坏时不静默重置：记录 load_error、备份坏文件，
-                    // 仍采用其 save_path/优先级加载该 torrent（运行期按全 false 重新续传）。
-                    // v2-only 的分片空间为各文件 v2 分片之和；v1/hybrid 为全局 v1 分片数。
-                    let piece_count = resume_piece_count(&meta);
-                    if let Err(bitfield_err) =
-                        store::unpack_bitfield(&resume.owned_bitfield, piece_count)
-                    {
-                        session.record_load_error(format!(
-                            "{info_hash}: corrupt owned bitfield: {bitfield_err}"
-                        ));
-                        let _ = persistence.backup_corrupt_resume(&info_hash);
+            let (save_path, priorities, start_paused, category, tags) =
+                match persistence.load_resume(&info_hash) {
+                    Ok(Some(resume)) => {
+                        // BF-STORE-03：位图长度/hex 损坏时不静默重置：记录 load_error、备份坏文件，
+                        // 仍采用其 save_path/优先级加载该 torrent（运行期按全 false 重新续传）。
+                        // v2-only 的分片空间为各文件 v2 分片之和；v1/hybrid 为全局 v1 分片数。
+                        let piece_count = resume_piece_count(&meta);
+                        if let Err(bitfield_err) =
+                            store::unpack_bitfield(&resume.owned_bitfield, piece_count)
+                        {
+                            session.record_load_error(format!(
+                                "{info_hash}: corrupt owned bitfield: {bitfield_err}"
+                            ));
+                            let _ = persistence.backup_corrupt_resume(&info_hash);
+                        }
+                        let priorities =
+                            decode_resume_priorities(&resume.file_priorities, meta.files.len());
+                        let (category, tags) = sanitize_persisted_meta(
+                            &session,
+                            &info_hash.to_hex(),
+                            resume.category,
+                            resume.tags,
+                        );
+                        (
+                            resume.save_path,
+                            priorities,
+                            resume.paused,
+                            category,
+                            tags,
+                        )
                     }
-                    let priorities =
-                        decode_resume_priorities(&resume.file_priorities, meta.files.len());
-                    (resume.save_path, priorities, resume.paused)
-                }
-                Ok(None) => {
-                    session.record_load_error(format!(
-                        "{info_hash}: missing resume data"
-                    ));
-                    continue;
-                }
-                Err(err) => {
-                    session.record_load_error(format!(
-                        "{info_hash}: failed to load resume data: {err}"
-                    ));
-                    continue;
-                }
-            };
+                    Ok(None) => {
+                        session.record_load_error(format!(
+                            "{info_hash}: missing resume data"
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        session.record_load_error(format!(
+                            "{info_hash}: failed to load resume data: {err}"
+                        ));
+                        continue;
+                    }
+                };
             let options = AddTorrentOptions {
                 save_path,
                 file_priorities: priorities,
                 start_paused,
+                category,
+                tags,
                 ..Default::default()
             };
-            if let Err(err) = session.add_torrent_with_options(meta, options) {
+            if let Err(err) = session.add_torrent_with_options_inner(meta, options, false) {
                 session.record_load_error(format!(
                     "{info_hash}: failed to add persisted torrent: {err}"
                 ));
             }
         }
-        // 恢复磁力任务（.magnet.json）：保存路径与暂停状态来自记录本身；
+        // 恢复磁力任务（.magnet.json）：保存路径、暂停状态与类别/标签来自记录本身；
         // 已由 .torrent 恢复的同 info hash 任务优先（清理残留磁力记录避免重复）。
-        let (magnets, magnet_errors) = persistence.load_magnets_with_errors();
+        let (magnets, magnet_errors) = persistence.load_magnets_with_metadata();
         for message in magnet_errors {
             session.record_load_error(message);
         }
-        for (magnet, save_path, paused) in magnets {
+        for (magnet, save_path, paused, category, tags) in magnets {
             let info_hash = magnet.info_hash;
             let already_loaded = session
                 .inner
@@ -1614,13 +1974,21 @@ impl Session {
                 continue;
             }
             let save_path = save_path.unwrap_or_else(|| session.inner.config().download_dir);
+            let (category, tags) = sanitize_persisted_meta(
+                &session,
+                &info_hash.to_hex(),
+                category,
+                tags,
+            );
             let options = AddTorrentOptions {
                 save_path,
                 file_priorities: Vec::new(),
                 start_paused: paused,
+                category,
+                tags,
                 ..Default::default()
             };
-            if let Err(err) = session.add_magnet_with_options(magnet, options) {
+            if let Err(err) = session.add_magnet_with_options_inner(magnet, options, false) {
                 session.record_load_error(format!(
                     "{info_hash}: failed to add persisted magnet: {err}"
                 ));
@@ -1679,6 +2047,8 @@ impl Session {
             dht_starting: AtomicBool::new(false),
             dht_epoch: AtomicU64::new(0),
             dht_status: Mutex::new(None),
+            categories: Mutex::new(Vec::new()),
+            auto_rules: Mutex::new(Vec::new()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             inner.ensure_publisher();
@@ -1726,6 +2096,17 @@ impl Session {
         meta: TorrentMeta,
         options: AddTorrentOptions,
     ) -> Result<TorrentId, SessionError> {
+        self.add_torrent_with_options_inner(meta, options, true)
+    }
+
+    /// `apply_rules` 为 false 时跳过自动管理规则（用于 `Session::open` 恢复已持久化任务，
+    /// 避免添加期规则覆盖已保存的类别/标签/保存路径）。
+    fn add_torrent_with_options_inner(
+        &self,
+        meta: TorrentMeta,
+        mut options: AddTorrentOptions,
+        apply_rules: bool,
+    ) -> Result<TorrentId, SessionError> {
         let file_count = meta.files.len();
         let priorities = if options.file_priorities.is_empty() {
             vec![FilePriority::Normal; file_count]
@@ -1735,12 +2116,23 @@ impl Session {
                 options.file_priorities.len()
             )));
         } else {
-            options.file_priorities
+            std::mem::take(&mut options.file_priorities)
         };
+        // 先校验显式传入的类别/标签（即使随后被规则覆盖，非法显式输入也必须拒绝）。
+        normalize_option_category(options.category.as_deref())?;
+        normalize_tag_list(&options.tags)?;
+        // 自动管理规则：名称/tracker/保存路径已知后、插入条目前改写选项。
+        if apply_rules {
+            let tracker = meta.trackers.first().map(String::as_str);
+            self.inner
+                .apply_rules_to_options(&mut options, tracker, &meta.name)?;
+        }
         let selected: Vec<bool> = priorities
             .iter()
             .map(|priority| *priority != FilePriority::Skip)
             .collect();
+        let category = normalize_option_category(options.category.as_deref())?;
+        let tags = normalize_tag_list(&options.tags)?;
         let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let start_paused = options.start_paused;
         // 条目插入前不得获取 statuses/其他 Session 锁：remove_torrent 的锁序为
@@ -1771,10 +2163,15 @@ impl Session {
                 &options.save_path,
                 &selected,
             )?);
-            if let Err(error) =
-                self.inner
-                    .persist_torrent(&meta, &storage, &priorities, start_paused)
-            {
+            if let Err(error) = self.inner.persist_torrent(
+                &meta,
+                &storage,
+                &priorities,
+                start_paused,
+                &options.save_path,
+                category.as_deref(),
+                &tags,
+            ) {
                 // BF-SC-10：持久化失败时条目尚未插入；先释放 entries 锁，再 best-effort
                 // 删除本次已创建的数据文件/空目录，避免失败后残留孤儿文件。
                 drop(entries);
@@ -1816,6 +2213,8 @@ impl Session {
                     .collect(),
                 peers: Vec::new(),
                 pieces_owned: vec![false; storage.piece_count() as usize],
+                category: category.clone(),
+                tags: tags.clone(),
             };
             entries.insert(
                 id,
@@ -1825,6 +2224,8 @@ impl Session {
                     magnet: None,
                     save_path: options.save_path.clone(),
                     priorities,
+                    category: category.clone(),
+                    tags: tags.clone(),
                     details: Arc::new(Mutex::new(details)),
                 },
             );
@@ -1851,6 +2252,8 @@ impl Session {
             selected_length,
             selected_downloaded: 0,
             save_path: options.save_path,
+            category,
+            tags,
             ..Default::default()
         });
         self.ensure_publisher();
@@ -1885,19 +2288,40 @@ impl Session {
         magnet: MagnetLink,
         options: AddTorrentOptions,
     ) -> Result<TorrentId, SessionError> {
+        self.add_magnet_with_options_inner(magnet, options, true)
+    }
+
+    /// `apply_rules` 为 false 时跳过自动管理规则（用于 `Session::open` 恢复已持久化磁力任务）。
+    fn add_magnet_with_options_inner(
+        &self,
+        magnet: MagnetLink,
+        mut options: AddTorrentOptions,
+        apply_rules: bool,
+    ) -> Result<TorrentId, SessionError> {
         if !options.file_priorities.is_empty() {
             return Err(SessionError::InvalidOptions(
                 "magnet file priorities require metadata".to_owned(),
             ));
         }
-        let save_path = options.save_path;
-        let start_paused = options.start_paused;
         let info_hash = magnet.info_hash;
-        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let name = magnet
             .display_name
             .clone()
             .unwrap_or_else(|| info_hash.to_hex());
+        // 先校验显式传入的类别/标签（即使随后被规则覆盖，非法显式输入也必须拒绝）。
+        normalize_option_category(options.category.as_deref())?;
+        normalize_tag_list(&options.tags)?;
+        // 自动管理规则：名称/tracker/保存路径已知后、插入条目前改写选项。
+        if apply_rules {
+            let tracker = magnet.trackers.first().map(String::as_str);
+            self.inner
+                .apply_rules_to_options(&mut options, tracker, &name)?;
+        }
+        let category = normalize_option_category(options.category.as_deref())?;
+        let tags = normalize_tag_list(&options.tags)?;
+        let save_path = options.save_path;
+        let start_paused = options.start_paused;
+        let id = TorrentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let details = TorrentDetails {
             id,
             name: name.clone(),
@@ -1914,6 +2338,8 @@ impl Session {
                 .collect(),
             peers: Vec::new(),
             pieces_owned: Vec::new(),
+            category: category.clone(),
+            tags: tags.clone(),
         };
         // 查重与插入必须在同一临界区内完成，避免并发 add_magnet 通过查重后重复插入。
         {
@@ -1943,15 +2369,21 @@ impl Session {
                     magnet: Some(magnet.clone()),
                     save_path: save_path.clone(),
                     priorities: Vec::new(),
+                    category: category.clone(),
+                    tags: tags.clone(),
                     details: Arc::new(Mutex::new(details)),
                 },
             );
-            // 条目插入后立即落盘磁力任务及其暂停/保存路径；写盘失败回滚内存条目，
+            // 条目插入后立即落盘磁力任务及其暂停/保存路径/类别/标签；写盘失败回滚内存条目，
             // 避免出现未持久化且无状态的半成品条目。
             if let Some(persistence) = &self.inner.persistence {
-                if let Err(err) =
-                    persistence.save_magnet_state(&magnet, &save_path, start_paused)
-                {
+                if let Err(err) = persistence.save_magnet_state_with_meta(
+                    &magnet,
+                    &save_path,
+                    start_paused,
+                    category.as_deref(),
+                    &tags,
+                ) {
                     entries.remove(&id);
                     return Err(err.into());
                 }
@@ -1978,6 +2410,8 @@ impl Session {
             selected_length: 0,
             selected_downloaded: 0,
             save_path,
+            category,
+            tags,
             ..Default::default()
         });
         self.ensure_publisher();
@@ -2416,7 +2850,7 @@ impl Session {
         priorities: &[FilePriority],
     ) -> Result<(), SessionError> {
         // 1) 只读校验：未知 id → UnknownTorrent；无元数据 → MetadataUnavailable；长度不符 → InvalidOptions。
-        let (meta, storage) = {
+        let (meta, storage, save_path, category, tags) = {
             let entries = match self.inner.entries.lock() {
                 Ok(entries) => entries,
                 Err(_) => return Err(SessionError::Internal("entries lock poisoned".to_owned())),
@@ -2434,7 +2868,13 @@ impl Session {
                     meta.files.len()
                 )));
             }
-            (meta.clone(), Arc::clone(storage))
+            (
+                meta.clone(),
+                Arc::clone(storage),
+                entry.save_path.clone(),
+                entry.category.clone(),
+                entry.tags.clone(),
+            )
         };
         // 2) 在移除代际的同一临界区内（锁序 generations -> statuses -> tasks）复核状态：
         //    Checking 任务不接受除 pause/resume 之外的命令，直接拒绝且不中止校验任务；
@@ -2484,10 +2924,16 @@ impl Session {
         //    并返回 Store 错误。
         let piece_count = storage.piece_count() as usize;
         let owned = self.inner.load_resume_owned(&meta, piece_count);
-        if let Err(err) =
-            self.inner
-                .save_progress(&meta, &storage, &owned, priorities, was_paused)
-        {
+        if let Err(err) = self.inner.save_progress(
+            &meta,
+            &storage,
+            &owned,
+            priorities,
+            was_paused,
+            &save_path,
+            category.as_deref(),
+            &tags,
+        ) {
             if !was_paused {
                 self.restore_task_after_priority_failure(id);
             }
@@ -2916,6 +3362,203 @@ impl Session {
         Ok(())
     }
 
+    /// 设置任务类别：`None` 或纯空白字符串清除类别；首尾空白裁剪后校验。
+    /// 立即持久化 resume（磁力任务 best-effort 持久化 `.magnet.json`）。
+    pub fn set_category(
+        &self,
+        id: TorrentId,
+        category: Option<String>,
+    ) -> Result<(), SessionError> {
+        let normalized = normalize_option_category(category.as_deref())?;
+        self.inner
+            .mutate_entry_metadata(id, move |entry| {
+                Ok((
+                    normalized.clone(),
+                    entry.tags.clone(),
+                    entry.save_path.clone(),
+                ))
+            })?;
+        Ok(())
+    }
+
+    /// 向任务追加标签（校验、合并、排序去重；数量上限 32）。立即持久化。
+    pub fn add_tags(&self, id: TorrentId, tags: &[String]) -> Result<(), SessionError> {
+        let added = normalize_tag_list(tags)?;
+        self.inner
+            .mutate_entry_metadata(id, move |entry| {
+                let mut combined = entry.tags.clone();
+                combined.extend(added.iter().cloned());
+                let merged = normalize_tag_list(&combined)?;
+                Ok((entry.category.clone(), merged, entry.save_path.clone()))
+            })?;
+        Ok(())
+    }
+
+    /// 从任务移除标签（不存在的标签忽略）。立即持久化。
+    pub fn remove_tags(&self, id: TorrentId, tags: &[String]) -> Result<(), SessionError> {
+        let removed = normalize_tag_list(tags)?;
+        let removed: HashSet<String> = removed.into_iter().collect();
+        self.inner
+            .mutate_entry_metadata(id, move |entry| {
+                let remaining = entry
+                    .tags
+                    .iter()
+                    .filter(|tag| !removed.contains(*tag))
+                    .cloned()
+                    .collect();
+                Ok((entry.category.clone(), remaining, entry.save_path.clone()))
+            })?;
+        Ok(())
+    }
+
+    /// 校验并设置全局类别列表（去重升序，最多 64 个），原子写入 `categories.json`。
+    pub fn set_categories(&self, categories: Vec<String>) -> Result<(), SessionError> {
+        let normalized = meta::normalize_categories(&categories).map_err(map_meta_error)?;
+        let mut slot = self
+            .inner
+            .categories
+            .lock()
+            .map_err(|_| SessionError::Internal("categories lock poisoned".to_owned()))?;
+        if let Some(persistence) = &self.inner.persistence {
+            persistence.save_categories(&normalized)?;
+        }
+        *slot = normalized;
+        Ok(())
+    }
+
+    /// 当前全局类别列表（升序去重）。
+    pub fn categories(&self) -> Vec<String> {
+        self.inner.categories_snapshot()
+    }
+
+    /// 所有任务标签的并集（升序去重）。
+    pub fn tags(&self) -> Vec<String> {
+        self.inner.tags_snapshot()
+    }
+
+    /// 校验并保存自动管理规则：每条规则经 [`AutoRule::validate`] 校验，拒绝重复 id，
+    /// 按 id 升序保存并原子写入 `rules.json`。
+    pub fn set_auto_rules(&self, rules: Vec<AutoRule>) -> Result<(), SessionError> {
+        let mut seen = HashSet::new();
+        for rule in &rules {
+            rule.validate().map_err(map_meta_error)?;
+            if !seen.insert(rule.id) {
+                return Err(SessionError::InvalidOptions(format!(
+                    "duplicate auto rule id {}",
+                    rule.id
+                )));
+            }
+        }
+        let mut normalized = rules;
+        normalized.sort_by_key(|rule| rule.id);
+        let mut slot = self
+            .inner
+            .auto_rules
+            .lock()
+            .map_err(|_| SessionError::Internal("auto_rules lock poisoned".to_owned()))?;
+        if let Some(persistence) = &self.inner.persistence {
+            persistence.save_rules(&normalized)?;
+        }
+        *slot = normalized;
+        Ok(())
+    }
+
+    /// 当前自动管理规则（按 id 升序）。
+    pub fn auto_rules(&self) -> Vec<AutoRule> {
+        self.inner.auto_rules_snapshot()
+    }
+
+    /// 对所有现有任务重新应用自动管理规则（仅 `apply_to_existing == true` 的启用规则）：
+    /// 每个任务取 id 最小的匹配规则，改写类别（`Some` 时）、保存路径（`Some` 时）并
+    /// 合并标签；`start_paused` 不应用于现有任务。返回状态发生变化的任务数。
+    pub fn apply_auto_rules_to_existing(&self) -> usize {
+        let rules: Vec<AutoRule> = self
+            .inner
+            .auto_rules_snapshot()
+            .into_iter()
+            .filter(|rule| rule.apply_to_existing)
+            .collect();
+        if rules.is_empty() {
+            return 0;
+        }
+        // 按 id 升序收集任务快照（名称、tracker、当前保存路径）。
+        // 固定锁序：statuses -> entries（与 mutate_entry_metadata 一致）。
+        let candidates: Vec<(TorrentId, String, Option<String>, PathBuf)> = {
+            let statuses = self.inner.statuses.lock().ok();
+            let Ok(entries) = self.inner.entries.lock() else {
+                return 0;
+            };
+            entries
+                .iter()
+                .map(|(id, entry)| {
+                    let name = statuses
+                        .as_ref()
+                        .and_then(|statuses| statuses.get(id))
+                        .map(|status| status.name.clone())
+                        .or_else(|| entry.meta.as_ref().map(|meta| meta.name.clone()))
+                        .or_else(|| {
+                            entry.magnet.as_ref().map(|magnet| {
+                                magnet
+                                    .display_name
+                                    .clone()
+                                    .unwrap_or_else(|| magnet.info_hash.to_hex())
+                            })
+                        })
+                        .unwrap_or_default();
+                    let tracker = entry
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.trackers.first().cloned())
+                        .or_else(|| {
+                            entry
+                                .magnet
+                                .as_ref()
+                                .and_then(|magnet| magnet.trackers.first().cloned())
+                        });
+                    (*id, name, tracker, entry.save_path.clone())
+                })
+                .collect()
+        };
+        let mut changed = 0usize;
+        for (id, name, tracker, save_path) in candidates {
+            let ctx = RuleContext::new(tracker.as_deref(), &save_path, &name);
+            let Some(rule) = meta::first_matching_rule(&rules, &ctx) else {
+                continue;
+            };
+            let rule_category = match &rule.category {
+                Some(raw) => match normalize_option_category(Some(raw.as_str())) {
+                    Ok(category) => category,
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let rule_save_path = rule.save_path.clone();
+            let rule_tags = rule.add_tags.clone();
+            let result = self.inner.mutate_entry_metadata(id, move |entry| {
+                let category = match rule_category {
+                    Some(category) => Some(category),
+                    None => entry.category.clone(),
+                };
+                let save_path = match rule_save_path {
+                    Some(path) => path,
+                    None => entry.save_path.clone(),
+                };
+                let tags = if rule_tags.is_empty() {
+                    entry.tags.clone()
+                } else {
+                    let mut combined = entry.tags.clone();
+                    combined.extend(rule_tags.iter().cloned());
+                    normalize_tag_list(&combined)?
+                };
+                Ok((category, tags, save_path))
+            });
+            if matches!(result, Ok(true)) {
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// 返回任务状态，并叠加 `rate_tracker` 中最近一次采样的下载/上传速率（不更新时间样本）。
     pub fn status(&self, id: TorrentId) -> Option<TorrentStatus> {
         let mut status = self
@@ -2955,6 +3598,9 @@ impl Session {
             torrents,
             dht_nodes,
             dht_status,
+            categories: self.inner.categories_snapshot(),
+            tags: self.inner.tags_snapshot(),
+            auto_rules: self.inner.auto_rules_snapshot(),
             ..Default::default()
         }
     }

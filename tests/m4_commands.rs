@@ -624,6 +624,7 @@ async fn remove_with_many_files_does_not_block_subsequent_commands() {
         file_priorities: vec![],
         start_paused: false,
         super_seeding: false,
+        ..Default::default()
     };
     let id = reply(client.add_torrent_file(torrent_path, options).unwrap())
         .await

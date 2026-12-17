@@ -396,6 +396,73 @@ impl Persistence {
         }
     }
 
+    /// 原子保存自动管理规则列表（`rules.json`）。
+    pub fn save_rules(&self, rules: &[meta::AutoRule]) -> Result<(), StoreError> {
+        let text = serde_json::to_string_pretty(rules)?;
+        write_atomic(&self.rules_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    /// 容错加载自动管理规则：文件缺失或内容损坏时返回空列表。
+    pub fn load_rules(&self) -> Vec<meta::AutoRule> {
+        self.load_rules_with_errors().0
+    }
+
+    /// 容错加载自动管理规则并返回错误描述（缺失不视为错误）。
+    ///
+    /// 解析成功后逐条校验：非法规则或重复 id 被跳过并记入错误列表，
+    /// 有效规则按 `id` 升序返回。
+    pub fn load_rules_with_errors(&self) -> (Vec<meta::AutoRule>, Vec<String>) {
+        let path = self.rules_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Vec::new(), Vec::new())
+            }
+            Err(error) => {
+                return (
+                    Vec::new(),
+                    vec![format!("failed to read rules {}: {error}", path.display())],
+                )
+            }
+        };
+        let raw = match serde_json::from_str::<Vec<meta::AutoRule>>(&text) {
+            Ok(rules) => rules,
+            Err(error) => {
+                return (
+                    Vec::new(),
+                    vec![format!(
+                        "failed to parse rules {}: {error}",
+                        path.display()
+                    )],
+                )
+            }
+        };
+        let mut errors = Vec::new();
+        let mut rules: Vec<meta::AutoRule> = Vec::with_capacity(raw.len());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for (index, rule) in raw.into_iter().enumerate() {
+            if let Err(error) = rule.validate() {
+                errors.push(format!(
+                    "invalid rule #{index} in {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+            if !seen_ids.insert(rule.id) {
+                errors.push(format!(
+                    "duplicate rule id {} in {}",
+                    rule.id,
+                    path.display()
+                ));
+                continue;
+            }
+            rules.push(rule);
+        }
+        rules.sort_by_key(|rule| rule.id);
+        (rules, errors)
+    }
+
     pub fn load_config(&self) -> Result<Option<SessionConfig>, StoreError> {
         let path = self.config_path();
         if !path.exists() {
@@ -505,7 +572,7 @@ impl Persistence {
     ///
     /// 文件位置：`torrents/<infohash>.magnet.json`；原子写入。
     pub fn save_magnet(&self, magnet: &MagnetLink) -> Result<(), StoreError> {
-        self.write_magnet_record(magnet, None, false)
+        self.write_magnet_record(magnet, None, false, None, &[])
     }
 
     /// 保存磁力任务记录并携带会话层状态（保存路径与暂停标志），供 `Session::open` 恢复。
@@ -515,7 +582,25 @@ impl Persistence {
         save_path: &Path,
         paused: bool,
     ) -> Result<(), StoreError> {
-        self.write_magnet_record(magnet, Some(save_path.to_path_buf()), paused)
+        self.write_magnet_record(magnet, Some(save_path.to_path_buf()), paused, None, &[])
+    }
+
+    /// 保存磁力任务记录并携带保存路径、暂停标志、类别与标签，供 `Session::open` 恢复。
+    pub fn save_magnet_state_with_meta(
+        &self,
+        magnet: &MagnetLink,
+        save_path: &Path,
+        paused: bool,
+        category: Option<&str>,
+        tags: &[String],
+    ) -> Result<(), StoreError> {
+        self.write_magnet_record(
+            magnet,
+            Some(save_path.to_path_buf()),
+            paused,
+            category.map(str::to_owned),
+            tags,
+        )
     }
 
     fn write_magnet_record(
@@ -523,6 +608,8 @@ impl Persistence {
         magnet: &MagnetLink,
         save_path: Option<PathBuf>,
         paused: bool,
+        category: Option<String>,
+        tags: &[String],
     ) -> Result<(), StoreError> {
         let record = MagnetRecord {
             info_hash: magnet.info_hash.to_hex(),
@@ -531,6 +618,8 @@ impl Persistence {
             web_seeds: magnet.web_seeds.clone(),
             save_path,
             paused,
+            category,
+            tags: tags.to_vec(),
         };
         let text = serde_json::to_string_pretty(&record)?;
         write_atomic(&self.magnet_path(&magnet.info_hash), text.as_bytes())?;
@@ -550,6 +639,27 @@ impl Persistence {
     pub fn load_magnets_with_errors(
         &self,
     ) -> (Vec<(MagnetLink, Option<PathBuf>, bool)>, Vec<String>) {
+        let (magnets, errors) = self.load_magnets_with_metadata();
+        let states = magnets
+            .into_iter()
+            .map(|(magnet, save_path, paused, _, _)| (magnet, save_path, paused))
+            .collect();
+        (states, errors)
+    }
+
+    /// 容错加载磁力记录：返回 `(magnet, 保存路径, 暂停标志, 类别, 标签)` 列表与错误。
+    pub fn load_magnets_with_metadata(
+        &self,
+    ) -> (
+        Vec<(
+            MagnetLink,
+            Option<PathBuf>,
+            bool,
+            Option<String>,
+            Vec<String>,
+        )>,
+        Vec<String>,
+    ) {
         let torrents_dir = self.dir.join("torrents");
         let read_dir = match fs::read_dir(&torrents_dir) {
             Ok(read_dir) => read_dir,
@@ -610,6 +720,8 @@ impl Persistence {
                 },
                 record.save_path,
                 record.paused,
+                record.category,
+                record.tags,
             ));
         }
         (magnets, errors)
@@ -838,6 +950,8 @@ mod tests {
             }],
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         };
         store.save_resume(&resume).unwrap();
         assert_eq!(
@@ -874,6 +988,8 @@ mod tests {
             files: vec![],
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         };
         store.save_resume(&resume).unwrap();
         let path = store.resume_path(&meta.info_hash);
@@ -917,6 +1033,8 @@ mod tests {
             files: vec![],
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         };
         let text = serde_json::to_string_pretty(&foreign).unwrap();
         std::fs::write(store.resume_path(&meta.info_hash), text).unwrap();
@@ -1012,6 +1130,8 @@ mod tests {
                 files: vec![],
                 file_priorities: Vec::new(),
                 paused: false,
+                category: None,
+                tags: Vec::new(),
             })
             .unwrap();
         let mut root_entries = std::fs::read_dir(store.dir()).unwrap();
@@ -1050,6 +1170,8 @@ mod tests {
                 FilePriority::High.as_u8(),
             ],
             paused: false,
+            category: None,
+            tags: Vec::new(),
         };
         store.save_resume(&resume).unwrap();
         let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
@@ -1144,6 +1266,8 @@ mod tests {
                 files: vec![],
                 file_priorities: Vec::new(),
                 paused: false,
+                category: None,
+                tags: Vec::new(),
             })
             .unwrap();
         let torrent_path = store.torrent_path(&meta.info_hash);

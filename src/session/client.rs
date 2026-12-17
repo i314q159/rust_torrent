@@ -14,8 +14,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 
 use super::{
-    AddTorrentOptions, Session, SessionConfig, SessionError, SessionEvent, SessionSnapshot,
-    TorrentDetails, TorrentId,
+    AddTorrentOptions, AutoRule, Session, SessionConfig, SessionError, SessionEvent,
+    SessionSnapshot, TorrentDetails, TorrentId,
 };
 use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::FilePriority;
@@ -212,6 +212,32 @@ enum Command {
         id: TorrentId,
         priorities: Vec<FilePriority>,
         reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetCategory {
+        id: TorrentId,
+        category: Option<String>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    AddTags {
+        id: TorrentId,
+        tags: Vec<String>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    RemoveTags {
+        id: TorrentId,
+        tags: Vec<String>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetCategories {
+        categories: Vec<String>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetAutoRules {
+        rules: Vec<AutoRule>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ApplyAutoRules {
+        reply: oneshot::Sender<Result<usize, SessionError>>,
     },
     UpdateConfig {
         config: SessionConfig,
@@ -432,6 +458,55 @@ impl SessionClient {
         })
     }
 
+    pub fn set_category(
+        &self,
+        id: TorrentId,
+        category: Option<String>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetCategory {
+            id,
+            category,
+            reply,
+        })
+    }
+
+    pub fn add_tags(
+        &self,
+        id: TorrentId,
+        tags: Vec<String>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::AddTags { id, tags, reply })
+    }
+
+    pub fn remove_tags(
+        &self,
+        id: TorrentId,
+        tags: Vec<String>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::RemoveTags { id, tags, reply })
+    }
+
+    pub fn set_categories(
+        &self,
+        categories: Vec<String>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetCategories { categories, reply })
+    }
+
+    pub fn set_auto_rules(
+        &self,
+        rules: Vec<AutoRule>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetAutoRules { rules, reply })
+    }
+
+    /// 对所有现有任务重新应用自动管理规则，返回受影响任务数。
+    pub fn apply_auto_rules(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<usize, SessionError>>, SessionError> {
+        self.send(|reply| Command::ApplyAutoRules { reply })
+    }
+
     pub fn update_config(
         &self,
         config: SessionConfig,
@@ -544,6 +619,34 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply_result(reply, move || {
                 session.set_file_priorities(id, &priorities)
             });
+        }
+        Command::SetCategory {
+            id,
+            category,
+            reply,
+        } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_category(id, category));
+        }
+        Command::AddTags { id, tags, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.add_tags(id, &tags));
+        }
+        Command::RemoveTags { id, tags, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.remove_tags(id, &tags));
+        }
+        Command::SetCategories { categories, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_categories(categories));
+        }
+        Command::SetAutoRules { rules, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_auto_rules(rules));
+        }
+        Command::ApplyAutoRules { reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || Ok(session.apply_auto_rules_to_existing()));
         }
         Command::UpdateConfig { config, reply } => {
             let session = Arc::clone(session);

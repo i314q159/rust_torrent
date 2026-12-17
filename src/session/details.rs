@@ -20,6 +20,10 @@ pub struct TorrentDetails {
     pub trackers: Vec<TrackerDetails>,
     pub peers: Vec<PeerDetails>,
     pub pieces_owned: Vec<bool>,
+    /// 任务类别（`None` 表示未分类）。
+    pub category: Option<String>,
+    /// 任务标签（升序去重）。
+    pub tags: Vec<String>,
 }
 
 /// 单个文件的下载详情。

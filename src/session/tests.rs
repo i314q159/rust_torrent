@@ -317,6 +317,8 @@ async fn open_loads_persisted_config_and_torrent() {
         files: Vec::new(),
         file_priorities: Vec::new(),
         paused: false,
+        category: None,
+        tags: Vec::new(),
     };
     persistence.save_resume(&resume).unwrap();
 
@@ -380,6 +382,8 @@ async fn open_skips_corrupt_resume_and_loads_valid_torrent() {
             files: Vec::new(),
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         })
         .unwrap();
     std::fs::write(
@@ -417,6 +421,8 @@ async fn open_skips_corrupt_torrent_and_loads_valid_torrent() {
             files: Vec::new(),
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         })
         .unwrap();
     std::fs::write(
@@ -2135,6 +2141,8 @@ async fn open_with_corrupt_config_falls_back_and_still_loads_torrents() {
             files: Vec::new(),
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         })
         .unwrap();
 
@@ -2191,6 +2199,8 @@ async fn corrupt_owned_bitfield_is_reported_not_silently_reset() {
             files: Vec::new(),
             file_priorities: Vec::new(),
             paused: false,
+            category: None,
+            tags: Vec::new(),
         })
         .unwrap();
 
@@ -2314,6 +2324,8 @@ async fn remove_cleans_ghost_status_when_entry_missing() {
             selected_downloaded: 0,
             save_path: std::path::PathBuf::new(),
             info_hash_v2: None,
+            category: None,
+            tags: Vec::new(),
         },
     );
     assert!(session.inner.statuses.lock().unwrap().contains_key(&id));

@@ -320,6 +320,7 @@ async fn skipped_owned_pieces_excluded_from_downloaded_stat() {
                 file_priorities: vec![Normal, Normal, Normal],
                 start_paused: false,
                 super_seeding: false,
+                ..Default::default()
             },
         )
         .unwrap();

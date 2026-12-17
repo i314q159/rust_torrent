@@ -1553,6 +1553,8 @@ mod tests {
                 ..Default::default()
             }],
             pieces_owned: vec![true, false, true, true],
+            category: None,
+            tags: Vec::new(),
         }
     }
 

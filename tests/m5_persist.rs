@@ -158,6 +158,7 @@ async fn magnet_task_survives_restart_before_metadata() {
                     file_priorities: Vec::new(),
                     start_paused: true,
                     super_seeding: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -320,6 +321,7 @@ async fn removing_paused_magnet_deletes_record_and_restart_does_not_restore() {
                 file_priorities: Vec::new(),
                 start_paused: true,
                 super_seeding: false,
+                ..Default::default()
             },
         )
         .unwrap();
