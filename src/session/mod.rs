@@ -30,21 +30,31 @@ pub use portmap::{MappingResult, PortMappingMode};
 pub use proxy::{ProxyConfig, ProxyKind};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::SocketAddr;
+#[allow(unused_imports)] // M5 集成波接线后移除 allow
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+#[allow(unused_imports)] // M5 集成波接线后移除 allow
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
+#[allow(unused_imports)] // M5 集成波接线后移除 allow
+use crate::dht::{self, DhtNode};
+#[allow(unused_imports)] // M5 集成波接线后移除 allow
+use crate::lsd::{LsdConfig, LsdService, LsdTarget};
 use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
 pub use crate::picker::FilePriority;
 use crate::storage::{StorageError, TorrentStorage};
 
+#[allow(unused_imports)] // M5 集成波接线后移除 allow
+use self::dht_service::{DhtHooks, DhtService, DhtServiceConfig, DhtTorrentNeed};
 use self::inbound::{InboundPeer, INBOUND_CHANNEL_CAPACITY, bind_listener, spawn_tcp_listener};
+#[allow(unused_imports)] // M5 集成波接线后移除 allow
+use self::ipfilter::IpFilter;
 /// remove 时 abort 主任务后等待其结束的最长时间（BF-SC-04）。
 const REMOVE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 删盘阶段等待 detached blocking 写收尾并反复重试删除的最长时间（BF-SC-04）。
@@ -62,6 +72,44 @@ pub const DEFAULT_MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
 /// 每任务默认最大连接数（硬上限 200）。
 pub const DEFAULT_MAX_CONNECTIONS: usize = 50;
+/// 每任务 peer 提示通道容量（DHT/LSD 发现的地址；满则丢弃并计数）。
+#[allow(dead_code)] // M5 集成波接线后移除 allow
+const PEER_HINT_CHANNEL_CAPACITY: usize = 32;
+
+/// 测试专用：强制在 cargo test 二进制（产物位于 `target/<profile>/deps/`）中也自动启动
+/// DHT/LSD。集成测试在创建 Session 前调用；生产二进制不受影响。
+#[allow(dead_code)] // M5 集成波接线后移除 allow
+static TEST_DISCOVERY_FORCE: AtomicBool = AtomicBool::new(false);
+
+/// 测试专用：全局 DHT 时序覆盖（tick/announce/refresh，毫秒；0 表示沿用默认）。
+/// 集成测试在创建 Session 前调用一次即可，对同一测试二进制内所有会话生效。
+#[allow(dead_code)] // M5 集成波接线后移除 allow
+static TEST_DHT_TIMING: OnceLock<(u64, u64, u64)> = OnceLock::new();
+
+/// 判断当前进程是否为 cargo test 测试二进制（测试可执行文件位于 `deps/` 目录）。
+///
+/// 测试二进制默认不自动启动会访问公网引导节点或发送组播通告的 DHT/LSD，避免既有
+/// 测试套件外联；需要真实 DHT/LSD 的集成测试可通过
+/// [`Session::force_discovery_for_tests`] 显式开启。
+#[allow(dead_code)] // M5 集成波接线后移除 allow
+fn discovery_auto_start_enabled() -> bool {
+    if TEST_DISCOVERY_FORCE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if std::env::var_os("RUST_TORRENT_DISABLE_DISCOVERY").is_some() {
+        return false;
+    }
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            // 无法判断时按生产进程处理（保持默认行为）。
+            return true;
+        };
+        !exe.parent().is_some_and(|parent| {
+            parent.file_name().is_some_and(|name| name == "deps")
+        })
+    })
+}
 
 /// MSE/PE 协议加密策略（M5 Task 4 接入实际握手；此处仅为配置接缝）。
 ///
