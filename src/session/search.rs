@@ -423,7 +423,7 @@ impl SearchEngine {
     }
 
     /// 构造带自定义限制的引擎（供测试注入较小超时/响应上限；生产路径不使用）。
-    fn with_limits(
+    pub(crate) fn with_limits(
         plugins: Vec<SearchPlugin>,
         timeout: Duration,
         max_response_bytes: usize,

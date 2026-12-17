@@ -1,12 +1,20 @@
-//! M6 Task 6（种子制作）模块侧集成测试。
+//! M6 Task 6（种子制作）集成测试。
 //!
-//! 仅覆盖 `metainfo::create` 与 `storage` 的本地闭环，不依赖 session、不访问网络：
+//! 模块侧闭环（不依赖 session、不访问网络）：
 //! - `created_v1_torrent_roundtrips_through_parser`：v1 种子经既有解析器读回，
 //!   分片哈希 / info hash / tracker / 私有标志一致。
 //! - `created_v2_torrent_passes_storage_merkle_verification`：v2-only 种子用
 //!   `storage::TorrentStorage` 逐片 SHA-256 Merkle 校验并复核文件根。
 //! - `created_hybrid_torrent_is_parsable_as_both`：hybrid 同时可按 v1/v2 解析，
 //!   且 v1 填充流与 v2 Merkle 都能通过 storage 校验。
+//!
+//! 会话侧端到端（仅使用 127.0.0.1 本地 tracker/peer）：
+//! - `created_torrent_can_be_added_and_seeded`：制作 → 加入会话 → 本地 leecher
+//!   下载完成且内容一致。
+//! - `created_v2_torrent_is_downloadable_by_v2_peer`：v2 peer 互传依赖尚未就绪，
+//!   默认以 `#[ignore]` 跳过并写明原因。
+
+mod common;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -294,4 +302,164 @@ fn created_hybrid_torrent_is_parsable_as_both() {
     assert!(v2.is_some());
     assert_eq!(v1.as_deref(), Some(meta.info_hash.to_hex().as_str()));
     assert_eq!(v2.as_deref(), Some(meta.info_hash_v2.unwrap().to_hex().as_str()));
+}
+
+// ---------- M6 Task 6：会话层端到端（制作 → 加入会话 → 互相传输） ----------
+
+use std::net::SocketAddr;
+
+use rust_torrent::session::{AddTorrentOptions, Session, SessionClient, SessionConfig, TorrentState};
+
+/// 取一个当前空闲的回环端口（仅用于测试，存在极小的重用竞态）。
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("local addr").port()
+}
+
+/// 制作的种子加入会话后，本地 leecher 能经 tracker 下载到完全一致的内容。
+///
+/// seeder 与 leecher 使用同一份内容，但顶层 tracker 不同：tracker 不参与 info
+/// 字典，因此两者 info hash 相同；seeder 不带 tracker，避免自己向 tracker 通告
+/// 自己而建立自连接。
+#[tokio::test]
+async fn created_torrent_can_be_added_and_seeded() {
+    let source = TempDir::new("rust_torrent_m6_create_seed_src");
+    let payload: Vec<u8> = (0..90_000u32).map(|i| (i % 251) as u8).collect();
+    source.write("data.bin", &payload);
+    let files = vec![(PathBuf::from("data.bin"), payload.len() as u64)];
+
+    // seeder 会话先绑定端口，tracker 需要返回它的入站地址。
+    let seeder = Session::new(SessionConfig {
+        listen_port: free_port(),
+        ..SessionConfig::default()
+    });
+    let seeder_port = seeder.listen_port().expect("seeder listener should be bound");
+    let (tracker_addr, _requests, tracker_task) = common::spawn_http_tracker(vec![SocketAddr::from(
+        ([127, 0, 0, 1], seeder_port),
+    )])
+    .await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+
+    // 同一份内容制作两次：seeder 版不带 tracker，leecher 版带本地 tracker。
+    let mut seeder_options = base_options(TorrentVersion::V1, 32_768);
+    seeder_options.trackers = Vec::new();
+    let seeder_bytes = create_torrent(&source.path, &files, &seeder_options, &mut |_, _| {})
+        .expect("create seeder torrent");
+
+    let mut leecher_options = base_options(TorrentVersion::V1, 32_768);
+    leecher_options.trackers = vec![tracker_url.clone()];
+    let leecher_bytes = create_torrent(&source.path, &files, &leecher_options, &mut |_, _| {})
+        .expect("create leecher torrent");
+
+    // tracker 不在 info 字典内：两个种子必须指向同一 info hash。
+    let (seeder_v1, _) = created_info_hashes(&seeder_bytes);
+    let (leecher_v1, _) = created_info_hashes(&leecher_bytes);
+    assert_eq!(
+        seeder_v1, leecher_v1,
+        "同一内容制作的种子应具有相同 info hash"
+    );
+
+    // seeder：把 .torrent 字节加入会话；保存目录取源目录的父目录，数据已在位。
+    let parent = source
+        .path
+        .parent()
+        .expect("source parent")
+        .to_path_buf();
+    let client = SessionClient::spawn(seeder);
+    let seeder_reply = client
+        .add_torrent_bytes(seeder_bytes, AddTorrentOptions::new(parent))
+        .expect("send add_torrent_bytes");
+    let seeder_id = seeder_reply
+        .await
+        .expect("add_torrent_bytes reply")
+        .expect("seeder torrent should be added");
+
+    // 等待 seeder 完成校验并进入做种状态。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let state = client
+            .snapshot_receiver()
+            .borrow()
+            .torrents
+            .iter()
+            .find(|status| status.id == seeder_id)
+            .map(|status| status.state);
+        if state == Some(TorrentState::Completed) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "seeder 未在超时内进入做种状态，最后状态: {state:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // leecher：用带 tracker 的同一份种子从 seeder 下载。
+    let leecher_dir = TempDir::new("rust_torrent_m6_create_leecher_dir");
+    let leecher_meta = TorrentMeta::from_bytes(&leecher_bytes).expect("parse leecher torrent");
+    let leecher = Session::new(SessionConfig::default());
+    let leecher_id = leecher
+        .add_torrent(leecher_meta, leecher_dir.path.clone())
+        .expect("add leecher torrent");
+    leecher
+        .wait_for_completion(leecher_id, std::time::Duration::from_secs(30))
+        .await
+        .expect("leecher should download from seeder");
+
+    let name = source
+        .path
+        .file_name()
+        .expect("source name")
+        .to_string_lossy()
+        .into_owned();
+    let downloaded = std::fs::read(leecher_dir.path.join(&name).join("data.bin"))
+        .expect("leecher downloaded file");
+    assert_eq!(
+        downloaded, payload,
+        "leecher 下载内容应与源内容完全一致"
+    );
+
+    tracker_task.abort();
+}
+
+/// v2-only 种子与 v2 peer 的互传依赖 BEP 52 的 80 字节 v2 握手与 v2 分片传输，
+/// 会话层（`src/session/peer.rs`）目前尚未接入，因此本用例暂不参与默认运行。
+#[tokio::test]
+#[ignore = "会话层尚未接入 BEP 52 v2 握手与 v2 分片传输，v2-only 种子暂不能与 v2 peer 互传"]
+async fn created_v2_torrent_is_downloadable_by_v2_peer() {
+    let source = TempDir::new("rust_torrent_m6_create_v2_peer_src");
+    let payload: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    source.write("data.bin", &payload);
+    let files = vec![(PathBuf::from("data.bin"), payload.len() as u64)];
+
+    let mut options = base_options(TorrentVersion::V2, 32_768);
+    options.trackers = vec!["http://127.0.0.1:1/announce".to_owned()];
+    let bytes = create_torrent(&source.path, &files, &options, &mut |_, _| {})
+        .expect("create v2 torrent");
+    let (v1, v2) = created_info_hashes(&bytes);
+    assert!(v1.is_none(), "v2-only 种子不应有 v1 info hash");
+    assert!(v2.is_some(), "v2-only 种子应有 v2 info hash");
+
+    let meta = TorrentMeta::from_bytes(&bytes).expect("parse v2 torrent");
+    assert!(meta.is_v2_only());
+
+    let leecher_dir = TempDir::new("rust_torrent_m6_create_v2_peer_dir");
+    let leecher = Session::new(SessionConfig::default());
+    let leecher_id = leecher
+        .add_torrent(meta, leecher_dir.path.clone())
+        .expect("add v2 torrent");
+    leecher
+        .wait_for_completion(leecher_id, std::time::Duration::from_secs(30))
+        .await
+        .expect("v2 download should complete");
+
+    let name = source
+        .path
+        .file_name()
+        .expect("source name")
+        .to_string_lossy()
+        .into_owned();
+    let downloaded =
+        std::fs::read(leecher_dir.path.join(&name).join("data.bin")).expect("downloaded file");
+    assert_eq!(downloaded, payload);
 }

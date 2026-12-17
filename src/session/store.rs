@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BandwidthSchedule, EncryptionPolicy, SessionConfig, meta, portmap, proxy, rss, stats,
+    BandwidthSchedule, EncryptionPolicy, LogLevel, SessionConfig, meta, portmap, proxy, rss, stats,
 };
 use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
 use crate::storage::StorageError;
@@ -116,6 +116,12 @@ struct StoredConfig {
     /// 搜索插件目录（缺省 None = 使用默认 `search/plugins`）。
     #[serde(default)]
     search_plugin_dir: Option<PathBuf>,
+    /// 是否把日志写入文件（缺省 false）。
+    #[serde(default)]
+    log_to_file: bool,
+    /// 最低日志级别（缺省 `info`）。
+    #[serde(default)]
+    log_level: LogLevel,
 }
 
 impl Default for StoredConfig {
@@ -158,6 +164,8 @@ impl StoredConfig {
             rss_rules: config.rss_rules.clone(),
             rss_allow_private: config.rss_allow_private,
             search_plugin_dir: config.search_plugin_dir.clone(),
+            log_to_file: config.log_to_file,
+            log_level: config.log_level,
         }
     }
 
@@ -202,6 +210,8 @@ impl StoredConfig {
             rss_rules: self.rss_rules.clone(),
             rss_allow_private: self.rss_allow_private,
             search_plugin_dir: self.search_plugin_dir.clone(),
+            log_to_file: self.log_to_file,
+            log_level: self.log_level,
         }
     }
 }

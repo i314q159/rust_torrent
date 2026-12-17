@@ -14,11 +14,11 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 
 use super::{
-    AddTorrentOptions, AutoRule, BandwidthSchedule, ResolvedLimits, RssFeedConfig, RssItemStatus,
-    RssRule, Session, SessionConfig, SessionError, SessionEvent, SessionSnapshot, TorrentDetails,
-    TorrentId,
+    AddTorrentOptions, AutoRule, BandwidthSchedule, LogEntry, LogLevel, ResolvedLimits,
+    RssFeedConfig, RssItemStatus, RssRule, SearchPluginInfo, SearchResult, Session, SessionConfig,
+    SessionError, SessionEvent, SessionSnapshot, SessionStats, TorrentDetails, TorrentId,
 };
-use crate::metainfo::{MagnetLink, TorrentMeta};
+use crate::metainfo::{CreateOptions, MagnetLink, TorrentMeta};
 use crate::picker::FilePriority;
 
 /// .torrent 字节上限（本地文件与远端下载共用）。
@@ -54,6 +54,19 @@ pub fn parse_add_source(text: &str) -> Result<AddTorrentSource, String> {
         return Ok(AddTorrentSource::Url(trimmed.to_owned()));
     }
     Err("source must be a magnet link or an http(s) URL".to_owned())
+}
+
+/// 种子制作结果（UI 用于保存 .torrent 或直接加入会话）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedTorrent {
+    /// 生成的 .torrent 字节（bencode）。
+    pub bytes: Vec<u8>,
+    /// 建议的文件名（种子内的名称）。
+    pub suggested_name: String,
+    /// v1 info hash（小写 hex；v2-only 种子为 `None`）。
+    pub info_hash_v1: Option<String>,
+    /// v2 info hash（小写 hex；v1-only 种子为 `None`）。
+    pub info_hash_v2: Option<String>,
 }
 
 /// 单个文件的预览信息（用于添加任务前的 .torrent 检查）。
@@ -297,6 +310,59 @@ enum Command {
         id: TorrentId,
         reply: oneshot::Sender<Option<TorrentDetails>>,
     },
+    /// 查询已加载的搜索插件列表。
+    SearchPlugins {
+        reply: oneshot::Sender<Vec<SearchPluginInfo>>,
+    },
+    /// 执行一次搜索（HTTP I/O 在派生任务中执行，不阻塞命令 actor）。
+    Search {
+        plugin_name: String,
+        query: String,
+        category: Option<String>,
+        reply: oneshot::Sender<Result<Vec<SearchResult>, SessionError>>,
+    },
+    /// 把一条搜索结果加入会话（URL 抓取在派生任务中执行）。
+    AddSearchResult {
+        result: SearchResult,
+        options: AddTorrentOptions,
+        reply: oneshot::Sender<Result<TorrentId, SessionError>>,
+    },
+    /// 制作 .torrent（哈希计算在 spawn_blocking 中执行，不阻塞命令 actor）。
+    CreateTorrent {
+        root: PathBuf,
+        files: Vec<(PathBuf, u64)>,
+        options: CreateOptions,
+        reply: oneshot::Sender<Result<CreatedTorrent, SessionError>>,
+    },
+    /// 把 .torrent 字节加入会话。
+    AddTorrentBytes {
+        bytes: Vec<u8>,
+        options: AddTorrentOptions,
+        reply: oneshot::Sender<Result<TorrentId, SessionError>>,
+    },
+    /// 查询日志。
+    Logs {
+        since_id: u64,
+        min_level: LogLevel,
+        reply: oneshot::Sender<Vec<LogEntry>>,
+    },
+    /// 设置最低日志级别。
+    SetLogLevel {
+        level: LogLevel,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    /// 查询统计快照。
+    Stats {
+        reply: oneshot::Sender<SessionStats>,
+    },
+    /// 导出统计文本。
+    ExportStatsText {
+        reply: oneshot::Sender<String>,
+    },
+    /// 导出统计 CSV。
+    ExportStatsCsv {
+        reply: oneshot::Sender<String>,
+    },
     /// 测试专用：在 actor 内触发 panic，验证 panic 隔离（BF-CMD-02）。
     PanicForTest {
         reply: oneshot::Sender<Result<(), SessionError>>,
@@ -305,19 +371,30 @@ enum Command {
 
 /// 同步命令的 panic 隔离：catch_unwind 捕获 panic 并回复 `Internal` 错误，
 /// 保证 actor 循环不被单条命令的 panic 拖垮（BF-CMD-02）。
+///
+/// 命令失败会写入结构化日志（命令失败埋点）。
 fn reply_result<T>(
+    session: &Arc<Session>,
+    name: &str,
     reply: oneshot::Sender<Result<T, SessionError>>,
     action: impl FnOnce() -> Result<T, SessionError>,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).unwrap_or_else(
         |_| Err(SessionError::Internal("command panicked; actor continued".to_owned())),
     );
+    if let Err(err) = &result {
+        session.log_command_failure(name, err);
+    }
     let _ = reply.send(result);
 }
 
 /// 派生命令任务的 panic 隔离：工作任务 panic/被取消时把 JoinError 映射为 `Internal` 回复，
 /// 调用方恰好收到一次回复，且不影响串行 actor 循环（BF-CMD-02）。
+///
+/// 命令失败会写入结构化日志（命令失败埋点）。
 fn spawn_command_task<T: Send + 'static>(
+    session: Arc<Session>,
+    name: &'static str,
     reply: oneshot::Sender<Result<T, SessionError>>,
     work: impl std::future::Future<Output = Result<T, SessionError>> + Send + 'static,
 ) {
@@ -329,8 +406,39 @@ fn spawn_command_task<T: Send + 'static>(
                 "command task panicked or was cancelled: {join_error}"
             ))),
         };
+        if let Err(err) = &result {
+            session.log_command_failure(name, err);
+        }
         let _ = reply.send(result);
     });
+}
+
+/// 制作 .torrent 并组装 `[CreatedTorrent]`（同步阻塞实现，应在 spawn_blocking 中调用）。
+fn create_torrent_bytes(
+    root: PathBuf,
+    files: Vec<(PathBuf, u64)>,
+    options: CreateOptions,
+) -> Result<CreatedTorrent, SessionError> {
+    let mut progress = |_done: u64, _total: u64| {};
+    let bytes = crate::metainfo::create::create_torrent(&root, &files, &options, &mut progress)
+        .map_err(|err| SessionError::InvalidTorrent(err.to_string()))?;
+    let (info_hash_v1, info_hash_v2) = crate::metainfo::create::created_info_hashes(&bytes);
+    let suggested_name = TorrentMeta::from_bytes(&bytes)
+        .map(|meta| meta.name)
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            root.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "torrent".to_owned());
+    Ok(CreatedTorrent {
+        bytes,
+        suggested_name,
+        info_hash_v1,
+        info_hash_v2,
+    })
 }
 
 /// 将非阻塞投递失败映射为错误：队列满 → Busy，接收端关闭 → ChannelClosed。
@@ -677,6 +785,111 @@ impl SessionClient {
         self.send(move |reply| Command::Details { id, reply })
     }
 
+    // ---- M6 Task 4：搜索 ----------------------------------------------------
+
+    /// 查询已加载的搜索插件列表（目录缺省为 `search/plugins`）。
+    pub fn search_plugins(
+        &self,
+    ) -> Result<oneshot::Receiver<Vec<SearchPluginInfo>>, SessionError> {
+        self.send(|reply| Command::SearchPlugins { reply })
+    }
+
+    /// 执行一次搜索（HTTP I/O 在派生任务中执行，不阻塞命令 actor）。
+    pub fn search(
+        &self,
+        plugin_name: String,
+        query: String,
+        category: Option<String>,
+    ) -> Result<oneshot::Receiver<Result<Vec<SearchResult>, SessionError>>, SessionError> {
+        self.send(move |reply| Command::Search {
+            plugin_name,
+            query,
+            category,
+            reply,
+        })
+    }
+
+    /// 把一条搜索结果加入会话（URL 结果需要抓取 .torrent，在派生任务中执行）。
+    pub fn add_search_result(
+        &self,
+        result: SearchResult,
+        options: AddTorrentOptions,
+    ) -> Result<oneshot::Receiver<Result<TorrentId, SessionError>>, SessionError> {
+        self.send(move |reply| Command::AddSearchResult {
+            result,
+            options,
+            reply,
+        })
+    }
+
+    // ---- M6 Task 6：种子制作 ------------------------------------------------
+
+    /// 制作 .torrent（哈希计算在 `spawn_blocking` 中执行，不阻塞命令 actor）。
+    pub fn create_torrent(
+        &self,
+        root: PathBuf,
+        files: Vec<(PathBuf, u64)>,
+        options: CreateOptions,
+    ) -> Result<oneshot::Receiver<Result<CreatedTorrent, SessionError>>, SessionError> {
+        self.send(move |reply| Command::CreateTorrent {
+            root,
+            files,
+            options,
+            reply,
+        })
+    }
+
+    /// 把 .torrent 字节加入会话。
+    pub fn add_torrent_bytes(
+        &self,
+        bytes: Vec<u8>,
+        options: AddTorrentOptions,
+    ) -> Result<oneshot::Receiver<Result<TorrentId, SessionError>>, SessionError> {
+        self.send(move |reply| Command::AddTorrentBytes {
+            bytes,
+            options,
+            reply,
+        })
+    }
+
+    // ---- M6 Task 7：日志与统计 ----------------------------------------------
+
+    /// 查询日志（返回 `id > since_id` 且级别不低于 `min_level` 的条目）。
+    pub fn logs(
+        &self,
+        since_id: u64,
+        min_level: LogLevel,
+    ) -> Result<oneshot::Receiver<Vec<LogEntry>>, SessionError> {
+        self.send(move |reply| Command::Logs {
+            since_id,
+            min_level,
+            reply,
+        })
+    }
+
+    /// 设置最低日志级别（持久化到 config.toml）。
+    pub fn set_log_level(
+        &self,
+        level: LogLevel,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetLogLevel { level, reply })
+    }
+
+    /// 查询统计快照（全局累计 + 每任务累计）。
+    pub fn stats(&self) -> Result<oneshot::Receiver<SessionStats>, SessionError> {
+        self.send(|reply| Command::Stats { reply })
+    }
+
+    /// 导出统计为可读文本。
+    pub fn export_stats_text(&self) -> Result<oneshot::Receiver<String>, SessionError> {
+        self.send(|reply| Command::ExportStatsText { reply })
+    }
+
+    /// 导出统计为 CSV。
+    pub fn export_stats_csv(&self) -> Result<oneshot::Receiver<String>, SessionError> {
+        self.send(|reply| Command::ExportStatsCsv { reply })
+    }
+
     /// 测试专用：投递一条必然在 actor 内 panic 的命令，用于验证 BF-CMD-02 的 panic 隔离。
     #[doc(hidden)]
     pub fn panic_for_test(
@@ -698,7 +911,8 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || {
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "add_magnet", reply, move || {
                 session.add_magnet_with_options(magnet, options)
             });
         }
@@ -708,7 +922,8 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            spawn_command_task(reply, async move {
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "add_torrent_file", reply, async move {
                 let parsed = spawn_blocking(move || read_and_parse_torrent_file(path))
                     .await
                     .map_err(|err| {
@@ -723,14 +938,16 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            spawn_command_task(reply, async move {
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "add_torrent_url", reply, async move {
                 let data = fetch_torrent_url(&url).await?;
                 let meta = parse_torrent_meta(&data)?;
                 session.add_torrent_with_options(meta, options)
             });
         }
         Command::InspectTorrent { path, reply } => {
-            spawn_command_task(reply, async move {
+            let logger = Arc::clone(session);
+            spawn_command_task(logger.clone(), "inspect_torrent", reply, async move {
                 let inspected = spawn_blocking(move || {
                     let data = read_torrent_file(&path)?;
                     inspect_torrent_bytes(&data)
@@ -744,15 +961,18 @@ fn handle_command(session: &Arc<Session>, command: Command) {
         }
         Command::Pause { id, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.pause_torrent(id));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "pause", reply, move || session.pause_torrent(id));
         }
         Command::Resume { id, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.resume_torrent(id));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "resume", reply, move || session.resume_torrent(id));
         }
         Command::Recheck { id, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.recheck_torrent(id));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "recheck", reply, move || session.recheck_torrent(id));
         }
         Command::Remove {
             id,
@@ -762,7 +982,8 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             // BF-CMD-01：阻塞删文件（abort/join/spawn_blocking 删除）卸载到派生任务，
             // 完成后再 reply，actor 循环不被删盘阻塞；派生任务同样有 panic 隔离（BF-CMD-02）。
             let session = Arc::clone(session);
-            spawn_command_task(reply, async move {
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "remove", reply, async move {
                 session.remove_torrent_async(id, delete_files).await
             });
         }
@@ -772,7 +993,8 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || {
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_file_priorities", reply, move || {
                 session.set_file_priorities(id, &priorities)
             });
         }
@@ -782,43 +1004,53 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_category(id, category));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_category", reply, move || session.set_category(id, category));
         }
         Command::AddTags { id, tags, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.add_tags(id, &tags));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "add_tags", reply, move || session.add_tags(id, &tags));
         }
         Command::RemoveTags { id, tags, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.remove_tags(id, &tags));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "remove_tags", reply, move || session.remove_tags(id, &tags));
         }
         Command::SetCategories { categories, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_categories(categories));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_categories", reply, move || session.set_categories(categories));
         }
         Command::SetAutoRules { rules, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_auto_rules(rules));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_auto_rules", reply, move || session.set_auto_rules(rules));
         }
         Command::ApplyAutoRules { reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || Ok(session.apply_auto_rules_to_existing()));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "apply_auto_rules", reply, move || Ok(session.apply_auto_rules_to_existing()));
         }
         Command::UpdateConfig { config, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.apply_config(config));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "update_config", reply, move || session.apply_config(config));
         }
         Command::SetSchedule { schedule, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_schedule(schedule));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_schedule", reply, move || session.set_schedule(schedule));
         }
         Command::SetAltLimits { enabled, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_alt_limits(enabled));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_alt_limits", reply, move || session.set_alt_limits(enabled));
         }
         Command::ToggleAltLimits { reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.toggle_alt_limits());
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "toggle_alt_limits", reply, move || session.toggle_alt_limits());
         }
         Command::SetAltLimitsValues {
             download,
@@ -826,7 +1058,10 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             reply,
         } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_alt_limits_values(download, upload));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_alt_limits_values", reply, move || {
+                session.set_alt_limits_values(download, upload)
+            });
         }
         Command::ScheduleDecision { reply } => {
             let session = Arc::clone(session);
@@ -838,11 +1073,17 @@ fn handle_command(session: &Arc<Session>, command: Command) {
         }
         Command::SetRssFeeds { feeds, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_rss_feeds(feeds));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_rss_feeds", reply, move || {
+                session.set_rss_feeds(feeds)
+            });
         }
         Command::SetRssRules { rules, reply } => {
             let session = Arc::clone(session);
-            reply_result(reply, move || session.set_rss_rules(rules));
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_rss_rules", reply, move || {
+                session.set_rss_rules(rules)
+            });
         }
         Command::RssFeeds { reply } => {
             let session = Arc::clone(session);
@@ -879,7 +1120,10 @@ fn handle_command(session: &Arc<Session>, command: Command) {
         Command::RefreshRss { feed_id, reply } => {
             // 抓取涉及网络 I/O：派生独立任务执行，命令 actor 继续服务其他命令。
             let session = Arc::clone(session);
-            spawn_command_task(reply, async move { session.refresh_rss(feed_id).await });
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "refresh_rss", reply, async move {
+                session.refresh_rss(feed_id).await
+            });
         }
         Command::RssDownload {
             feed_id,
@@ -888,7 +1132,10 @@ fn handle_command(session: &Arc<Session>, command: Command) {
         } => {
             // 抓取涉及网络 I/O：派生独立任务执行，命令 actor 继续服务其他命令。
             let session = Arc::clone(session);
-            spawn_command_task(reply, async move { session.rss_download(feed_id, &guid).await });
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "rss_download", reply, async move {
+                session.rss_download(feed_id, &guid).await
+            });
         }
         Command::Details { id, reply } => {
             let session = Arc::clone(session);
@@ -900,9 +1147,112 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             let _ = reply.send(details);
         }
         Command::PanicForTest { reply } => {
-            reply_result(reply, || -> Result<(), SessionError> {
+            let logger = Arc::clone(session);
+            reply_result(&logger, "panic_for_test", reply, || -> Result<(), SessionError> {
                 panic!("injected panic for actor isolation regression test");
             });
+        }
+        Command::SearchPlugins { reply } => {
+            let session = Arc::clone(session);
+            let plugins = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.search_plugins()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(plugins);
+        }
+        Command::Search {
+            plugin_name,
+            query,
+            category,
+            reply,
+        } => {
+            // 搜索涉及 HTTP I/O：派生独立任务执行，命令 actor 继续服务其他命令。
+            let session = Arc::clone(session);
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "search", reply, async move {
+                session
+                    .search(&plugin_name, &query, category.as_deref())
+                    .await
+            });
+        }
+        Command::AddSearchResult {
+            result,
+            options,
+            reply,
+        } => {
+            // URL 结果需要抓取 .torrent：派生独立任务执行。
+            let session = Arc::clone(session);
+            let logger = Arc::clone(&session);
+            spawn_command_task(logger.clone(), "add_search_result", reply, async move {
+                session.add_search_result(&result, options).await
+            });
+        }
+        Command::CreateTorrent {
+            root,
+            files,
+            options,
+            reply,
+        } => {
+            // 哈希计算是 CPU/磁盘密集操作：卸载到 spawn_blocking，不阻塞命令 actor。
+            let logger = Arc::clone(session);
+            spawn_command_task(logger.clone(), "create_torrent", reply, async move {
+                spawn_blocking(move || create_torrent_bytes(root, files, options))
+                    .await
+                    .map_err(|err| {
+                        SessionError::Internal(format!("create torrent task failed: {err}"))
+                    })?
+            });
+        }
+        Command::AddTorrentBytes { bytes, options, reply } => {
+            let session = Arc::clone(session);
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "add_torrent_bytes", reply, move || {
+                let meta = parse_torrent_meta(&bytes)?;
+                session.add_torrent_with_options(meta, options)
+            });
+        }
+        Command::Logs {
+            since_id,
+            min_level,
+            reply,
+        } => {
+            let session = Arc::clone(session);
+            let entries = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.logs(since_id, min_level)
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(entries);
+        }
+        Command::SetLogLevel { level, reply } => {
+            let session = Arc::clone(session);
+            let logger = Arc::clone(&session);
+            reply_result(&logger, "set_log_level", reply, move || {
+                session.set_log_level(level)
+            });
+        }
+        Command::Stats { reply } => {
+            let session = Arc::clone(session);
+            let stats = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.stats()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(stats);
+        }
+        Command::ExportStatsText { reply } => {
+            let session = Arc::clone(session);
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.stats().export_text()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(text);
+        }
+        Command::ExportStatsCsv { reply } => {
+            let session = Arc::clone(session);
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.stats().export_csv()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(text);
         }
     }
 }

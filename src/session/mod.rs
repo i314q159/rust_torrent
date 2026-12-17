@@ -6,7 +6,8 @@ mod details;
 mod dht_service;
 mod inbound;
 mod ipfilter;
-mod log;
+/// M6 Task 7：结构化日志（环形缓冲 + 文件轮转）；会话层公开供 UI 与集成测试使用。
+pub mod log;
 mod meta;
 mod peer;
 mod portmap;
@@ -14,11 +15,13 @@ mod proxy;
 mod rate;
 mod rss;
 mod scheduler;
-mod search;
+/// M6 Task 4：搜索插件引擎（RSS/JSON）。
+pub mod search;
 pub mod store;
 
 use chrono::{Local, NaiveDateTime};
-mod stats;
+/// M6 Task 7：每任务/全局累计统计与导出。
+pub mod stats;
 mod torrent;
 mod webseed;
 
@@ -26,8 +29,9 @@ mod webseed;
 mod tests;
 
 pub use client::{
-    AddTorrentSource, FilePreview, MAX_TORRENT_BYTES, SessionClient, TORRENT_URL_TIMEOUT,
-    TorrentInspection, fetch_torrent_url, inspect_torrent_bytes, parse_add_source,
+    AddTorrentSource, CreatedTorrent, FilePreview, MAX_TORRENT_BYTES, SessionClient,
+    TORRENT_URL_TIMEOUT, TorrentInspection, fetch_torrent_url, inspect_torrent_bytes,
+    parse_add_source,
 };
 pub use details::{
     FileDetails, PeerDetails, PeerSource, SessionEvent, TorrentDetails, TrackerDetails, Transport,
@@ -46,6 +50,10 @@ pub use rss::{
 pub use search::{
     PluginKind, SearchError, SearchPlugin, SearchPluginInfo, SearchResult,
 };
+/// M6 Task 7：结构化日志数据模型（会话层再导出）。
+pub use log::{DEFAULT_LOG_CAPACITY, LogEntry, LogLevel, LogService, MAX_MESSAGE_BYTES};
+/// M6 Task 7：累计统计数据模型（会话层再导出）。
+pub use stats::{GlobalStats, SessionStats, TaskStats, TaskStatsRow};
 // M5 Task 12/13 接缝：把私有子模块中的配置类型再导出到 session 根，供 UI 与后续任务命名。
 pub use portmap::{MappingResult, PortMappingMode};
 pub use proxy::{ProxyConfig, ProxyKind};
@@ -95,6 +103,8 @@ use self::store::{Persistence, ResumeData, StoreError, RESUME_VERSION, pack_bitf
 
 /// 默认监听/通告端口（M5 Task 1 起真正监听入站 TCP 连接）。
 pub const DEFAULT_LISTEN_PORT: u16 = 6881;
+/// 搜索插件默认目录（相对当前工作目录解析）。
+pub const DEFAULT_SEARCH_PLUGIN_DIR: &str = "search/plugins";
 pub const DEFAULT_MAX_ACTIVE_DOWNLOADS: usize = 3;
 pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
 /// 每任务默认最大连接数（硬上限 200）。
@@ -207,6 +217,10 @@ pub struct SessionConfig {
     pub rss_allow_private: bool,
     /// 搜索插件目录（相对路径按当前工作目录解析；缺省为 `search/plugins`）。
     pub search_plugin_dir: Option<PathBuf>,
+    /// 是否把日志同时写入文件（`<数据目录>/logs/rust_torrent.log`；默认关闭）。
+    pub log_to_file: bool,
+    /// 最低记录级别：低于该级别的日志不进入环形缓冲（默认 `info`）。
+    pub log_level: LogLevel,
 }
 
 impl Default for SessionConfig {
@@ -243,6 +257,8 @@ impl Default for SessionConfig {
             rss_rules: Vec::new(),
             rss_allow_private: false,
             search_plugin_dir: None,
+            log_to_file: false,
+            log_level: LogLevel::Info,
         }
     }
 }
@@ -314,6 +330,10 @@ pub struct TorrentStatus {
     pub category: Option<String>,
     /// 任务标签（升序去重）。
     pub tags: Vec<String>,
+    /// 累计做种时长（秒）；仅在处于做种状态时增长。
+    pub seeding_seconds: u64,
+    /// 累计完成次数（下载完成一次加一）。
+    pub completed_count: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -412,9 +432,10 @@ struct TorrentEntry {
 }
 
 impl TorrentEntry {
-    fn persist_target(&self) -> Option<PersistTarget> {
+    fn persist_target(&self, id: TorrentId) -> Option<PersistTarget> {
         match (&self.meta, &self.storage) {
             (Some(meta), Some(storage)) => Some(PersistTarget::Torrent {
+                id,
                 meta: meta.clone(),
                 storage: Arc::clone(storage),
                 priorities: self.priorities.clone(),
@@ -435,6 +456,7 @@ impl TorrentEntry {
 /// 持久化暂停状态时所需的条目快照（在锁内克隆，锁外/持代际锁写盘）。
 enum PersistTarget {
     Torrent {
+        id: TorrentId,
         meta: TorrentMeta,
         storage: Arc<TorrentStorage>,
         priorities: Vec<FilePriority>,
@@ -490,6 +512,8 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 /// 带宽调度求值周期：每秒一次（与 qBittorrent 调度精度一致）。
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
+/// 全局统计持久化节流间隔：两次 stats.json 落盘的最小间隔。
+const STATS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 已启动的 DHT 节点与后台服务循环；`service` Drop 时会中止循环任务。
 struct DhtRuntime {
@@ -561,6 +585,38 @@ struct SessionInner {
     rss_test_hooks: Mutex<RssTestHooks>,
     /// 已加载的搜索插件引擎（目录不存在时为空）。
     search_engine: Mutex<Option<search::SearchEngine>>,
+    /// 结构化日志服务（内存环形缓冲 + 可选文件输出端）。
+    log_service: Mutex<log::LogService>,
+    /// 当前最低记录级别：低于该级别的日志不进入缓冲。
+    log_min_level: Mutex<LogLevel>,
+    /// 日志文件路径（`<数据目录>/logs/rust_torrent.log`）。
+    log_path: PathBuf,
+    /// 每任务累计统计记账（按任务 id）。
+    task_accounting: Mutex<BTreeMap<TorrentId, TaskAccounting>>,
+    /// 全局累计统计（持久化到 `stats.json`）。
+    global_stats: Mutex<stats::GlobalStats>,
+    /// 上次统计结算时刻（累计做种时长与运行时长用）。
+    stats_tick: Mutex<Instant>,
+    /// 会话累计时长（用于全局 total_uptime_seconds）。
+    stats_elapsed: Mutex<Duration>,
+    /// 上次持久化全局统计的时刻。
+    stats_saved_at: Mutex<Instant>,
+    /// tracker 通告消息镜像（用于通告结果埋点）。
+    tracker_messages: Mutex<BTreeMap<(TorrentId, String), String>>,
+}
+
+/// 每任务累计统计的内部记账状态。
+///
+/// `stats` 为累计值（写入 resume 的 `stats` 字段）；`last_uploaded` /
+/// `last_downloaded` 记录上次观测到的任务累计字节，用于把任务状态里的累计值
+/// 换算成本次结算区间内的增量（任务重启后累计值归零也不会误算增量）。
+#[derive(Debug, Clone, Default)]
+struct TaskAccounting {
+    stats: stats::TaskStats,
+    last_uploaded: u64,
+    last_downloaded: u64,
+    /// 做种时长累计（毫秒）；只在整秒边界折算进 stats.seeding_seconds。
+    seeding_millis: u64,
 }
 
 /// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
@@ -594,7 +650,52 @@ fn transition_events(old: Option<&TorrentStatus>, new: &TorrentStatus) -> Vec<Se
 }
 
 impl SessionInner {
+    /// 广播会话事件并写入一条结构化日志（复用现有事件类型，不新增事件）。
     fn emit_event(&self, event: SessionEvent) {
+        match &event {
+            SessionEvent::TorrentAdded { id, name } => {
+                self.record_torrent_added();
+                self.log(
+                    LogLevel::Info,
+                    "session",
+                    Some(*id),
+                    format!("task added: {name}"),
+                );
+            }
+            SessionEvent::MetadataLoaded { id, name } => {
+                self.log(
+                    LogLevel::Info,
+                    "session",
+                    Some(*id),
+                    format!("metadata loaded: {name}"),
+                );
+            }
+            SessionEvent::Completed { id, name } => {
+                self.record_completion(*id);
+                self.log(
+                    LogLevel::Info,
+                    "session",
+                    Some(*id),
+                    format!("task completed: {name}"),
+                );
+            }
+            SessionEvent::Error { id, name, message } => {
+                self.log(
+                    LogLevel::Error,
+                    "session",
+                    Some(*id),
+                    format!("{name}: {message}"),
+                );
+            }
+            SessionEvent::Removed { id, name } => {
+                self.log(
+                    LogLevel::Info,
+                    "session",
+                    Some(*id),
+                    format!("task removed: {name}"),
+                );
+            }
+        }
         let _ = self.events_tx.send(event);
     }
 
@@ -610,6 +711,12 @@ impl SessionInner {
                 return;
             };
             let events = transition_events(statuses.get(&status.id), &status);
+            let mut status = status;
+            if let Some(existing) = statuses.get(&status.id) {
+                status.seeding_seconds = existing.seeding_seconds;
+                status.completed_count = existing.completed_count;
+            }
+            self.log_status_change(statuses.get(&status.id), &status);
             statuses.insert(status.id, status);
             events
         };
@@ -640,7 +747,13 @@ impl SessionInner {
                 status.category = category;
                 status.tags = tags;
             }
+            // 累计做种时长/完成次数由统计结算维护，任务状态发布不得覆盖。
+            if let Some(existing) = statuses.get(&status.id) {
+                status.seeding_seconds = existing.seeding_seconds;
+                status.completed_count = existing.completed_count;
+            }
             let events = transition_events(statuses.get(&status.id), &status);
+            self.log_status_change(statuses.get(&status.id), &status);
             statuses.insert(status.id, status);
             events
         };
@@ -804,9 +917,20 @@ impl SessionInner {
     }
 
     /// 写入 DHT 状态描述（`None` 表示已启用且无异常）。
+    ///
+    /// 状态变化时写入一条结构化日志（DHT 状态变化埋点）。
     fn set_dht_status(&self, status: Option<String>) {
-        if let Ok(mut current) = self.dht_status.lock() {
-            *current = status;
+        let changed = {
+            let Ok(mut current) = self.dht_status.lock() else {
+                return;
+            };
+            let changed = *current != status;
+            *current = status.clone();
+            changed
+        };
+        if changed {
+            let message = status.unwrap_or_else(|| "已启用".to_owned());
+            self.log(LogLevel::Info, "dht", None, format!("status: {message}"));
         }
     }
 
@@ -971,6 +1095,7 @@ impl SessionInner {
     ) -> Result<(), StoreError> {
         match target {
             PersistTarget::Torrent {
+                id,
                 meta,
                 storage,
                 priorities,
@@ -981,6 +1106,7 @@ impl SessionInner {
                 let piece_count = storage.piece_count() as usize;
                 let owned = self.load_resume_owned(meta, piece_count);
                 self.save_progress(
+                    *id,
                     meta,
                     storage,
                     &owned,
@@ -1011,11 +1137,12 @@ impl SessionInner {
         }
     }
 
-    /// 保存当前已校验分片位图、文件元数据、文件优先级、暂停标志与类别/标签到
-    /// resume 文件；无持久化目录时为空操作。
+    /// 保存当前已校验分片位图、文件元数据、文件优先级、暂停标志、类别/标签与
+    /// 每任务累计统计到 resume 文件；无持久化目录时为空操作。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn save_progress(
         &self,
+        id: TorrentId,
         meta: &TorrentMeta,
         storage: &TorrentStorage,
         owned: &[bool],
@@ -1029,6 +1156,12 @@ impl SessionInner {
             return Ok(());
         };
         let files = storage.file_stats()?;
+        let task_stats = self
+            .task_accounting
+            .lock()
+            .ok()
+            .and_then(|accounting| accounting.get(&id).map(|entry| entry.stats.clone()))
+            .unwrap_or_default();
         let resume = ResumeData {
             version: RESUME_VERSION,
             info_hash: meta.info_hash.to_hex(),
@@ -1049,7 +1182,7 @@ impl SessionInner {
             paused,
             category: category.map(str::to_owned),
             tags: tags.to_vec(),
-            stats: stats::TaskStats::default(),
+            stats: task_stats,
         };
         persistence.save_resume(&resume)
     }
@@ -1107,6 +1240,336 @@ impl SessionInner {
             .ok()
             .and_then(|engine| engine.as_ref().map(|engine| engine.plugin_infos()))
             .unwrap_or_default()
+    }
+
+    // ---- M6 Task 7：结构化日志 -------------------------------------------------
+
+    /// 写入一条结构化日志：低于当前最低记录级别的日志被直接丢弃。
+    ///
+    /// 永不 panic：锁中毒时静默跳过；文件写入失败由 log::LogService 自行计数。
+    fn log(
+        &self,
+        level: LogLevel,
+        target: &'static str,
+        torrent: Option<TorrentId>,
+        message: impl AsRef<str>,
+    ) {
+        let min = self
+            .log_min_level
+            .lock()
+            .map(|level| *level)
+            .unwrap_or(LogLevel::Info);
+        if level < min {
+            return;
+        }
+        if let Ok(mut service) = self.log_service.lock() {
+            service.push(level, target, torrent, message.as_ref());
+        }
+    }
+
+    /// 当前最低记录级别。
+    fn log_min_level(&self) -> LogLevel {
+        self.log_min_level
+            .lock()
+            .map(|level| *level)
+            .unwrap_or(LogLevel::Info)
+    }
+
+    /// 设置最低记录级别（不落盘；持久化由 Session::set_log_level 负责）。
+    fn set_log_min_level(&self, level: LogLevel) {
+        if let Ok(mut slot) = self.log_min_level.lock() {
+            *slot = level;
+        }
+    }
+
+    /// 安装或移除日志文件输出端。
+    ///
+    /// 打开失败只记录警告并保持无文件输出，不影响会话可用性。
+    fn install_log_sink(&self, enabled: bool) {
+        if !enabled {
+            if let Ok(mut service) = self.log_service.lock() {
+                service.set_sink(None);
+            }
+            return;
+        }
+        let path = self.log_path.clone();
+        match log::LogFileSink::open(&path) {
+            Ok(sink) => {
+                if let Ok(mut service) = self.log_service.lock() {
+                    service.set_sink(Some(sink));
+                }
+                self.log(
+                    LogLevel::Info,
+                    "log",
+                    None,
+                    format!("log file enabled: {}", path.display()),
+                );
+            }
+            Err(err) => {
+                self.log(
+                    LogLevel::Warn,
+                    "log",
+                    None,
+                    format!("failed to open log file {}: {err}", path.display()),
+                );
+            }
+        }
+    }
+
+    /// 任务状态跃迁埋点：状态变化与 peer 连接/断开。
+    fn log_status_change(&self, old: Option<&TorrentStatus>, new: &TorrentStatus) {
+        let Some(old) = old else {
+            return;
+        };
+        if old.state != new.state {
+            self.log(
+                LogLevel::Info,
+                "session",
+                Some(new.id),
+                format!("state: {:?} -> {:?}", old.state, new.state),
+            );
+        }
+        if old.connected_peers != new.connected_peers {
+            let message = if new.connected_peers > old.connected_peers {
+                format!(
+                    "peer connected ({} -> {})",
+                    old.connected_peers, new.connected_peers
+                )
+            } else {
+                format!(
+                    "peer disconnected ({} -> {})",
+                    old.connected_peers, new.connected_peers
+                )
+            };
+            self.log(LogLevel::Info, "session", Some(new.id), message);
+        }
+    }
+
+    /// tracker 通告结果埋点：对比详情中的通告消息，变化时记录一条日志。
+    ///
+    /// 详情锁与条目锁不同时持有（先复制句柄再逐个加锁），避免与其他路径的
+    /// generations -> statuses -> entries 锁序冲突。
+    fn log_tracker_updates(&self) {
+        let handles: Vec<(TorrentId, Arc<Mutex<TorrentDetails>>)> = {
+            let Ok(entries) = self.entries.lock() else {
+                return;
+            };
+            entries
+                .iter()
+                .map(|(id, entry)| (*id, Arc::clone(&entry.details)))
+                .collect()
+        };
+        let mut current: BTreeMap<(TorrentId, String), String> = BTreeMap::new();
+        for (id, details) in handles {
+            let Ok(guard) = details.lock() else {
+                continue;
+            };
+            for tracker in &guard.trackers {
+                current.insert((id, tracker.url.clone()), tracker.message.clone());
+            }
+        }
+        let Ok(mut previous) = self.tracker_messages.lock() else {
+            return;
+        };
+        for ((id, url), message) in &current {
+            match previous.get(&(*id, url.clone())) {
+                Some(old) if old == message => {}
+                Some(old) => self.log(
+                    LogLevel::Info,
+                    "tracker",
+                    Some(*id),
+                    format!("{url}: {old} -> {message}"),
+                ),
+                None => self.log(
+                    LogLevel::Info,
+                    "tracker",
+                    Some(*id),
+                    format!("{url}: {message}"),
+                ),
+            }
+        }
+        *previous = current;
+    }
+
+    // ---- M6 Task 7：累计统计 -------------------------------------------------
+
+    /// 记录一次任务完成（累计完成次数与最近完成时间，并累加全局完成任务数）。
+    fn record_completion(&self, id: TorrentId) {
+        let at_ms = stats::unix_now_ms();
+        if let Ok(mut accounting) = self.task_accounting.lock() {
+            let entry = accounting.entry(id).or_default();
+            entry.stats.record_completed(at_ms);
+        }
+        if let Ok(mut global) = self.global_stats.lock() {
+            global.record_torrent_completed();
+        }
+    }
+
+    /// 恢复每任务累计统计（来自 resume 文件；旧文件缺省为全零）。
+    fn restore_task_stats(&self, id: TorrentId, stats: stats::TaskStats) {
+        if let Ok(mut accounting) = self.task_accounting.lock() {
+            let entry = accounting.entry(id).or_default();
+            entry.stats = stats;
+        }
+    }
+
+    /// 记录添加了一个任务（累加全局累计添加数）。
+    fn record_torrent_added(&self) {
+        if let Ok(mut global) = self.global_stats.lock() {
+            global.record_torrent_added();
+        }
+    }
+
+    /// 结算统计增量：每任务累计上传/下载、做种时长与全局累计。
+    ///
+    /// 由快照发布循环（250 ms）驱动；同时把做种时长与完成次数写回任务状态，
+    /// 使 TorrentStatus 暴露累计值。
+    fn account_stats(&self) {
+        let elapsed = {
+            let Ok(mut tick) = self.stats_tick.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(*tick);
+            *tick = now;
+            elapsed
+        };
+        let elapsed_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let statuses: Vec<TorrentStatus> = match self.statuses.lock() {
+            Ok(statuses) => statuses.values().cloned().collect(),
+            Err(_) => return,
+        };
+        if statuses.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(TorrentId, u64, u64)> = Vec::with_capacity(statuses.len());
+        let mut global_delta = (0u64, 0u64);
+        {
+            let Ok(mut accounting) = self.task_accounting.lock() else {
+                return;
+            };
+            for status in &statuses {
+                let entry = accounting.entry(status.id).or_default();
+                let uploaded = status.uploaded.saturating_sub(entry.last_uploaded);
+                let downloaded = status.downloaded.saturating_sub(entry.last_downloaded);
+                entry.last_uploaded = status.uploaded;
+                entry.last_downloaded = status.downloaded;
+                entry.stats.apply_delta(uploaded, downloaded);
+                if status.state == TorrentState::Completed {
+                    // 只在处于做种状态时累计做种时长（毫秒级累加，整秒边界入账）。
+                    entry.seeding_millis = entry.seeding_millis.saturating_add(elapsed_millis);
+                    let seconds = entry.seeding_millis / 1000;
+                    if seconds > entry.stats.seeding_seconds {
+                        entry
+                            .stats
+                            .add_seeding_seconds(seconds - entry.stats.seeding_seconds);
+                    }
+                }
+                global_delta.0 = global_delta.0.saturating_add(uploaded);
+                global_delta.1 = global_delta.1.saturating_add(downloaded);
+                updates.push((
+                    status.id,
+                    entry.stats.seeding_seconds,
+                    entry.stats.completed_count,
+                ));
+            }
+        }
+        let total_elapsed = {
+            let Ok(mut total) = self.stats_elapsed.lock() else {
+                return;
+            };
+            *total += elapsed;
+            *total
+        };
+        if let Ok(mut global) = self.global_stats.lock() {
+            global.apply_delta(global_delta.0, global_delta.1);
+            global.total_uptime_seconds = total_elapsed.as_secs();
+        }
+        // 记账锁已释放，再写回任务状态（避免同时持有状态锁与记账锁）。
+        if let Ok(mut statuses) = self.statuses.lock() {
+            for (id, seeding_seconds, completed_count) in updates {
+                if let Some(status) = statuses.get_mut(&id) {
+                    status.seeding_seconds = seeding_seconds;
+                    status.completed_count = completed_count;
+                }
+            }
+        }
+        self.save_global_stats();
+    }
+
+    /// 持久化全局统计到 stats.json（节流：距上次落盘不足 5 秒则跳过）。
+    fn save_global_stats(&self) {
+        let should_save = {
+            let Ok(mut saved_at) = self.stats_saved_at.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            if now.saturating_duration_since(*saved_at) < STATS_SAVE_INTERVAL {
+                false
+            } else {
+                *saved_at = now;
+                true
+            }
+        };
+        if should_save {
+            self.write_global_stats();
+        }
+    }
+
+    /// 立即把全局统计写入 stats.json（无持久化目录时为空操作）。
+    fn write_global_stats(&self) {
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        let snapshot = match self.global_stats.lock() {
+            Ok(global) => global.clone(),
+            Err(_) => return,
+        };
+        if let Err(err) = persistence.save_stats(&snapshot) {
+            self.log(
+                LogLevel::Warn,
+                "stats",
+                None,
+                format!("failed to persist stats.json: {err}"),
+            );
+        }
+    }
+
+    // ---- M6 Task 4：搜索插件 -------------------------------------------------
+
+    /// 加载搜索插件目录（config.search_plugin_dir，缺省为 search/plugins）。
+    ///
+    /// 目录不存在时得到空插件列表并记录警告，不视为错误；单个插件非法只跳过该插件。
+    fn ensure_search_engine(&self) {
+        let dir = self
+            .config()
+            .search_plugin_dir
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SEARCH_PLUGIN_DIR));
+        match search::SearchEngine::load_plugins_report(&dir) {
+            Ok(report) => {
+                for warning in &report.warnings {
+                    self.log(LogLevel::Warn, "search", None, warning.clone());
+                }
+                let engine = search::SearchEngine::new(report.plugins);
+                if let Ok(mut slot) = self.search_engine.lock() {
+                    *slot = Some(engine);
+                }
+            }
+            Err(err) => {
+                self.log(
+                    LogLevel::Warn,
+                    "search",
+                    None,
+                    format!(
+                        "failed to load search plugins from {}: {err}",
+                        dir.display()
+                    ),
+                );
+                if let Ok(mut slot) = self.search_engine.lock() {
+                    *slot = None;
+                }
+            }
+        }
     }
 
     /// 记录一条 RSS 错误并保存到 rss_errors（有上限，避免无限增长）。
@@ -1350,6 +1813,7 @@ impl SessionInner {
             let piece_count = storage.piece_count() as usize;
             let owned = self.load_resume_owned(meta, piece_count);
             self.save_progress(
+                id,
                 meta,
                 storage,
                 &owned,
@@ -1417,6 +1881,7 @@ impl SessionInner {
         let (save_path, category, tags) =
             self.entry_metadata_snapshot(id, storage.save_path());
         self.save_progress(
+            id,
             meta,
             storage,
             owned,
@@ -1431,6 +1896,7 @@ impl SessionInner {
     #[allow(clippy::too_many_arguments)]
     fn persist_torrent(
         &self,
+        id: TorrentId,
         meta: &TorrentMeta,
         storage: &TorrentStorage,
         priorities: &[FilePriority],
@@ -1446,6 +1912,7 @@ impl SessionInner {
         if persistence.load_resume(&meta.info_hash)?.is_none() {
             let empty = vec![false; storage.piece_count() as usize];
             self.save_progress(
+                id,
                 meta,
                 storage,
                 &empty,
@@ -1510,6 +1977,7 @@ impl SessionInner {
                 None => return Err(("torrent status missing".to_owned(), Some(storage))),
             };
             if let Err(err) = self.persist_torrent(
+                id,
                 &meta,
                 &storage,
                 &priorities,
@@ -1621,6 +2089,9 @@ impl SessionInner {
 
     /// 采样当前状态与速率：更新 `rate_tracker` 中每个任务的速率样本并移除已消失的任务。
     fn sample_snapshot(&self) -> SessionSnapshot {
+        // 统计结算与 tracker 通告埋点（与快照同频；不持有其他 Session 锁）。
+        self.account_stats();
+        self.log_tracker_updates();
         let now = Instant::now();
         let mut torrents = self
             .statuses
@@ -2085,6 +2556,8 @@ impl DhtHooks for SessionDhtHooks {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
+        // 退出前把全局统计落盘（节流窗口内也可能丢失最后一段增量）。
+        self.write_global_stats();
         if let Ok(mut publisher) = self.publisher.lock() {
             if let Some(task) = publisher.take() {
                 task.abort();
@@ -2290,7 +2763,7 @@ impl Session {
         }
         for meta in torrents {
             let info_hash = meta.info_hash;
-            let (save_path, priorities, start_paused, category, tags) =
+            let (save_path, priorities, start_paused, category, tags, task_stats) =
                 match persistence.load_resume(&info_hash) {
                     Ok(Some(resume)) => {
                         // BF-STORE-03：位图长度/hex 损坏时不静默重置：记录 load_error、备份坏文件，
@@ -2319,6 +2792,7 @@ impl Session {
                             resume.paused,
                             category,
                             tags,
+                            resume.stats,
                         )
                     }
                     Ok(None) => {
@@ -2342,10 +2816,14 @@ impl Session {
                 tags,
                 ..Default::default()
             };
-            if let Err(err) = session.add_torrent_with_options_inner(meta, options, false) {
-                session.record_load_error(format!(
+            match session.add_torrent_with_options_inner(meta, options, false) {
+                Ok(id) => {
+                    // 恢复每任务累计统计（resume 的 stats 字段，旧文件缺省为全零）。
+                    session.inner.restore_task_stats(id, task_stats);
+                }
+                Err(err) => session.record_load_error(format!(
                     "{info_hash}: failed to add persisted torrent: {err}"
-                ));
+                )),
             }
         }
         // 恢复磁力任务（.magnet.json）：保存路径、暂停状态与类别/标签来自记录本身；
@@ -2428,6 +2906,18 @@ impl Session {
             .as_ref()
             .map(|persistence| persistence.load_rss_history())
             .unwrap_or_default();
+        // 日志文件路径：优先数据目录下的 logs/，无持久化目录时退回当前目录。
+        let log_path = persistence
+            .as_ref()
+            .map(|persistence| log::default_log_path(persistence.dir()))
+            .unwrap_or_else(|| log::default_log_path("."));
+        // 全局累计统计：从 stats.json 恢复并继续累计（文件损坏时回退为零值）。
+        let global_stats = persistence
+            .as_ref()
+            .map(|persistence| persistence.load_stats_with_errors().0)
+            .unwrap_or_default();
+        let log_level = config.log_level;
+        let log_to_file = config.log_to_file;
         let inner = Arc::new(SessionInner {
             config: Mutex::new(config),
             peer_id: generate_peer_id(),
@@ -2469,6 +2959,15 @@ impl Session {
             rss_retry_at: Mutex::new(BTreeMap::new()),
             rss_test_hooks: Mutex::new(RssTestHooks::default()),
             search_engine: Mutex::new(None),
+            log_service: Mutex::new(log::LogService::new(log::DEFAULT_LOG_CAPACITY)),
+            log_min_level: Mutex::new(log_level),
+            log_path,
+            task_accounting: Mutex::new(BTreeMap::new()),
+            global_stats: Mutex::new(global_stats),
+            stats_tick: Mutex::new(Instant::now()),
+            stats_elapsed: Mutex::new(Duration::ZERO),
+            stats_saved_at: Mutex::new(Instant::now()),
+            tracker_messages: Mutex::new(BTreeMap::new()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             inner.ensure_publisher();
@@ -2487,6 +2986,10 @@ impl Session {
         }
         // 应用初始配置：调度命中或替代限速开关开启时立即生效，无需等待首个 1s tick。
         inner.evaluate_schedule_at(inner.schedule_now());
+        // 日志：按配置安装文件输出端（失败只记录警告）。
+        inner.install_log_sink(log_to_file);
+        // 搜索插件：目录不存在时为空列表并记录警告，不阻断会话创建。
+        inner.ensure_search_engine();
         Self {
             inner,
             borrowed: false,
@@ -2594,6 +3097,7 @@ impl Session {
                 &selected,
             )?);
             if let Err(error) = self.inner.persist_torrent(
+                id,
                 &meta,
                 &storage,
                 &priorities,
@@ -3170,7 +3674,7 @@ impl Session {
             .entries
             .lock()
             .ok()
-            .and_then(|entries| entries.get(&id).and_then(TorrentEntry::persist_target));
+            .and_then(|entries| entries.get(&id).and_then(|entry| entry.persist_target(id)));
         let persist_result = match target {
             Some(target) => self.inner.persist_target_state(&target, true),
             None => Ok(()),
@@ -3242,7 +3746,7 @@ impl Session {
             .fetch_add(1, Ordering::Relaxed);
         generations.insert(id, generation);
         let task_data = Self::extract_task_data(&entries, id);
-        let persist_target = entries.get(&id).and_then(TorrentEntry::persist_target);
+        let persist_target = entries.get(&id).and_then(|entry| entry.persist_target(id));
         drop(entries);
         drop(statuses);
         // 状态变更后立即持久化 paused=false；整个写盘持 generations 锁，保证与并发 pause
@@ -3355,6 +3859,7 @@ impl Session {
         let piece_count = storage.piece_count() as usize;
         let owned = self.inner.load_resume_owned(&meta, piece_count);
         if let Err(err) = self.inner.save_progress(
+            id,
             &meta,
             &storage,
             &owned,
@@ -3745,6 +4250,27 @@ impl Session {
                     self.inner.mark_rss_refreshed(feed.id);
                 }
             }
+        }
+        // 日志级别变化：立即生效（低于新级别的日志不再记录）。
+        if normalized.log_level != previous.log_level {
+            self.inner.set_log_min_level(normalized.log_level);
+        }
+        // 日志文件开关变化：安装或移除文件输出端。
+        if normalized.log_to_file != previous.log_to_file {
+            self.inner.install_log_sink(normalized.log_to_file);
+        }
+        // 搜索插件目录变化：重新加载插件（目录不存在时为空列表并记录警告）。
+        if normalized.search_plugin_dir != previous.search_plugin_dir {
+            self.inner.ensure_search_engine();
+        }
+        // 端口映射模式变化：记录一条状态日志（端口映射结果由 portmap 模块负责）。
+        if normalized.port_mapping != previous.port_mapping {
+            self.inner.log(
+                LogLevel::Info,
+                "portmap",
+                None,
+                format!("port mapping mode changed: {:?}", normalized.port_mapping),
+            );
         }
         // 带宽调度/替代限速按新配置重新求值（可能覆盖上面的常规限速）。
         self.evaluate_schedule();
@@ -4500,6 +5026,200 @@ impl Session {
     }
 
     /// 返回任务状态，并叠加 `rate_tracker` 中最近一次采样的下载/上传速率（不更新时间样本）。
+    // ---- M6 Task 4：搜索 ----------------------------------------------------
+
+    /// 已加载的搜索插件摘要列表。
+    ///
+    /// 插件目录来自 `config.search_plugin_dir`（缺省 `search/plugins`）；目录不存在时
+    /// 返回空列表并记录一条警告日志，不视为错误。
+    pub fn search_plugins(&self) -> Vec<SearchPluginInfo> {
+        self.inner.search_plugins_snapshot()
+    }
+
+    /// 按插件名执行一次搜索。
+    ///
+    /// 搜索在引擎侧执行（并发上限 4、每插件 30 s 超时、响应 8 MiB 上限、结果 1000 条上限）；
+    /// 本方法只做引擎调用与错误映射。
+    pub async fn search(
+        &self,
+        plugin_name: &str,
+        query: &str,
+        category: Option<&str>,
+    ) -> Result<Vec<SearchResult>, SessionError> {
+        let engine = self
+            .inner
+            .search_engine
+            .lock()
+            .ok()
+            .and_then(|engine| engine.clone());
+        let Some(engine) = engine else {
+            return Err(SessionError::Search(
+                "no search plugin is loaded".to_owned(),
+            ));
+        };
+        let outcome = engine
+            .search(plugin_name, query, category)
+            .await
+            .map_err(|err| SessionError::Search(err.to_string()));
+        match &outcome {
+            Ok(results) => self.inner.log(
+                LogLevel::Info,
+                "search",
+                None,
+                format!(
+                    "query {query:?} on plugin {plugin_name:?} returned {} results",
+                    results.len()
+                ),
+            ),
+            Err(err) => self.inner.log(
+                LogLevel::Warn,
+                "search",
+                None,
+                format!("query {query:?} on plugin {plugin_name:?} failed: {err}"),
+            ),
+        }
+        outcome
+    }
+
+    /// 把一条搜索结果加入会话。
+    ///
+    /// 磁力链接走 `add_magnet_with_options`；http(s) 下载地址先抓取 .torrent 字节，
+    /// 再走 `add_torrent_with_options`。两者都缺失时返回
+    /// `SessionError::Search`。
+    pub async fn add_search_result(
+        &self,
+        result: &SearchResult,
+        options: AddTorrentOptions,
+    ) -> Result<TorrentId, SessionError> {
+        let magnet = result
+            .magnet
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(magnet) = magnet {
+            let link =
+                MagnetLink::parse(magnet).map_err(|err| SessionError::Search(err.to_string()))?;
+            let id = self.add_magnet_with_options(link, options)?;
+            self.inner.log(
+                LogLevel::Info,
+                "search",
+                Some(id),
+                format!("added search result (magnet): {}", result.title),
+            );
+            return Ok(id);
+        }
+        let url = result
+            .torrent_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(url) = url {
+            let data = fetch_torrent_url(url).await?;
+            let meta = TorrentMeta::from_bytes(&data)
+                .map_err(|err| SessionError::InvalidTorrent(err.to_string()))?;
+            let id = self.add_torrent_with_options(meta, options)?;
+            self.inner.log(
+                LogLevel::Info,
+                "search",
+                Some(id),
+                format!("added search result (url): {}", result.title),
+            );
+            return Ok(id);
+        }
+        Err(SessionError::Search(
+            "search result has neither a magnet link nor a torrent URL".to_owned(),
+        ))
+    }
+
+    // ---- M6 Task 7：日志与统计 ----------------------------------------------
+
+    /// 查询日志：返回 `id > since_id` 且级别不低于 `min_level` 的条目（按 id 升序）。
+    pub fn logs(&self, since_id: u64, min_level: LogLevel) -> Vec<LogEntry> {
+        self.inner
+            .log_service
+            .lock()
+            .map(|service| service.query(since_id, min_level))
+            .unwrap_or_default()
+    }
+
+    /// 设置最低日志级别（低于该级别的日志不再记录）并持久化到 config.toml。
+    pub fn set_log_level(&self, level: LogLevel) -> Result<(), SessionError> {
+        self.inner.set_log_min_level(level);
+        self.update_config(|config| config.log_level = level)
+    }
+
+    /// 当前最低日志级别。
+    pub fn log_level(&self) -> LogLevel {
+        self.inner.log_min_level()
+    }
+
+    /// 测试专用：覆盖搜索引擎的超时/响应上限/结果上限（重建搜索引擎）。
+    ///
+    /// 生产路径始终使用 search::SEARCH_TIMEOUT / 8 MiB / 1000 条的默认限制；
+    /// 本方法只用于让集成测试在秒级内覆盖超时与超限分支。
+    pub fn set_search_limits_for_tests(
+        &self,
+        timeout: Duration,
+        max_response_bytes: usize,
+        max_results: usize,
+    ) {
+        let plugins = self
+            .inner
+            .search_engine
+            .lock()
+            .ok()
+            .and_then(|engine| engine.as_ref().map(|engine| engine.plugins().to_vec()))
+            .unwrap_or_default();
+        let engine =
+            search::SearchEngine::with_limits(plugins, timeout, max_response_bytes, max_results);
+        if let Ok(mut slot) = self.inner.search_engine.lock() {
+            *slot = Some(engine);
+        }
+    }
+
+    /// 会话统计快照：全局累计统计与每任务累计统计。
+    pub fn stats(&self) -> SessionStats {
+        let global = self
+            .inner
+            .global_stats
+            .lock()
+            .map(|global| global.clone())
+            .unwrap_or_default();
+        let accounting = self
+            .inner
+            .task_accounting
+            .lock()
+            .map(|accounting| accounting.clone())
+            .unwrap_or_default();
+        let statuses = self
+            .inner
+            .statuses
+            .lock()
+            .map(|statuses| statuses.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let tasks = statuses
+            .into_iter()
+            .map(|status| {
+                let task_stats = accounting
+                    .get(&status.id)
+                    .map(|entry| entry.stats.clone())
+                    .unwrap_or_default();
+                TaskStatsRow::new(status.id, status.name, task_stats)
+            })
+            .collect();
+        SessionStats { global, tasks }
+    }
+
+    /// 记录一条命令失败日志（供 client 层调用；命令失败埋点）。
+    pub(super) fn log_command_failure(&self, name: &str, error: &SessionError) {
+        self.inner.log(
+            LogLevel::Error,
+            "command",
+            None,
+            format!("{name} failed: {error}"),
+        );
+    }
+
     pub fn status(&self, id: TorrentId) -> Option<TorrentStatus> {
         let mut status = self
             .inner

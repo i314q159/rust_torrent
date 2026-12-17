@@ -2331,6 +2331,8 @@ async fn remove_cleans_ghost_status_when_entry_missing() {
             info_hash_v2: None,
             category: None,
             tags: Vec::new(),
+            seeding_seconds: 0,
+            completed_count: 0,
         },
     );
     assert!(session.inner.statuses.lock().unwrap().contains_key(&id));
@@ -2561,4 +2563,66 @@ async fn remove_during_metadata_storage_cleans_files() {
         "orphan metadata storage must be deleted on remove-during-metadata"
     );
     let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn search_plugin_dir_missing_returns_empty_and_logs_warning() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust_torrent_missing_plugins_{}",
+        std::process::id()
+    ));
+    let session = Session::new(SessionConfig {
+        search_plugin_dir: Some(dir.clone()),
+        ..SessionConfig::default()
+    });
+    assert!(
+        session.search_plugins().is_empty(),
+        "目录不存在时插件列表应为空"
+    );
+    let warnings: Vec<String> = session
+        .logs(0, LogLevel::Warn)
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("search plugin directory")),
+        "目录不存在应记录警告: {warnings:?}"
+    );
+}
+
+#[test]
+fn log_settings_are_persisted_and_old_config_still_loads() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust_torrent_log_config_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 旧版 config.toml（缺少日志相关键）必须仍能加载，且按默认值回填。
+    std::fs::write(dir.join("config.toml"), "listen_port = 6881\n").expect("write config");
+    let session = Session::open(&dir).expect("open session");
+    assert!(!session.config().log_to_file, "旧配置缺省不写日志文件");
+    assert_eq!(
+        session.config().log_level,
+        LogLevel::Info,
+        "旧配置缺省 info 级别"
+    );
+
+    // 设置后应写入 config.toml。
+    session
+        .set_log_level(LogLevel::Debug)
+        .expect("set log level");
+    let text = std::fs::read_to_string(dir.join("config.toml")).expect("read config");
+    assert!(
+        text.contains("log_level"),
+        "config.toml 应记录日志级别: {text}"
+    );
+    assert!(
+        text.contains("debug"),
+        "config.toml 应记录 debug 级别: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
