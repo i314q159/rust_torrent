@@ -14,8 +14,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 
 use super::{
-    AddTorrentOptions, AutoRule, BandwidthSchedule, ResolvedLimits, Session, SessionConfig,
-    SessionError, SessionEvent, SessionSnapshot, TorrentDetails, TorrentId,
+    AddTorrentOptions, AutoRule, BandwidthSchedule, ResolvedLimits, RssFeedConfig, RssItemStatus,
+    RssRule, Session, SessionConfig, SessionError, SessionEvent, SessionSnapshot, TorrentDetails,
+    TorrentId,
 };
 use crate::metainfo::{MagnetLink, TorrentMeta};
 use crate::picker::FilePriority;
@@ -261,6 +262,36 @@ enum Command {
     },
     ScheduleDecision {
         reply: oneshot::Sender<ResolvedLimits>,
+    },
+    SetRssFeeds {
+        feeds: Vec<RssFeedConfig>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetRssRules {
+        rules: Vec<RssRule>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    RssFeeds {
+        reply: oneshot::Sender<Vec<RssFeedConfig>>,
+    },
+    RssRules {
+        reply: oneshot::Sender<Vec<RssRule>>,
+    },
+    RssItems {
+        feed_id: Option<u64>,
+        reply: oneshot::Sender<Vec<RssItemStatus>>,
+    },
+    RssErrors {
+        reply: oneshot::Sender<Vec<String>>,
+    },
+    RefreshRss {
+        feed_id: Option<u64>,
+        reply: oneshot::Sender<Result<usize, SessionError>>,
+    },
+    RssDownload {
+        feed_id: u64,
+        guid: String,
+        reply: oneshot::Sender<Result<TorrentId, SessionError>>,
     },
     Details {
         id: TorrentId,
@@ -576,6 +607,69 @@ impl SessionClient {
         self.send(|reply| Command::ScheduleDecision { reply })
     }
 
+    /// 设置 RSS 订阅列表（校验后持久化并重启刷新调度任务）。
+    pub fn set_rss_feeds(
+        &self,
+        feeds: Vec<RssFeedConfig>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetRssFeeds { feeds, reply })
+    }
+
+    /// 设置 RSS 自动下载规则（校验后持久化）。
+    pub fn set_rss_rules(
+        &self,
+        rules: Vec<RssRule>,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::SetRssRules { rules, reply })
+    }
+
+    /// 查询 RSS 订阅列表（按 id 升序）。
+    pub fn rss_feeds(
+        &self,
+    ) -> Result<oneshot::Receiver<Vec<RssFeedConfig>>, SessionError> {
+        self.send(|reply| Command::RssFeeds { reply })
+    }
+
+    /// 查询 RSS 自动下载规则（按 id 升序）。
+    pub fn rss_rules(&self) -> Result<oneshot::Receiver<Vec<RssRule>>, SessionError> {
+        self.send(|reply| Command::RssRules { reply })
+    }
+
+    /// 查询 RSS 条目列表（可按订阅过滤）。
+    pub fn rss_items(
+        &self,
+        feed_id: Option<u64>,
+    ) -> Result<oneshot::Receiver<Vec<RssItemStatus>>, SessionError> {
+        self.send(move |reply| Command::RssItems { feed_id, reply })
+    }
+
+    /// 查询最近的 RSS 抓取/自动下载错误。
+    pub fn rss_errors(&self) -> Result<oneshot::Receiver<Vec<String>>, SessionError> {
+        self.send(|reply| Command::RssErrors { reply })
+    }
+
+    /// 立即抓取订阅并返回新增条目数（抓取在派生任务中执行，不阻塞命令 actor）。
+    pub fn refresh_rss(
+        &self,
+        feed_id: Option<u64>,
+    ) -> Result<oneshot::Receiver<Result<usize, SessionError>>, SessionError> {
+        self.send(move |reply| Command::RefreshRss { feed_id, reply })
+    }
+
+    /// 手动下载某个 RSS 条目（抓取在派生任务中执行，不阻塞命令 actor）。
+    pub fn rss_download(
+        &self,
+        feed_id: u64,
+        guid: &str,
+    ) -> Result<oneshot::Receiver<Result<TorrentId, SessionError>>, SessionError> {
+        let guid = guid.to_owned();
+        self.send(move |reply| Command::RssDownload {
+            feed_id,
+            guid,
+            reply,
+        })
+    }
+
     pub fn details(
         &self,
         id: TorrentId,
@@ -741,6 +835,60 @@ fn handle_command(session: &Arc<Session>, command: Command) {
             }))
             .unwrap_or_default();
             let _ = reply.send(decision);
+        }
+        Command::SetRssFeeds { feeds, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_rss_feeds(feeds));
+        }
+        Command::SetRssRules { rules, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.set_rss_rules(rules));
+        }
+        Command::RssFeeds { reply } => {
+            let session = Arc::clone(session);
+            let feeds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.rss_feeds()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(feeds);
+        }
+        Command::RssRules { reply } => {
+            let session = Arc::clone(session);
+            let rules = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.rss_rules()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(rules);
+        }
+        Command::RssItems { feed_id, reply } => {
+            let session = Arc::clone(session);
+            let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.rss_items(feed_id)
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(items);
+        }
+        Command::RssErrors { reply } => {
+            let session = Arc::clone(session);
+            let errors = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                session.rss_errors()
+            }))
+            .unwrap_or_default();
+            let _ = reply.send(errors);
+        }
+        Command::RefreshRss { feed_id, reply } => {
+            // 抓取涉及网络 I/O：派生独立任务执行，命令 actor 继续服务其他命令。
+            let session = Arc::clone(session);
+            spawn_command_task(reply, async move { session.refresh_rss(feed_id).await });
+        }
+        Command::RssDownload {
+            feed_id,
+            guid,
+            reply,
+        } => {
+            // 抓取涉及网络 I/O：派生独立任务执行，命令 actor 继续服务其他命令。
+            let session = Arc::clone(session);
+            spawn_command_task(reply, async move { session.rss_download(feed_id, &guid).await });
         }
         Command::Details { id, reply } => {
             let session = Arc::clone(session);

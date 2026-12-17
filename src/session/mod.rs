@@ -86,6 +86,10 @@ const REMOVE_DELETE_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOVE_DELETE_POLL: Duration = Duration::from_millis(20);
 /// 删盘成功后给 detached 写的短暂宽限，用于确认文件没有被复活。
 const REMOVE_DELETE_SETTLE: Duration = Duration::from_millis(80);
+/// RSS 调度任务的检查周期（1 秒）：每轮检查各启用订阅是否到达刷新时间。
+const RSS_SCHEDULER_TICK: Duration = Duration::from_secs(1);
+/// RSS 自动下载失败后的重试基准间隔（实际间隔 = 基准 × 已重试次数，递增）。
+const RSS_RETRY_BASE_DELAY: Duration = Duration::from_secs(60);
 use self::rate::RateLimiter;
 use self::store::{Persistence, ResumeData, StoreError, RESUME_VERSION, pack_bitfield};
 
@@ -377,6 +381,15 @@ pub enum SessionError {
     Search(String),
 }
 
+/// RSS 调度与重试的测试注入参数（生产环境始终使用默认值）。
+#[derive(Debug, Clone, Copy, Default)]
+struct RssTestHooks {
+    /// 注入的“当前时间”（Unix 毫秒）；`None` 表示使用真实时钟。
+    now_ms: Option<i64>,
+    /// 注入的重试基准间隔；`None` 表示使用 [`RSS_RETRY_BASE_DELAY`]。
+    retry_base: Option<Duration>,
+}
+
 pub struct Session {
     inner: Arc<SessionInner>,
 }
@@ -536,6 +549,10 @@ struct SessionInner {
     rss_scheduler: Mutex<Option<JoinHandle<()>>>,
     /// RSS 刷新/自动下载错误（供 UI 提示与测试断言）。
     rss_errors: Mutex<Vec<String>>,
+    /// RSS 条目下次允许自动下载重试的时间（feed_id + guid -> Unix 毫秒）。
+    rss_retry_at: Mutex<BTreeMap<(u64, String), i64>>,
+    /// RSS 调度/重试的测试注入参数（时钟与重试基准间隔）。
+    rss_test_hooks: Mutex<RssTestHooks>,
     /// 已加载的搜索插件引擎（目录不存在时为空）。
     search_engine: Mutex<Option<search::SearchEngine>>,
 }
@@ -1094,6 +1111,150 @@ impl SessionInner {
                 errors.remove(0);
             }
             errors.push(message);
+        }
+    }
+
+    /// RSS 调度使用的当前时间（Unix 毫秒）；测试可注入固定值。
+    fn rss_now_ms(&self) -> i64 {
+        if let Ok(hooks) = self.rss_test_hooks.lock() {
+            if let Some(now) = hooks.now_ms {
+                return now;
+            }
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(i64::MAX)
+    }
+
+    /// RSS 自动下载失败后的重试基准间隔（毫秒）。
+    fn rss_retry_base_ms(&self) -> i64 {
+        let base = self
+            .rss_test_hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.retry_base)
+            .unwrap_or(RSS_RETRY_BASE_DELAY);
+        i64::try_from(base.as_millis()).unwrap_or(i64::MAX)
+    }
+
+    /// 记录某订阅的上次抓取时间（成功或失败均记录，避免故障订阅被高频重试）。
+    fn mark_rss_refreshed(&self, feed_id: u64) {
+        let now = self.rss_now_ms();
+        if let Ok(mut slots) = self.rss_last_refresh.lock() {
+            slots.insert(feed_id, now);
+        }
+    }
+
+    /// 查找某订阅条目的状态记录。
+    fn find_rss_item(&self, feed_id: u64, guid: &str) -> Option<rss::RssItemStatus> {
+        self.rss_items
+            .lock()
+            .ok()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|status| status.item.feed_id == feed_id && status.item.guid == guid)
+                    .cloned()
+            })
+    }
+
+    /// 写入/更新 RSS 条目状态（同一 feed_id + guid 只保留一条）。
+    fn upsert_rss_item(&self, status: rss::RssItemStatus) {
+        if let Ok(mut items) = self.rss_items.lock() {
+            let matched = items.iter_mut().find(|existing| {
+                existing.item.feed_id == status.item.feed_id
+                    && existing.item.guid == status.item.guid
+            });
+            match matched {
+                Some(existing) => *existing = status,
+                None => items.push(status),
+            }
+        }
+    }
+
+    /// 记录一条去重历史并落盘（`rss_history.json`）。
+    fn record_rss_history(&self, entry: rss::RssHistoryEntry) {
+        let snapshot = {
+            let Ok(mut history) = self.rss_history.lock() else {
+                return;
+            };
+            history.record(entry);
+            history.clone()
+        };
+        if let Some(persistence) = &self.persistence {
+            if let Err(err) = persistence.save_rss_history(&snapshot) {
+                self.record_rss_error(format!("failed to persist RSS history: {err}"));
+            }
+        }
+    }
+
+    /// 该条目当前是否允许再次自动下载（未到重试时间则不允许）。
+    fn rss_retry_allowed(&self, feed_id: u64, guid: &str) -> bool {
+        let now = self.rss_now_ms();
+        self.rss_retry_at
+            .lock()
+            .ok()
+            .and_then(|slots| slots.get(&(feed_id, guid.to_owned())).copied())
+            .map(|ready_at| now >= ready_at)
+            .unwrap_or(true)
+    }
+
+    /// 安排条目的下一次自动下载重试（间隔随重试次数递增；达上限后不再安排）。
+    fn schedule_rss_retry(&self, feed_id: u64, guid: &str, retries: u32) {
+        if retries >= rss::MAX_RSS_RETRIES {
+            return;
+        }
+        let delay_ms = self
+            .rss_retry_base_ms()
+            .saturating_mul(i64::from(retries));
+        let ready_at = self.rss_now_ms().saturating_add(delay_ms);
+        if let Ok(mut slots) = self.rss_retry_at.lock() {
+            slots.insert((feed_id, guid.to_owned()), ready_at);
+        }
+    }
+
+    /// 启动 RSS 刷新调度任务（需要 tokio runtime；已在运行且未结束时为空操作）。
+    ///
+    /// 任务只持 `Weak<SessionInner>`，避免阻止 Session drop；订阅配置变更时
+    /// 由 `Session::set_rss_feeds` 中止旧任务并重启。
+    fn ensure_rss_scheduler(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(mut slot) = self.rss_scheduler.lock() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let task = handle.spawn(async move {
+            let mut interval = tokio::time::interval(RSS_SCHEDULER_TICK);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let session = Session {
+                    inner: Arc::clone(&inner),
+                };
+                session.rss_scheduler_tick().await;
+                drop(session);
+                drop(inner);
+            }
+        });
+        *slot = Some(task);
+    }
+
+    /// 中止 RSS 刷新调度任务（订阅配置变更时调用）。
+    fn stop_rss_scheduler(&self) {
+        if let Ok(mut slot) = self.rss_scheduler.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
         }
     }
 
@@ -2293,6 +2454,8 @@ impl Session {
             rss_last_refresh: Mutex::new(BTreeMap::new()),
             rss_scheduler: Mutex::new(None),
             rss_errors: Mutex::new(Vec::new()),
+            rss_retry_at: Mutex::new(BTreeMap::new()),
+            rss_test_hooks: Mutex::new(RssTestHooks::default()),
             search_engine: Mutex::new(None),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -2303,6 +2466,12 @@ impl Session {
             inner.ensure_dht();
             // 带宽调度器：每秒求值一次；初始决策在下方同步应用。
             inner.ensure_scheduler();
+            // RSS 刷新调度器：按各订阅的刷新间隔周期抓取。
+            inner.ensure_rss_scheduler();
+        }
+        // RSS 订阅：配置生效后一个刷新间隔才进行首次自动抓取（手动刷新可立即触发）。
+        for feed in &inner.config().rss_feeds {
+            inner.mark_rss_refreshed(feed.id);
         }
         // 应用初始配置：调度命中或替代限速开关开启时立即生效，无需等待首个 1s tick。
         inner.evaluate_schedule_at(inner.schedule_now());
@@ -3546,6 +3715,22 @@ impl Session {
             .set_limit(normalized.download_limit);
         self.inner.upload_limiter.set_limit(normalized.upload_limit);
         self.inner.save_config()?;
+        // RSS 订阅列表变化时重启刷新调度任务（中止旧任务，按新配置重新计时）。
+        if normalized.rss_feeds != previous.rss_feeds {
+            self.inner.stop_rss_scheduler();
+            self.inner.ensure_rss_scheduler();
+            for feed in &normalized.rss_feeds {
+                let known = self
+                    .inner
+                    .rss_last_refresh
+                    .lock()
+                    .map(|slots| slots.contains_key(&feed.id))
+                    .unwrap_or(false);
+                if !known {
+                    self.inner.mark_rss_refreshed(feed.id);
+                }
+            }
+        }
         // 带宽调度/替代限速按新配置重新求值（可能覆盖上面的常规限速）。
         self.evaluate_schedule();
         // 端口变化：先绑定新监听成功，再关闭旧监听（失败则保留旧监听并记录 load_error）。
@@ -3901,6 +4086,402 @@ impl Session {
             }
         }
         changed
+    }
+
+    // ---------- M6 Task 3：RSS 订阅与自动下载 ----------
+
+    /// 校验并保存 RSS 订阅列表。
+    ///
+    /// URL 必须是 http(s) 且含 host，刷新间隔位于 5 分钟..24 小时，订阅 id 不得重复；
+    /// 校验通过后按 id 升序写入配置并持久化（`config.toml`），随后中止并重启刷新
+    /// 调度任务。新订阅从当前时刻开始计一个刷新间隔，首次自动抓取发生在间隔之后
+    /// （可用 [`Session::refresh_rss`] 立即抓取）。
+    pub fn set_rss_feeds(&self, feeds: Vec<RssFeedConfig>) -> Result<(), SessionError> {
+        let normalized =
+            rss::validate_feeds(&feeds).map_err(|err| SessionError::Rss(err.to_string()))?;
+        self.update_config(|config| config.rss_feeds = normalized.clone())?;
+        self.inner.stop_rss_scheduler();
+        self.inner.ensure_rss_scheduler();
+        for feed in &normalized {
+            let known = self
+                .inner
+                .rss_last_refresh
+                .lock()
+                .map(|slots| slots.contains_key(&feed.id))
+                .unwrap_or(false);
+            if !known {
+                self.inner.mark_rss_refreshed(feed.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验并保存 RSS 自动下载规则：名称不得为空、规则 id 不得重复；
+    /// 校验通过后按 id 升序写入配置并持久化。
+    pub fn set_rss_rules(&self, rules: Vec<RssRule>) -> Result<(), SessionError> {
+        let normalized =
+            rss::validate_rules(&rules).map_err(|err| SessionError::Rss(err.to_string()))?;
+        self.update_config(|config| config.rss_rules = normalized)?;
+        Ok(())
+    }
+
+    /// 当前 RSS 订阅列表（按 id 升序）。
+    pub fn rss_feeds(&self) -> Vec<RssFeedConfig> {
+        self.config().rss_feeds
+    }
+
+    /// 当前 RSS 自动下载规则（按 id 升序）。
+    pub fn rss_rules(&self) -> Vec<RssRule> {
+        self.config().rss_rules
+    }
+
+    /// RSS 条目列表（可按订阅过滤；同一 GUID 只展示一次）。
+    ///
+    /// 排序键为 (feed_id, published, guid)；published 缺失的条目排在同订阅的最前。
+    pub fn rss_items(&self, feed_id: Option<u64>) -> Vec<RssItemStatus> {
+        let mut unique: Vec<RssItemStatus> = Vec::new();
+        let mut seen: HashSet<(u64, String)> = HashSet::new();
+        for status in self.inner.rss_items_snapshot() {
+            if let Some(id) = feed_id {
+                if status.item.feed_id != id {
+                    continue;
+                }
+            }
+            if seen.insert((status.item.feed_id, status.item.guid.clone())) {
+                unique.push(status);
+            }
+        }
+        unique.sort_by(|left, right| {
+            left.item
+                .feed_id
+                .cmp(&right.item.feed_id)
+                .then_with(|| {
+                    left.item
+                        .published
+                        .unwrap_or(i64::MIN)
+                        .cmp(&right.item.published.unwrap_or(i64::MIN))
+                })
+                .then_with(|| left.item.guid.cmp(&right.item.guid))
+        });
+        unique
+    }
+
+    /// 最近的 RSS 抓取/自动下载错误（上限 256 条，最新在后）。
+    pub fn rss_errors(&self) -> Vec<String> {
+        self.inner
+            .rss_errors
+            .lock()
+            .map(|errors| errors.clone())
+            .unwrap_or_default()
+    }
+
+    /// 立即抓取订阅并处理条目，返回新增条目数。
+    ///
+    /// - `feed_id = Some(id)`：抓取指定订阅；订阅不存在时返回
+    ///   [`SessionError::UnknownRssFeed`]；
+    /// - `feed_id = None`：抓取全部已启用订阅；
+    /// - 抓取失败时记录错误并返回 [`SessionError::Rss`]，已有条目保持不变；
+    /// - 命中启用规则的条目自动下载（应用规则的类别/保存路径/标签/暂停）；
+    ///   下载失败时记录条目状态与错误，并按递增间隔重试（每条目最多
+    ///   [`rss::MAX_RSS_RETRIES`] 次）。
+    pub async fn refresh_rss(&self, feed_id: Option<u64>) -> Result<usize, SessionError> {
+        let feeds = self.rss_feeds();
+        let targets: Vec<RssFeedConfig> = match feed_id {
+            Some(id) => match feeds.iter().find(|feed| feed.id == id) {
+                Some(feed) => vec![feed.clone()],
+                None => return Err(SessionError::UnknownRssFeed(id)),
+            },
+            None => feeds
+                .into_iter()
+                .filter(|feed| feed.enabled)
+                .collect::<Vec<RssFeedConfig>>(),
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut added = 0usize;
+        let mut failure: Option<String> = None;
+        for feed in targets {
+            self.inner.mark_rss_refreshed(feed.id);
+            match self.refresh_rss_feed(&feed).await {
+                Ok(count) => added += count,
+                Err(err) => {
+                    let message =
+                        format!("feed {} ({}) refresh failed: {err}", feed.id, feed.name);
+                    self.inner.record_rss_error(message.clone());
+                    if failure.is_none() {
+                        failure = Some(message);
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(message) => Err(SessionError::Rss(message)),
+            None => Ok(added),
+        }
+    }
+
+    /// 抓取单个订阅：解析文档、去重并按规则自动下载新条目；返回新增条目数。
+    async fn refresh_rss_feed(&self, feed: &RssFeedConfig) -> Result<usize, SessionError> {
+        let allow_private = self.config().rss_allow_private;
+        let bytes = rss::fetch_feed(&feed.url, allow_private)
+            .await
+            .map_err(|err| SessionError::Rss(err.to_string()))?;
+        let parsed = rss::parse_feed(&bytes).map_err(|err| SessionError::Rss(err.to_string()))?;
+        let history = self.inner.rss_history_snapshot();
+        let mut added = 0usize;
+        for parsed_item in parsed.items {
+            let item = RssItem {
+                feed_id: feed.id,
+                ..parsed_item
+            };
+            let downloaded_before = history.contains_guid(feed.id, &item.guid)
+                || item
+                    .torrent_url
+                    .as_deref()
+                    .is_some_and(|url| history.contains_url(url));
+            let existing = self.inner.find_rss_item(feed.id, &item.guid);
+            let is_new = existing.is_none() && !downloaded_before;
+            if downloaded_before {
+                // 已下载过的条目不再自动下载；补记状态供 UI 展示。
+                if existing.is_none() {
+                    self.inner.upsert_rss_item(RssItemStatus {
+                        item,
+                        state: RssItemState::Downloaded,
+                        error: None,
+                        retries: 0,
+                    });
+                }
+                continue;
+            }
+            let state = existing
+                .as_ref()
+                .map(|status| status.state)
+                .unwrap_or(RssItemState::Pending);
+            let retries = existing.as_ref().map(|status| status.retries).unwrap_or(0);
+            match state {
+                RssItemState::Downloaded => continue,
+                RssItemState::Failed => {
+                    if retries >= rss::MAX_RSS_RETRIES {
+                        continue;
+                    }
+                    if !self.inner.rss_retry_allowed(feed.id, &item.guid) {
+                        continue;
+                    }
+                }
+                RssItemState::Pending => {}
+            }
+            let rules = self.rss_rules();
+            let matched = rss::first_matching_rule(&rules, feed.id, &item.title).cloned();
+            let Some(rule) = matched else {
+                // 无规则命中：条目保留为待处理（不自动下载）。
+                if is_new {
+                    self.inner.upsert_rss_item(RssItemStatus {
+                        item,
+                        state: RssItemState::Pending,
+                        error: None,
+                        retries: 0,
+                    });
+                    added += 1;
+                }
+                continue;
+            };
+            match self.download_rss_item(&item, &rule).await {
+                Ok((_id, info_hash)) => {
+                    self.inner.record_rss_history(RssHistoryEntry {
+                        feed_id: feed.id,
+                        guid: item.guid.clone(),
+                        torrent_url: item.torrent_url.clone(),
+                        info_hash,
+                    });
+                    self.inner.upsert_rss_item(RssItemStatus {
+                        item,
+                        state: RssItemState::Downloaded,
+                        error: None,
+                        retries: 0,
+                    });
+                    if is_new {
+                        added += 1;
+                    }
+                }
+                Err(err) => {
+                    let attempts = retries.saturating_add(1);
+                    let guid = item.guid.clone();
+                    self.inner.record_rss_error(format!(
+                        "feed {} item {} download failed: {err}",
+                        feed.id, guid
+                    ));
+                    self.inner.upsert_rss_item(RssItemStatus {
+                        item,
+                        state: RssItemState::Failed,
+                        error: Some(err.to_string()),
+                        retries: attempts,
+                    });
+                    self.inner.schedule_rss_retry(feed.id, &guid, attempts);
+                    if is_new {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// 手动下载某个 RSS 条目，返回新增（或已存在）的任务 id。
+    ///
+    /// 条目必须来自本会话已抓取的订阅（未知 GUID 返回 [`SessionError::Rss`]）；
+    /// 命中规则时沿用规则的类别/保存路径/标签/暂停。
+    pub async fn rss_download(&self, feed_id: u64, guid: &str) -> Result<TorrentId, SessionError> {
+        let item = self
+            .inner
+            .find_rss_item(feed_id, guid)
+            .map(|status| status.item)
+            .ok_or_else(|| {
+                SessionError::Rss(format!("unknown RSS item {guid:?} in feed {feed_id}"))
+            })?;
+        let rules = self.rss_rules();
+        let rule = rss::first_matching_rule(&rules, feed_id, &item.title)
+            .cloned()
+            .unwrap_or_default();
+        let (id, info_hash) = self.download_rss_item(&item, &rule).await?;
+        self.inner.record_rss_history(RssHistoryEntry {
+            feed_id,
+            guid: item.guid.clone(),
+            torrent_url: item.torrent_url.clone(),
+            info_hash,
+        });
+        self.inner.upsert_rss_item(RssItemStatus {
+            item,
+            state: RssItemState::Downloaded,
+            error: None,
+            retries: 0,
+        });
+        id.ok_or_else(|| {
+            SessionError::Rss(format!(
+                "RSS item {guid:?} is already present in the session"
+            ))
+        })
+    }
+
+    /// 下载单个 RSS 条目：磁力链接直接登记，http(s) 地址先抓取 .torrent 再添加。
+    ///
+    /// 返回任务 id（会话中已存在同 info hash 时返回既有任务 id）与 info hash。
+    async fn download_rss_item(
+        &self,
+        item: &RssItem,
+        rule: &RssRule,
+    ) -> Result<(Option<TorrentId>, Option<String>), SessionError> {
+        let Some(url) = item.torrent_url.clone() else {
+            return Err(SessionError::Rss(format!(
+                "RSS item {} has no download URL",
+                item.guid
+            )));
+        };
+        let options = self.rss_add_options(rule)?;
+        if url.to_ascii_lowercase().starts_with("magnet:") {
+            let magnet =
+                MagnetLink::parse(&url).map_err(|err| SessionError::Rss(err.to_string()))?;
+            let info_hash = magnet.info_hash.to_hex();
+            // RSS 规则优先于通用自动管理规则：此处不套用通用规则改写。
+            let id = match self.add_magnet_with_options_inner(magnet, options, false) {
+                Ok(id) => Some(id),
+                Err(SessionError::DuplicateTorrent(_)) => {
+                    self.find_torrent_by_info_hash(&info_hash)
+                }
+                Err(err) => return Err(err),
+            };
+            return Ok((id, Some(info_hash)));
+        }
+        let data = fetch_torrent_url(&url).await?;
+        let meta = TorrentMeta::from_bytes(&data)
+            .map_err(|err| SessionError::InvalidTorrent(err.to_string()))?;
+        let info_hash = meta.info_hash.to_hex();
+        let id = match self.add_torrent_with_options_inner(meta, options, false) {
+            Ok(id) => Some(id),
+            Err(SessionError::DuplicateTorrent(_)) => self.find_torrent_by_info_hash(&info_hash),
+            Err(err) => return Err(err),
+        };
+        Ok((id, Some(info_hash)))
+    }
+
+    /// 按 RSS 规则构造添加选项（保存路径/类别/标签/暂停）。
+    fn rss_add_options(&self, rule: &RssRule) -> Result<AddTorrentOptions, SessionError> {
+        let save_path = match &rule.save_path {
+            Some(path) => path.clone(),
+            None => self.config().download_dir,
+        };
+        Ok(AddTorrentOptions {
+            save_path,
+            file_priorities: Vec::new(),
+            start_paused: rule.start_paused,
+            super_seeding: false,
+            category: normalize_option_category(rule.category.as_deref())?,
+            tags: normalize_tag_list(&rule.add_tags)?,
+        })
+    }
+
+    /// 按 info hash（十六进制）查找会话中已存在的任务。
+    fn find_torrent_by_info_hash(&self, info_hash: &str) -> Option<TorrentId> {
+        self.inner
+            .entries
+            .lock()
+            .ok()
+            .and_then(|entries| {
+                entries.iter().find_map(|(id, entry)| {
+                    let matched = entry
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.info_hash.to_hex() == info_hash)
+                        || entry
+                            .magnet
+                            .as_ref()
+                            .is_some_and(|magnet| magnet.info_hash.to_hex() == info_hash);
+                    matched.then_some(*id)
+                })
+            })
+    }
+
+    /// 调度任务的一轮：抓取所有到达刷新时间的启用订阅。
+    async fn rss_scheduler_tick(&self) {
+        let now = self.inner.rss_now_ms();
+        for feed in self
+            .rss_feeds()
+            .into_iter()
+            .filter(|feed| feed.enabled)
+        {
+            let interval_ms = i64::try_from(feed.refresh_interval.as_millis()).unwrap_or(i64::MAX);
+            let last = self
+                .inner
+                .rss_last_refresh
+                .lock()
+                .ok()
+                .and_then(|slots| slots.get(&feed.id).copied());
+            let due = match last {
+                None => true,
+                Some(last) => now.saturating_sub(last) >= interval_ms,
+            };
+            if !due {
+                continue;
+            }
+            self.inner.mark_rss_refreshed(feed.id);
+            // 抓取失败已由 refresh_rss 记录到 rss_errors，这里不重复记录。
+            let _ = self.refresh_rss(Some(feed.id)).await;
+        }
+    }
+
+    /// 测试专用：注入 RSS 调度时钟（Unix 毫秒）；`None` 恢复真实时钟。
+    pub fn set_rss_clock_for_tests(&self, now_ms: Option<i64>) {
+        if let Ok(mut hooks) = self.inner.rss_test_hooks.lock() {
+            hooks.now_ms = now_ms;
+        }
+    }
+
+    /// 测试专用：设置自动下载失败后的重试基准间隔
+    /// （实际间隔 = 基准 × 已重试次数，随重试次数递增）。
+    pub fn set_rss_retry_base_for_tests(&self, base: Duration) {
+        if let Ok(mut hooks) = self.inner.rss_test_hooks.lock() {
+            hooks.retry_base = Some(base);
+        }
     }
 
     /// 返回任务状态，并叠加 `rate_tracker` 中最近一次采样的下载/上传速率（不更新时间样本）。
