@@ -14,6 +14,7 @@ use super::icons::{self, Icon};
 use super::state::DetailTab;
 use super::strings;
 use super::theme::{self, QbtPalette};
+use super::i18n::{t, t_static};
 
 /// 分片网格最多绘制的色块数量。
 const PIECE_MAP_MAX_CELLS: usize = 2048;
@@ -359,7 +360,7 @@ fn show_tab_bar(
     }
 
     // 右端“速度”按钮（柱状图图标 + 文本），点击切换速度面板。
-    let speed_label = strings::DETAILS_SPEED_BUTTON;
+    let speed_label = t(strings::DETAILS_SPEED_BUTTON);
     let speed_galley = ui.painter().layout_no_wrap(
         speed_label.to_owned(),
         font_id,
@@ -378,7 +379,7 @@ fn show_tab_bar(
     );
     let speed_response = speed_response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(strings::DETAILS_SPEED_TITLE);
+        .on_hover_text(t(strings::DETAILS_SPEED_TITLE));
     let speed_painter = ui.painter_at(speed_rect);
     let speed_fill = if *speed_open {
         palette.pressed_bg
@@ -445,7 +446,7 @@ fn show_speed_strip(
     painter.text(
         title_pos,
         egui::Align2::LEFT_TOP,
-        strings::DETAILS_SPEED_TITLE,
+        t(strings::DETAILS_SPEED_TITLE),
         font_id.clone(),
         palette.text,
     );
@@ -454,9 +455,9 @@ fn show_speed_strip(
         let status = status.expect("has_data implies status");
         let text = format!(
             "{}: {}    {}: {}",
-            strings::DETAILS_SPEED_DOWNLOAD,
+            t(strings::DETAILS_SPEED_DOWNLOAD),
             format::format_rate(status.download_rate),
-            strings::DETAILS_SPEED_UPLOAD,
+            t(strings::DETAILS_SPEED_UPLOAD),
             format::format_rate(status.upload_rate),
         );
         painter.text(line_pos, egui::Align2::LEFT_TOP, text, font_id, palette.text);
@@ -464,7 +465,7 @@ fn show_speed_strip(
         painter.text(
             line_pos,
             egui::Align2::LEFT_TOP,
-            strings::DETAILS_SPEED_EMPTY,
+            t(strings::DETAILS_SPEED_EMPTY),
             font_id,
             palette.weak_text,
         );
@@ -500,7 +501,7 @@ pub fn show_details_panel(
             None
         }
         DetailTab::HttpSources => {
-            centered_empty(ui, strings::NO_HTTP_SOURCES, &palette);
+            centered_empty(ui, &t(strings::NO_HTTP_SOURCES), &palette);
             None
         }
         DetailTab::Files => show_files_tab(ui, details, &palette),
@@ -523,12 +524,12 @@ fn non_empty(value: &str) -> Option<&str> {
 }
 
 fn or_empty(value: Option<String>) -> String {
-    value.unwrap_or_else(|| strings::EMPTY_VALUE.to_owned())
+    value.unwrap_or_else(|| t(strings::EMPTY_VALUE).to_owned())
 }
 
 /// 占位符使用弱文本色，真实值使用正文色。
 fn value_color(palette: &QbtPalette, value: &str) -> egui::Color32 {
-    if value == strings::EMPTY_VALUE {
+    if value == t(strings::EMPTY_VALUE) {
         palette.weak_text
     } else {
         palette.text
@@ -579,7 +580,7 @@ fn general_text_row(
         let response = ui.add(
             egui::Label::new(egui::RichText::new(value).color(color)).truncate(),
         );
-        if value != strings::EMPTY_VALUE {
+        if value != t(strings::EMPTY_VALUE) {
             response.on_hover_text(value);
         }
     });
@@ -607,16 +608,16 @@ fn general_copy_row(
     feedback_id: egui::Id,
     now: Instant,
 ) {
-    let has_value = value != strings::EMPTY_VALUE;
+    let has_value = value != t(strings::EMPTY_VALUE);
     let copied = match slot {
         CopySlot::InfoHash => copy_feedback_visible(feedback.hash_copied_at, now),
         CopySlot::SavePath => copy_feedback_visible(feedback.path_copied_at, now),
     };
     let color = value_color(palette, value);
     general_row_shell(ui, palette, label_width, value_width, label, |ui, value_width| {
-        let button_width = measure_button_width(ui, strings::DETAILS_COPY_BUTTON);
+        let button_width = measure_button_width(ui, &t(strings::DETAILS_COPY_BUTTON));
         let feedback_width = if copied {
-            measure_text_width(ui, strings::DETAILS_COPIED) + CELL_TEXT_PADDING
+            measure_text_width(ui, &t(strings::DETAILS_COPIED)) + CELL_TEXT_PADDING
         } else {
             0.0
         };
@@ -639,7 +640,7 @@ fn general_copy_row(
             let button = ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new(strings::DETAILS_COPY_BUTTON).color(palette.text),
+                        egui::RichText::new(t(strings::DETAILS_COPY_BUTTON)).color(palette.text),
                     )
                     .small()
                     .frame(false),
@@ -659,7 +660,7 @@ fn general_copy_row(
             }
         }
         if copied {
-            ui.label(egui::RichText::new(strings::DETAILS_COPIED).color(palette.success));
+            ui.label(egui::RichText::new(t(strings::DETAILS_COPIED)).color(palette.success));
         }
     });
 }
@@ -685,7 +686,7 @@ fn general_error_row(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_width(label_width);
-                ui.label(egui::RichText::new(strings::DETAILS_LABEL_ERROR).color(palette.weak_text));
+                ui.label(egui::RichText::new(t(strings::DETAILS_LABEL_ERROR)).color(palette.weak_text));
             },
         );
         ui.allocate_ui_with_layout(
@@ -716,16 +717,16 @@ fn show_general_tab(
                 .map(|details| details.name.as_str())
                 .and_then(non_empty)
         })
-        .unwrap_or(strings::EMPTY_VALUE)
+        .unwrap_or(&t(strings::EMPTY_VALUE))
         .to_owned();
     let info_hash = details
         .and_then(|details| details.info_hash.as_deref())
         .and_then(non_empty)
-        .unwrap_or(strings::EMPTY_VALUE)
+        .unwrap_or(&t(strings::EMPTY_VALUE))
         .to_owned();
     let state = status
         .map(|status| format::state_label(status.state).to_owned())
-        .unwrap_or_else(|| strings::EMPTY_VALUE.to_owned());
+        .unwrap_or_else(|| t(strings::EMPTY_VALUE).to_owned());
     let save_path = details
         .map(|details| details.save_path.as_path())
         .filter(|path| !path.as_os_str().is_empty())
@@ -735,7 +736,7 @@ fn show_general_tab(
                 .filter(|path| !path.as_os_str().is_empty())
         })
         .map(|path| path.display().to_string())
-        .unwrap_or_else(|| strings::EMPTY_VALUE.to_owned());
+        .unwrap_or_else(|| t(strings::EMPTY_VALUE).to_owned());
     // 优先使用 status.total_length；无 status 时回退到 details 文件总长度，缺失显示占位符。
     let total_size = if status.is_some() {
         or_empty(status.map(|status| format::format_size(status.total_length)))
@@ -795,21 +796,21 @@ fn show_general_tab(
 
     // 标签列按最长标签测量，保证所有行标签列宽度一致、值列左缘对齐。
     let label_width = [
-        strings::DETAILS_LABEL_NAME,
-        strings::DETAILS_LABEL_INFO_HASH,
-        strings::DETAILS_LABEL_STATE,
-        strings::DETAILS_LABEL_SAVE_PATH,
-        strings::DETAILS_LABEL_TOTAL_SIZE,
-        strings::DETAILS_LABEL_DOWNLOADED,
-        strings::DETAILS_LABEL_UPLOADED,
-        strings::DETAILS_LABEL_SELECTED_SIZE,
-        strings::DETAILS_LABEL_SELECTED_DOWNLOADED,
-        strings::DETAILS_LABEL_DOWNLOAD_RATE,
-        strings::DETAILS_LABEL_UPLOAD_RATE,
-        strings::DETAILS_LABEL_RATIO,
-        strings::DETAILS_LABEL_PIECES,
-        strings::DETAILS_LABEL_SEEDS_PEERS,
-        strings::DETAILS_LABEL_ERROR,
+        t(strings::DETAILS_LABEL_NAME),
+        t(strings::DETAILS_LABEL_INFO_HASH),
+        t(strings::DETAILS_LABEL_STATE),
+        t(strings::DETAILS_LABEL_SAVE_PATH),
+        t(strings::DETAILS_LABEL_TOTAL_SIZE),
+        t(strings::DETAILS_LABEL_DOWNLOADED),
+        t(strings::DETAILS_LABEL_UPLOADED),
+        t(strings::DETAILS_LABEL_SELECTED_SIZE),
+        t(strings::DETAILS_LABEL_SELECTED_DOWNLOADED),
+        t(strings::DETAILS_LABEL_DOWNLOAD_RATE),
+        t(strings::DETAILS_LABEL_UPLOAD_RATE),
+        t(strings::DETAILS_LABEL_RATIO),
+        t(strings::DETAILS_LABEL_PIECES),
+        t(strings::DETAILS_LABEL_SEEDS_PEERS),
+        t(strings::DETAILS_LABEL_ERROR),
     ]
     .iter()
     .map(|label| measure_text_width(ui, label))
@@ -820,29 +821,29 @@ fn show_general_tab(
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_NAME, &name);
+        general_text_row(ui, palette, label_width, value_width, &t(strings::DETAILS_LABEL_NAME), &name);
         general_copy_row(
             ui,
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_INFO_HASH,
+            &t(strings::DETAILS_LABEL_INFO_HASH),
             &info_hash,
-            strings::DETAILS_COPY_HASH_HINT,
+            &t(strings::DETAILS_COPY_HASH_HINT),
             CopySlot::InfoHash,
             &mut feedback,
             feedback_id,
             now,
         );
-        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_STATE, &state);
+        general_text_row(ui, palette, label_width, value_width, &t(strings::DETAILS_LABEL_STATE), &state);
         general_copy_row(
             ui,
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_SAVE_PATH,
+            &t(strings::DETAILS_LABEL_SAVE_PATH),
             &save_path,
-            strings::DETAILS_COPY_PATH_HINT,
+            &t(strings::DETAILS_COPY_PATH_HINT),
             CopySlot::SavePath,
             &mut feedback,
             feedback_id,
@@ -853,7 +854,7 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_TOTAL_SIZE,
+            &t(strings::DETAILS_LABEL_TOTAL_SIZE),
             &total_size,
         );
         general_text_row(
@@ -861,7 +862,7 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_DOWNLOADED,
+            &t(strings::DETAILS_LABEL_DOWNLOADED),
             &downloaded,
         );
         general_text_row(
@@ -869,7 +870,7 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_UPLOADED,
+            &t(strings::DETAILS_LABEL_UPLOADED),
             &uploaded,
         );
         general_text_row(
@@ -877,7 +878,7 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_SELECTED_SIZE,
+            &t(strings::DETAILS_LABEL_SELECTED_SIZE),
             &selected_size,
         );
         general_text_row(
@@ -885,7 +886,7 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_SELECTED_DOWNLOADED,
+            &t(strings::DETAILS_LABEL_SELECTED_DOWNLOADED),
             &selected_downloaded,
         );
         general_text_row(
@@ -893,7 +894,7 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_DOWNLOAD_RATE,
+            &t(strings::DETAILS_LABEL_DOWNLOAD_RATE),
             &download_rate,
         );
         general_text_row(
@@ -901,17 +902,17 @@ fn show_general_tab(
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_UPLOAD_RATE,
+            &t(strings::DETAILS_LABEL_UPLOAD_RATE),
             &upload_rate,
         );
-        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_RATIO, &ratio);
-        general_text_row(ui, palette, label_width, value_width, strings::DETAILS_LABEL_PIECES, &pieces);
+        general_text_row(ui, palette, label_width, value_width, &t(strings::DETAILS_LABEL_RATIO), &ratio);
+        general_text_row(ui, palette, label_width, value_width, &t(strings::DETAILS_LABEL_PIECES), &pieces);
         general_text_row(
             ui,
             palette,
             label_width,
             value_width,
-            strings::DETAILS_LABEL_SEEDS_PEERS,
+            &t(strings::DETAILS_LABEL_SEEDS_PEERS),
             &seeds_peers,
         );
         if let Some(error) = error {
@@ -1003,9 +1004,9 @@ fn list_content_width(ui: &egui::Ui) -> f32 {
 /// 节点“连接”列文案：种子 / 用户。
 fn peer_connection_label(is_seed: bool) -> &'static str {
     if is_seed {
-        strings::PEERS_CONNECTION_SEED
+        t_static(strings::PEERS_CONNECTION_SEED)
     } else {
-        strings::PEERS_CONNECTION_PEER
+        t_static(strings::PEERS_CONNECTION_PEER)
     }
 }
 
@@ -1053,7 +1054,7 @@ fn peer_flags(peer: &crate::session::PeerDetails) -> (String, String) {
         full.push("我阻塞对方");
     }
     if short.is_empty() {
-        short.push_str(strings::EMPTY_VALUE);
+        short.push_str(&t(strings::EMPTY_VALUE));
     }
     (short, full.join(" · "))
 }
@@ -1063,7 +1064,7 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
         .map(|details| details.peers.as_slice())
         .filter(|peers| !peers.is_empty())
     else {
-        centered_empty(ui, strings::NO_PEERS, palette);
+        centered_empty(ui, &t(strings::NO_PEERS), palette);
         return;
     };
     let content_width = list_content_width(ui);
@@ -1071,15 +1072,15 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
     // 进度、下载速度、上传速度。固定列按内容自适应，地址列与空列分摊剩余宽度。
     let country_width = adaptive_column_width(
         ui,
-        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
-        strings::PEERS_COL_COUNTRY,
+        peers.iter().map(|_| t(strings::EMPTY_VALUE).to_owned()),
+        &t(strings::PEERS_COL_COUNTRY),
         76.0,
         120.0,
     );
     let port_width = adaptive_column_width(
         ui,
         peers.iter().map(|peer| peer.addr.port().to_string()),
-        strings::PEERS_COL_PORT,
+        &t(strings::PEERS_COL_PORT),
         44.0,
         72.0,
     );
@@ -1088,21 +1089,21 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
         peers
             .iter()
             .map(|peer| peer_connection_label(peer.is_seed).to_owned()),
-        strings::PEERS_COL_CONNECTION,
+        &t(strings::PEERS_COL_CONNECTION),
         44.0,
         80.0,
     );
     let flags_width = adaptive_column_width(
         ui,
         peers.iter().map(|peer| peer_flags(peer).0),
-        strings::PEERS_COL_FLAGS,
+        &t(strings::PEERS_COL_FLAGS),
         48.0,
         100.0,
     );
     let client_width = adaptive_column_width(
         ui,
-        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
-        strings::PEERS_COL_CLIENT,
+        peers.iter().map(|_| t(strings::EMPTY_VALUE).to_owned()),
+        &t(strings::PEERS_COL_CLIENT),
         72.0,
         140.0,
     );
@@ -1111,21 +1112,21 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
         peers
             .iter()
             .map(|peer| strings::peer_progress(peer.pieces_have, peer.total_pieces)),
-        strings::PEERS_COL_PROGRESS,
+        &t(strings::PEERS_COL_PROGRESS),
         76.0,
         180.0,
     );
     let down_width = adaptive_column_width(
         ui,
-        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
-        strings::PEERS_COL_DOWN_SPEED,
+        peers.iter().map(|_| t(strings::EMPTY_VALUE).to_owned()),
+        &t(strings::PEERS_COL_DOWN_SPEED),
         60.0,
         110.0,
     );
     let up_width = adaptive_column_width(
         ui,
-        peers.iter().map(|_| strings::EMPTY_VALUE.to_owned()),
-        strings::PEERS_COL_UP_SPEED,
+        peers.iter().map(|_| t(strings::EMPTY_VALUE).to_owned()),
+        &t(strings::PEERS_COL_UP_SPEED),
         60.0,
         110.0,
     );
@@ -1159,16 +1160,16 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
         palette,
         &widths,
         &[
-            strings::PEERS_COL_COUNTRY,
-            strings::PEERS_COL_ADDR,
-            strings::PEERS_COL_PORT,
-            strings::PEERS_COL_CONNECTION,
-            strings::PEERS_COL_FLAGS,
-            strings::PEERS_COL_CLIENT,
+            &t(strings::PEERS_COL_COUNTRY),
+            &t(strings::PEERS_COL_ADDR),
+            &t(strings::PEERS_COL_PORT),
+            &t(strings::PEERS_COL_CONNECTION),
+            &t(strings::PEERS_COL_FLAGS),
+            &t(strings::PEERS_COL_CLIENT),
             "",
-            strings::PEERS_COL_PROGRESS,
-            strings::PEERS_COL_DOWN_SPEED,
-            strings::PEERS_COL_UP_SPEED,
+            &t(strings::PEERS_COL_PROGRESS),
+            &t(strings::PEERS_COL_DOWN_SPEED),
+            &t(strings::PEERS_COL_UP_SPEED),
         ],
     );
     egui::ScrollArea::vertical()
@@ -1184,7 +1185,7 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
                 let progress = strings::peer_progress(peer.pieces_have, peer.total_pieces);
                 let (flags_short, flags_full) = peer_flags(peer);
                 striped_row(ui, palette, position, |ui| {
-                    text_cell(ui, widths[0], strings::EMPTY_VALUE, palette.weak_text);
+                    text_cell(ui, widths[0], &t(strings::EMPTY_VALUE), palette.weak_text);
                     // 地址截断后 hover 显示完整地址。
                     text_cell(ui, widths[1], &ip, palette.text)
                         .on_hover_text(peer.addr.to_string());
@@ -1203,11 +1204,11 @@ fn show_peers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palette: 
                     if !flags_full.is_empty() {
                         flags_response.on_hover_text(flags_full);
                     }
-                    text_cell(ui, widths[5], strings::EMPTY_VALUE, palette.weak_text);
+                    text_cell(ui, widths[5], &t(strings::EMPTY_VALUE), palette.weak_text);
                     text_cell(ui, widths[6], "", palette.text);
                     text_cell(ui, widths[7], &progress, palette.text);
-                    text_cell(ui, widths[8], strings::EMPTY_VALUE, palette.weak_text);
-                    text_cell(ui, widths[9], strings::EMPTY_VALUE, palette.weak_text);
+                    text_cell(ui, widths[8], &t(strings::EMPTY_VALUE), palette.weak_text);
+                    text_cell(ui, widths[9], &t(strings::EMPTY_VALUE), palette.weak_text);
                 });
             }
         });
@@ -1218,7 +1219,7 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palett
         .map(|details| details.trackers.as_slice())
         .filter(|trackers| !trackers.is_empty())
     else {
-        centered_empty(ui, strings::NO_TRACKERS, palette);
+        centered_empty(ui, &t(strings::NO_TRACKERS), palette);
         return;
     };
     let content_width = list_content_width(ui);
@@ -1228,12 +1229,12 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palett
         ui,
         trackers.iter().map(|tracker| {
             if tracker.message.is_empty() {
-                strings::EMPTY_VALUE.to_owned()
+                t(strings::EMPTY_VALUE).to_owned()
             } else {
                 tracker.message.clone()
             }
         }),
-        strings::TRACKER_COL_MESSAGE,
+        &t(strings::TRACKER_COL_MESSAGE),
         96.0,
         260.0,
     );
@@ -1245,7 +1246,7 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palett
         ui,
         palette,
         &widths,
-        &[strings::TRACKER_COL_URL, strings::TRACKER_COL_MESSAGE],
+        &[&t(strings::TRACKER_COL_URL), &t(strings::TRACKER_COL_MESSAGE)],
     );
     egui::ScrollArea::vertical()
         .id_salt("details_trackers_scroll")
@@ -1256,7 +1257,7 @@ fn show_trackers_tab(ui: &mut egui::Ui, details: Option<&TorrentDetails>, palett
                     continue;
                 };
                 let message = if tracker.message.is_empty() {
-                    strings::EMPTY_VALUE
+                    t_static(strings::EMPTY_VALUE)
                 } else {
                     tracker.message.as_str()
                 };
@@ -1280,11 +1281,11 @@ fn show_files_tab(
     palette: &QbtPalette,
 ) -> Option<DetailsAction> {
     let Some(details) = details else {
-        centered_empty(ui, strings::NO_FILES, palette);
+        centered_empty(ui, &t(strings::NO_FILES), palette);
         return None;
     };
     if details.files.is_empty() {
-        centered_empty(ui, strings::NO_FILES, palette);
+        centered_empty(ui, &t(strings::NO_FILES), palette);
         return None;
     }
 
@@ -1293,14 +1294,14 @@ fn show_files_tab(
     let mut batch_action: Option<DetailsAction> = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = LIST_COLUMN_GAP;
-        ui.label(egui::RichText::new(strings::FILES_BATCH_TITLE).color(palette.weak_text));
+        ui.label(egui::RichText::new(t(strings::FILES_BATCH_TITLE)).color(palette.weak_text));
         for priority in PRIORITY_OPTIONS {
             let priority_label = format::file_priority_label(priority);
             let batch_label = match priority {
-                FilePriority::Skip => strings::FILES_BATCH_SKIP,
-                FilePriority::Low => strings::FILES_BATCH_LOW,
-                FilePriority::Normal => strings::FILES_BATCH_NORMAL,
-                FilePriority::High => strings::FILES_BATCH_HIGH,
+                FilePriority::Skip => t(strings::FILES_BATCH_SKIP),
+                FilePriority::Low => t(strings::FILES_BATCH_LOW),
+                FilePriority::Normal => t(strings::FILES_BATCH_NORMAL),
+                FilePriority::High => t(strings::FILES_BATCH_HIGH),
             };
             let button = ui
                 .add(
@@ -1329,10 +1330,10 @@ fn show_files_tab(
         palette,
         &widths,
         &[
-            strings::FILES_COL_PATH,
-            strings::FILES_COL_SIZE,
-            strings::FILES_COL_DOWNLOADED,
-            strings::FILES_COL_PRIORITY,
+            &t(strings::FILES_COL_PATH),
+            &t(strings::FILES_COL_SIZE),
+            &t(strings::FILES_COL_DOWNLOADED),
+            &t(strings::FILES_COL_PRIORITY),
         ],
     );
     let mut changed: Option<(usize, FilePriority)> = None;
@@ -1438,7 +1439,7 @@ fn show_pieces_tab(
                     .color(palette.text),
                 );
             }
-            ui.label(egui::RichText::new(strings::NO_PIECE_MAP).color(palette.weak_text));
+            ui.label(egui::RichText::new(t(strings::NO_PIECE_MAP)).color(palette.weak_text));
         });
         return;
     }
@@ -1449,20 +1450,20 @@ fn show_pieces_tab(
     // 颜色图例：未完成 / 部分完成 / 已完成，与色块配色一致。
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(egui::RichText::new(strings::PIECE_LEGEND_TITLE).color(palette.weak_text));
+        ui.label(egui::RichText::new(t(strings::PIECE_LEGEND_TITLE)).color(palette.weak_text));
         legend_swatch(
             ui,
             palette.border,
-            strings::PIECE_LEGEND_EMPTY,
+            &t(strings::PIECE_LEGEND_EMPTY),
             palette,
         );
         legend_swatch(
             ui,
             piece_cell_color(palette, 0.5),
-            strings::PIECE_LEGEND_PARTIAL,
+            &t(strings::PIECE_LEGEND_PARTIAL),
             palette,
         );
-        legend_swatch(ui, palette.accent, strings::PIECE_LEGEND_FULL, palette);
+        legend_swatch(ui, palette.accent, &t(strings::PIECE_LEGEND_FULL), palette);
     });
     ui.add_space(4.0);
 
@@ -1918,15 +1919,15 @@ mod tests {
                 render_panel_with_text(&ctx, Some(&details), Some(&status), &mut current);
             assert!(action.is_none());
             for label in [
-                strings::DETAILS_TAB_GENERAL,
-                strings::DETAILS_TAB_TRACKERS,
-                strings::DETAILS_TAB_PEERS,
-                strings::DETAILS_TAB_HTTP_SOURCES,
-                strings::DETAILS_TAB_FILES,
+                t(strings::DETAILS_TAB_GENERAL),
+                t(strings::DETAILS_TAB_TRACKERS),
+                t(strings::DETAILS_TAB_PEERS),
+                t(strings::DETAILS_TAB_HTTP_SOURCES),
+                t(strings::DETAILS_TAB_FILES),
             ] {
-                assert_has(&texts, label);
+                assert_has(&texts, &label);
             }
-            assert_has(&texts, strings::DETAILS_SPEED_BUTTON);
+            assert_has(&texts, &t(strings::DETAILS_SPEED_BUTTON));
         }
 
         // 常规页签：标签与真实值。
@@ -1934,33 +1935,33 @@ mod tests {
         let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
-            strings::DETAILS_LABEL_NAME,
+            t_static(strings::DETAILS_LABEL_NAME),
             "sample",
-            strings::DETAILS_LABEL_INFO_HASH,
+            t_static(strings::DETAILS_LABEL_INFO_HASH),
             "abcdef0123456789",
-            strings::DETAILS_LABEL_STATE,
+            t_static(strings::DETAILS_LABEL_STATE),
             format::state_label(status.state),
-            strings::DETAILS_LABEL_SAVE_PATH,
+            t_static(strings::DETAILS_LABEL_SAVE_PATH),
             r"C:\downloads",
-            strings::DETAILS_LABEL_TOTAL_SIZE,
+            t_static(strings::DETAILS_LABEL_TOTAL_SIZE),
             "3.00 KiB",
-            strings::DETAILS_LABEL_DOWNLOADED,
+            t_static(strings::DETAILS_LABEL_DOWNLOADED),
             "2.50 KiB",
-            strings::DETAILS_LABEL_UPLOADED,
+            t_static(strings::DETAILS_LABEL_UPLOADED),
             "1.25 KiB",
-            strings::DETAILS_LABEL_SELECTED_SIZE,
-            strings::DETAILS_LABEL_SELECTED_DOWNLOADED,
-            strings::DETAILS_LABEL_DOWNLOAD_RATE,
+            t_static(strings::DETAILS_LABEL_SELECTED_SIZE),
+            t_static(strings::DETAILS_LABEL_SELECTED_DOWNLOADED),
+            t_static(strings::DETAILS_LABEL_DOWNLOAD_RATE),
             "2.00 KiB/s",
-            strings::DETAILS_LABEL_UPLOAD_RATE,
+            t_static(strings::DETAILS_LABEL_UPLOAD_RATE),
             "1.00 KiB/s",
-            strings::DETAILS_LABEL_RATIO,
+            t_static(strings::DETAILS_LABEL_RATIO),
             "0.50",
-            strings::DETAILS_LABEL_PIECES,
+            t_static(strings::DETAILS_LABEL_PIECES),
             "3/4",
-            strings::DETAILS_LABEL_SEEDS_PEERS,
+            t_static(strings::DETAILS_LABEL_SEEDS_PEERS),
             "1/2",
-            strings::DETAILS_LABEL_ERROR,
+            t_static(strings::DETAILS_LABEL_ERROR),
             "simulated error",
         ] {
             assert_has(&texts, expected);
@@ -1971,18 +1972,18 @@ mod tests {
         let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
-            strings::PEERS_COL_COUNTRY,
-            strings::PEERS_COL_ADDR,
-            strings::PEERS_COL_PORT,
-            strings::PEERS_COL_CONNECTION,
-            strings::PEERS_COL_FLAGS,
-            strings::PEERS_COL_CLIENT,
-            strings::PEERS_COL_PROGRESS,
-            strings::PEERS_COL_DOWN_SPEED,
-            strings::PEERS_COL_UP_SPEED,
+            t_static(strings::PEERS_COL_COUNTRY),
+            t_static(strings::PEERS_COL_ADDR),
+            t_static(strings::PEERS_COL_PORT),
+            t_static(strings::PEERS_COL_CONNECTION),
+            t_static(strings::PEERS_COL_FLAGS),
+            t_static(strings::PEERS_COL_CLIENT),
+            t_static(strings::PEERS_COL_PROGRESS),
+            t_static(strings::PEERS_COL_DOWN_SPEED),
+            t_static(strings::PEERS_COL_UP_SPEED),
             "127.0.0.1",
             "6881",
-            strings::PEERS_CONNECTION_PEER,
+            t_static(strings::PEERS_CONNECTION_PEER),
             "2/4 (50.0%)",
         ] {
             assert_has(&texts, expected);
@@ -1992,15 +1993,15 @@ mod tests {
         let mut tab = DetailTab::HttpSources;
         let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
-        assert_has(&texts, strings::NO_HTTP_SOURCES);
+        assert_has(&texts, &t(strings::NO_HTTP_SOURCES));
 
         // Trackers 页签：URL 与 message。
         let mut tab = DetailTab::Trackers;
         let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
-            strings::TRACKER_COL_URL,
-            strings::TRACKER_COL_MESSAGE,
+            t_static(strings::TRACKER_COL_URL),
+            t_static(strings::TRACKER_COL_MESSAGE),
             "udp://tracker.example:80/announce",
             "ok",
         ] {
@@ -2012,18 +2013,18 @@ mod tests {
         let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
         for expected in [
-            strings::FILES_COL_PATH,
-            strings::FILES_COL_SIZE,
-            strings::FILES_COL_DOWNLOADED,
-            strings::FILES_COL_PRIORITY,
+            t_static(strings::FILES_COL_PATH),
+            t_static(strings::FILES_COL_SIZE),
+            t_static(strings::FILES_COL_DOWNLOADED),
+            t_static(strings::FILES_COL_PRIORITY),
             "movie/file1.bin",
             "movie/file2.bin",
             "1.00 KiB",
             "2.00 KiB",
             "512 B (50.0%)",
             "2.00 KiB (100.0%)",
-            strings::PRIORITY_NORMAL,
-            strings::PRIORITY_LOW,
+            t_static(strings::PRIORITY_NORMAL),
+            t_static(strings::PRIORITY_LOW),
         ] {
             assert_has(&texts, expected);
         }
@@ -2056,15 +2057,15 @@ mod tests {
             let (_, texts, _, _) = render_panel_with_text(&ctx, None, None, &mut current);
             match tab {
                 DetailTab::General => {
-                    assert_has(&texts, strings::DETAILS_LABEL_NAME);
-                    assert_has(&texts, strings::DETAILS_LABEL_TOTAL_SIZE);
-                    assert_has(&texts, strings::EMPTY_VALUE);
+                    assert_has(&texts, &t(strings::DETAILS_LABEL_NAME));
+                    assert_has(&texts, &t(strings::DETAILS_LABEL_TOTAL_SIZE));
+                    assert_has(&texts, &t(strings::EMPTY_VALUE));
                 }
-                DetailTab::Peers => assert_has(&texts, strings::NO_PEERS),
-                DetailTab::Trackers => assert_has(&texts, strings::NO_TRACKERS),
-                DetailTab::HttpSources => assert_has(&texts, strings::NO_HTTP_SOURCES),
-                DetailTab::Files => assert_has(&texts, strings::NO_FILES),
-                DetailTab::Pieces => assert_has(&texts, strings::NO_PIECE_MAP),
+                DetailTab::Peers => assert_has(&texts, &t(strings::NO_PEERS)),
+                DetailTab::Trackers => assert_has(&texts, &t(strings::NO_TRACKERS)),
+                DetailTab::HttpSources => assert_has(&texts, &t(strings::NO_HTTP_SOURCES)),
+                DetailTab::Files => assert_has(&texts, &t(strings::NO_FILES)),
+                DetailTab::Pieces => assert_has(&texts, &t(strings::NO_PIECE_MAP)),
             }
         }
 
@@ -2081,16 +2082,16 @@ mod tests {
         magnet_status.completed_pieces = 0;
         magnet_status.error = None;
         for (tab, expected) in [
-            (DetailTab::Peers, strings::NO_PEERS),
-            (DetailTab::Trackers, strings::NO_TRACKERS),
-            (DetailTab::HttpSources, strings::NO_HTTP_SOURCES),
-            (DetailTab::Files, strings::NO_FILES),
-            (DetailTab::Pieces, strings::NO_PIECE_MAP),
+            (DetailTab::Peers, t(strings::NO_PEERS)),
+            (DetailTab::Trackers, t(strings::NO_TRACKERS)),
+            (DetailTab::HttpSources, t(strings::NO_HTTP_SOURCES)),
+            (DetailTab::Files, t(strings::NO_FILES)),
+            (DetailTab::Pieces, t(strings::NO_PIECE_MAP)),
         ] {
             let mut current = tab;
             let (_, texts, _, _) =
                 render_panel_with_text(&ctx, Some(&magnet), Some(&magnet_status), &mut current);
-            assert_has(&texts, expected);
+            assert_has(&texts, &expected);
         }
         let mut pieces_tab = DetailTab::Pieces;
         let (_, texts, _, _) =
@@ -2137,20 +2138,20 @@ mod tests {
         let (action, texts, _, _) =
             render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
         assert!(action.is_none());
-        assert_has(&texts, strings::FILES_COL_PRIORITY);
+        assert_has(&texts, &t(strings::FILES_COL_PRIORITY));
         assert_has(&texts, "big/file-0000.bin");
         // 虚拟化：仅可见行被实例化，末尾行不在本帧输出中。
         assert_lacks(&texts, "big/file-1999.bin");
 
         tab = DetailTab::Peers;
         let (_, texts, _, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
-        assert_has(&texts, strings::PEERS_COL_ADDR);
+        assert_has(&texts, &t(strings::PEERS_COL_ADDR));
         assert_has(&texts, "10.0.0.0");
         assert_lacks(&texts, "10.0.1.243");
 
         tab = DetailTab::Trackers;
         let (_, texts, _, _) = render_panel_with_text(&ctx, Some(&large), Some(&status), &mut tab);
-        assert_has(&texts, strings::TRACKER_COL_URL);
+        assert_has(&texts, &t(strings::TRACKER_COL_URL));
         assert_has(&texts, "udp://tracker-000.example:80/announce");
         assert_lacks(&texts, "udp://tracker-299.example:80/announce");
 
@@ -2180,11 +2181,11 @@ mod tests {
         assert_eq!(
             DetailTab::ALL.map(DetailTab::label),
             [
-                strings::DETAILS_TAB_GENERAL,
-                strings::DETAILS_TAB_TRACKERS,
-                strings::DETAILS_TAB_PEERS,
-                strings::DETAILS_TAB_HTTP_SOURCES,
-                strings::DETAILS_TAB_FILES,
+                t(strings::DETAILS_TAB_GENERAL),
+                t(strings::DETAILS_TAB_TRACKERS),
+                t(strings::DETAILS_TAB_PEERS),
+                t(strings::DETAILS_TAB_HTTP_SOURCES),
+                t(strings::DETAILS_TAB_FILES),
             ]
         );
     }
@@ -2198,8 +2199,8 @@ mod tests {
         let mut tab = DetailTab::General;
         let (_, texts, _, _) =
             render_panel_with_text(&ctx, Some(&details), Some(&status), &mut tab);
-        assert_has(&texts, strings::STATE_SEEDING);
-        assert_lacks(&texts, strings::STATE_COMPLETED);
+        assert_has(&texts, &t(strings::STATE_SEEDING));
+        assert_lacks(&texts, &t(strings::STATE_COMPLETED));
     }
 
     #[test]
@@ -2212,7 +2213,7 @@ mod tests {
         // 预热两帧，获取页签文本矩形；点击 Tracker 页签文本中心。
         let _ = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
         let warm = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
-        let trackers_rect = find_text_rect(&warm.text_rects, strings::DETAILS_TAB_TRACKERS)
+        let trackers_rect = find_text_rect(&warm.text_rects, &t(strings::DETAILS_TAB_TRACKERS))
             .expect("trackers tab label should be laid out");
         let frame = click_at(
             &ctx,
@@ -2223,11 +2224,11 @@ mod tests {
         );
         assert_eq!(tab, DetailTab::Trackers);
         assert!(frame.action.is_none());
-        assert_has(&frame.texts, strings::TRACKER_COL_URL);
+        assert_has(&frame.texts, &t(strings::TRACKER_COL_URL));
 
         // 再点击节点页签，确认可继续切换。
         let warm = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
-        let peers_rect = find_text_rect(&warm.text_rects, strings::DETAILS_TAB_PEERS)
+        let peers_rect = find_text_rect(&warm.text_rects, &t(strings::DETAILS_TAB_PEERS))
             .expect("peers tab label should be laid out");
         let _ = click_at(
             &ctx,
@@ -2276,7 +2277,7 @@ mod tests {
                 let (action, texts, _, _) =
                     render_panel_with_text(&ctx, Some(&details), Some(&status), &mut current);
                 assert!(action.is_none());
-                assert_has(&texts, strings::DETAILS_TAB_GENERAL);
+                assert_has(&texts, &t(strings::DETAILS_TAB_GENERAL));
             }
         }
     }
@@ -2406,7 +2407,7 @@ mod tests {
             frame
                 .texts
                 .iter()
-                .filter(|text| *text == strings::DETAILS_COPY_BUTTON)
+                .filter(|text| *text == t_static(strings::DETAILS_COPY_BUTTON))
                 .count(),
             2
         );
@@ -2415,25 +2416,25 @@ mod tests {
         let mut tab = DetailTab::Files;
         let frame = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
         for expected in [
-            strings::FILES_BATCH_TITLE,
-            strings::FILES_BATCH_SKIP,
-            strings::FILES_BATCH_LOW,
-            strings::FILES_BATCH_NORMAL,
-            strings::FILES_BATCH_HIGH,
+            t(strings::FILES_BATCH_TITLE),
+            t(strings::FILES_BATCH_SKIP),
+            t(strings::FILES_BATCH_LOW),
+            t(strings::FILES_BATCH_NORMAL),
+            t(strings::FILES_BATCH_HIGH),
         ] {
-            assert_has(&frame.texts, expected);
+            assert_has(&frame.texts, &expected);
         }
 
         // 分片页签：颜色图例标题与三档说明。
         let mut tab = DetailTab::Pieces;
         let frame = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
         for expected in [
-            strings::PIECE_LEGEND_TITLE,
-            strings::PIECE_LEGEND_EMPTY,
-            strings::PIECE_LEGEND_PARTIAL,
-            strings::PIECE_LEGEND_FULL,
+            t(strings::PIECE_LEGEND_TITLE),
+            t(strings::PIECE_LEGEND_EMPTY),
+            t(strings::PIECE_LEGEND_PARTIAL),
+            t(strings::PIECE_LEGEND_FULL),
         ] {
-            assert_has(&frame.texts, expected);
+            assert_has(&frame.texts, &expected);
         }
     }
 
@@ -2447,7 +2448,7 @@ mod tests {
         // 预热两帧完成布局，再从文本形状取按钮中心坐标。
         let _ = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
         let warm = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
-        let rect = find_text_rect(&warm.text_rects, strings::FILES_BATCH_NORMAL)
+        let rect = find_text_rect(&warm.text_rects, &t(strings::FILES_BATCH_NORMAL))
             .expect("batch normal button should be laid out");
         let frame = click_at(
             &ctx,
@@ -2476,7 +2477,7 @@ mod tests {
         let copy_rects: Vec<egui::Rect> = warm
             .text_rects
             .iter()
-            .filter(|(text, _)| text == strings::DETAILS_COPY_BUTTON)
+            .filter(|(text, _)| text.as_str() == t_static(strings::DETAILS_COPY_BUTTON))
             .map(|(_, rect)| *rect)
             .collect();
         assert_eq!(copy_rects.len(), 2, "expected hash + path copy buttons");
@@ -2497,7 +2498,7 @@ mod tests {
 
         // 下一帧页内出现“已复制”反馈（不依赖 app.rs toast）。
         let after = run_frame(&ctx, Some(&details), Some(&status), &mut tab, vec![]);
-        assert_has(&after.texts, strings::DETAILS_COPIED);
+        assert_has(&after.texts, &t(strings::DETAILS_COPIED));
     }
 
     #[test]
@@ -2547,13 +2548,13 @@ mod tests {
             output.drop_without_applying_deltas();
         }
         assert!(!speed_open);
-        assert_has(&texts, strings::DETAILS_SPEED_BUTTON);
-        assert_lacks(&texts, strings::DETAILS_SPEED_TITLE);
-        assert_lacks(&texts, strings::DETAILS_SPEED_EMPTY);
+        assert_has(&texts, &t(strings::DETAILS_SPEED_BUTTON));
+        assert_lacks(&texts, &t(strings::DETAILS_SPEED_TITLE));
+        assert_lacks(&texts, &t(strings::DETAILS_SPEED_EMPTY));
 
         // 点击“速度”按钮：展开速度面板并显示上下行速率。
         let speed_rect =
-            find_text_rect(&text_rects, strings::DETAILS_SPEED_BUTTON).expect("speed button rect");
+            find_text_rect(&text_rects, &t(strings::DETAILS_SPEED_BUTTON)).expect("speed button rect");
         let pos = speed_rect.center();
         let events = [
             vec![egui::Event::PointerMoved(pos)],
@@ -2597,12 +2598,12 @@ mod tests {
             collect_shape_text(&clipped.shape, &mut open_texts);
         }
         output.drop_without_applying_deltas();
-        assert_has(&open_texts, strings::DETAILS_SPEED_TITLE);
+        assert_has(&open_texts, &t(strings::DETAILS_SPEED_TITLE));
         let line = format!(
             "{}: {}    {}: {}",
-            strings::DETAILS_SPEED_DOWNLOAD,
+            t(strings::DETAILS_SPEED_DOWNLOAD),
             format::format_rate(status.download_rate),
-            strings::DETAILS_SPEED_UPLOAD,
+            t(strings::DETAILS_SPEED_UPLOAD),
             format::format_rate(status.upload_rate),
         );
         assert_has(&open_texts, &line);
@@ -2657,14 +2658,14 @@ mod tests {
             collect_shape_text(&clipped.shape, &mut idle_texts);
         }
         output.drop_without_applying_deltas();
-        assert_has(&idle_texts, strings::DETAILS_SPEED_TITLE);
-        assert_has(&idle_texts, strings::DETAILS_SPEED_EMPTY);
+        assert_has(&idle_texts, &t(strings::DETAILS_SPEED_TITLE));
+        assert_has(&idle_texts, &t(strings::DETAILS_SPEED_EMPTY));
     }
 
     #[test]
     fn peer_flags_and_connection_labels_cover_seed_and_transport_variants() {
-        assert_eq!(peer_connection_label(true), strings::PEERS_CONNECTION_SEED);
-        assert_eq!(peer_connection_label(false), strings::PEERS_CONNECTION_PEER);
+        assert_eq!(peer_connection_label(true), t(strings::PEERS_CONNECTION_SEED));
+        assert_eq!(peer_connection_label(false), t(strings::PEERS_CONNECTION_PEER));
 
         let peer = PeerDetails {
             addr: "10.0.0.1:51413".parse().expect("valid socket addr"),
@@ -2689,7 +2690,7 @@ mod tests {
             ..Default::default()
         };
         let (short, full) = peer_flags(&bare);
-        assert_eq!(short, strings::EMPTY_VALUE);
+        assert_eq!(short, t(strings::EMPTY_VALUE));
         assert!(full.is_empty());
     }
 }

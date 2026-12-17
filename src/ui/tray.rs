@@ -13,6 +13,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 
 use super::icon;
 use super::strings;
+use super::i18n::t;
 
 /// 托盘菜单项 id：显示主窗口。
 pub(crate) const MENU_ID_SHOW: &str = "show";
@@ -70,17 +71,17 @@ pub(crate) fn menu_action(id: &str) -> Option<TrayAction> {
 fn build_menu() -> Result<Menu, tray_icon::menu::Error> {
     let menu = Menu::new();
 
-    let show_item = MenuItem::with_id(MENU_ID_SHOW, strings::TRAY_SHOW, true, None);
-    let add_item = MenuItem::with_id(MENU_ID_ADD, strings::TRAY_ADD, true, None);
+    let show_item = MenuItem::with_id(MENU_ID_SHOW, t(strings::TRAY_SHOW), true, None);
+    let add_item = MenuItem::with_id(MENU_ID_ADD, t(strings::TRAY_ADD), true, None);
     let task_separator = PredefinedMenuItem::separator();
 
     let start_all_item =
-        MenuItem::with_id(MENU_ID_START_ALL, strings::TRAY_START_ALL, true, None);
+        MenuItem::with_id(MENU_ID_START_ALL, t(strings::TRAY_START_ALL), true, None);
     let pause_all_item =
-        MenuItem::with_id(MENU_ID_PAUSE_ALL, strings::TRAY_PAUSE_ALL, true, None);
+        MenuItem::with_id(MENU_ID_PAUSE_ALL, t(strings::TRAY_PAUSE_ALL), true, None);
     let quit_separator = PredefinedMenuItem::separator();
 
-    let quit_item = MenuItem::with_id(MENU_ID_QUIT, strings::TRAY_QUIT, true, None);
+    let quit_item = MenuItem::with_id(MENU_ID_QUIT, t(strings::TRAY_QUIT), true, None);
 
     menu.append_items(&[
         &show_item,
@@ -146,7 +147,7 @@ pub fn create_tray(ctx: &egui::Context) -> Result<TrayManager, String> {
     let tray_icon =
         Icon::from_rgba(rgba, width, height).map_err(|err| format!("build tray icon: {err}"))?;
     let icon = TrayIconBuilder::new()
-        .with_tooltip(strings::APP_NAME)
+        .with_tooltip(t(strings::APP_NAME))
         .with_icon(tray_icon)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)

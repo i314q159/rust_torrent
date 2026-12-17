@@ -12,6 +12,7 @@ use super::state::{
 };
 use super::strings;
 use super::theme::{self, QbtPalette};
+use super::i18n::{t, t_static};
 
 /// 数据行内部高度（不含 cell margin）。
 const ROW_HEIGHT: f32 = 24.0;
@@ -35,7 +36,7 @@ const COL_DOWN_SPEED_WIDTH: f32 = 72.0;
 const COL_UP_SPEED_WIDTH: f32 = 72.0;
 const COL_ETA_WIDTH: f32 = 70.0;
 const COL_RATIO_WIDTH: f32 = 54.0;
-/// 列数（与 [`COLUMNS`] 一致）；索引 0 为名称列，末尾为分享率列。
+/// 列数（与 [`columns`] 一致）；索引 0 为名称列，末尾为分享率列。
 const COLUMN_COUNT: usize = 10;
 /// 列分隔线拖拽手柄的水平命中半径（像素）。
 const RESIZE_HANDLE_HALF_WIDTH: f32 = 4.0;
@@ -79,18 +80,22 @@ pub enum TableAction {
 }
 
 /// 各列表头文案与对应排序列（顺序与 `columns` 一致）。
-const COLUMNS: [(&str, SortColumn); 10] = [
-    (strings::COL_NAME, SortColumn::Name),
-    (strings::COL_SIZE, SortColumn::Size),
-    (strings::COL_PROGRESS, SortColumn::Progress),
-    (strings::COL_STATE, SortColumn::State),
-    (strings::COL_SEEDS, SortColumn::Seeds),
-    (strings::COL_PEERS, SortColumn::Peers),
-    (strings::COL_DOWN_SPEED, SortColumn::DownSpeed),
-    (strings::COL_UP_SPEED, SortColumn::UpSpeed),
-    (strings::COL_ETA, SortColumn::Eta),
-    (strings::COL_RATIO, SortColumn::Ratio),
-];
+///
+/// 表头文案随界面语言变化，因此按当前语言在每帧解析（不能用 `const` 固化）。
+fn columns() -> [(&'static str, SortColumn); 10] {
+    [
+        (t_static(strings::COL_NAME), SortColumn::Name),
+        (t_static(strings::COL_SIZE), SortColumn::Size),
+        (t_static(strings::COL_PROGRESS), SortColumn::Progress),
+        (t_static(strings::COL_STATE), SortColumn::State),
+        (t_static(strings::COL_SEEDS), SortColumn::Seeds),
+        (t_static(strings::COL_PEERS), SortColumn::Peers),
+        (t_static(strings::COL_DOWN_SPEED), SortColumn::DownSpeed),
+        (t_static(strings::COL_UP_SPEED), SortColumn::UpSpeed),
+        (t_static(strings::COL_ETA), SortColumn::Eta),
+        (t_static(strings::COL_RATIO), SortColumn::Ratio),
+    ]
+}
 
 /// 右键菜单条目顺序（qBittorrent 风格：开始/暂停/重新校验 → 删除 → 复制名称 → 全选）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +226,7 @@ fn resize_column_widths(
 /// 渲染任务表格（空结果时显示默认空提示）。
 ///
 /// 签名与行为保持不变，委托给 [`show_task_table_with_empty_hint`]，空列表使用
-/// [`strings::EMPTY_TORRENT_LIST`]。
+/// [`t(strings::EMPTY_TORRENT_LIST)`]。
 pub fn show_task_table(
     ui: &mut egui::Ui,
     rows: &[TorrentStatus],
@@ -233,7 +238,7 @@ pub fn show_task_table(
         rows,
         selection,
         sort,
-        strings::EMPTY_TORRENT_LIST,
+        &t(strings::EMPTY_TORRENT_LIST),
     )
 }
 
@@ -324,7 +329,7 @@ pub fn show_task_table_with_empty_hint(
             }
 
             let table = builder.header(HEADER_HEIGHT, |mut header| {
-                for (title, column) in COLUMNS {
+                for (title, column) in columns() {
                     let (_, response) = header.col(|ui| {
                         paint_header_hover(ui);
                         // 右对齐布局：排序箭头作为固定宽度小部件贴单元格右侧绘制，
@@ -368,7 +373,7 @@ pub fn show_task_table_with_empty_hint(
                     if response.clicked() {
                         header_clicks.push(column);
                     }
-                    response.on_hover_text(strings::TABLE_HEADER_SORT_HINT);
+                    response.on_hover_text(t(strings::TABLE_HEADER_SORT_HINT));
                 }
             });
 
@@ -479,7 +484,7 @@ pub fn show_task_table_with_empty_hint(
                         for entry in CONTEXT_MENU_LAYOUT {
                             match entry {
                                 ContextMenuEntry::Resume => {
-                                    if ui.button(strings::CTX_RESUME).clicked() {
+                                    if ui.button(t(strings::CTX_RESUME)).clicked() {
                                         ui.close();
                                         // 多选时对整个选择集逐个下发 Resume（不新增 TableAction 变体）。
                                         actions.extend(context_menu_actions(
@@ -489,7 +494,7 @@ pub fn show_task_table_with_empty_hint(
                                     }
                                 }
                                 ContextMenuEntry::Pause => {
-                                    if ui.button(strings::CTX_PAUSE).clicked() {
+                                    if ui.button(t(strings::CTX_PAUSE)).clicked() {
                                         ui.close();
                                         // 多选时对整个选择集逐个下发 Pause（不新增 TableAction 变体）。
                                         actions.extend(context_menu_actions(
@@ -499,7 +504,7 @@ pub fn show_task_table_with_empty_hint(
                                     }
                                 }
                                 ContextMenuEntry::Recheck => {
-                                    if ui.button(strings::CTX_RECHECK).clicked() {
+                                    if ui.button(t(strings::CTX_RECHECK)).clicked() {
                                         ui.close();
                                         // 多选时对整个选择集逐个下发 Recheck。
                                         actions.extend(context_menu_actions(
@@ -519,13 +524,13 @@ pub fn show_task_table_with_empty_hint(
                                     }
                                 }
                                 ContextMenuEntry::CopyName => {
-                                    if ui.button(strings::TABLE_MENU_COPY_NAME).clicked() {
+                                    if ui.button(t(strings::TABLE_MENU_COPY_NAME)).clicked() {
                                         ui.ctx().copy_text(status.name.clone());
                                         ui.close();
                                     }
                                 }
                                 ContextMenuEntry::SelectAll => {
-                                    if ui.button(strings::TABLE_MENU_SELECT_ALL).clicked() {
+                                    if ui.button(t(strings::TABLE_MENU_SELECT_ALL)).clicked() {
                                         selection.select_all(&visible_order);
                                         ui.close();
                                     }
@@ -635,8 +640,8 @@ fn sort_direction_for(sort: Option<SortSpec>, column: SortColumn) -> Option<Sort
 /// 排序方向对应的箭头字形（复用既有表头后缀常量并去掉前导空格）。
 fn sort_arrow_glyph(direction: SortDirection) -> &'static str {
     match direction {
-        SortDirection::Ascending => strings::SORT_ASC_SUFFIX.trim(),
-        SortDirection::Descending => strings::SORT_DESC_SUFFIX.trim(),
+        SortDirection::Ascending => t_static(strings::SORT_ASC_SUFFIX).trim(),
+        SortDirection::Descending => t_static(strings::SORT_DESC_SUFFIX).trim(),
     }
 }
 
@@ -644,7 +649,7 @@ fn sort_arrow_glyph(direction: SortDirection) -> &'static str {
 fn state_cell_text(state: TorrentState) -> String {
     let label = format::state_label(state);
     if state == TorrentState::Failed {
-        format!("{} {label}", strings::TABLE_STATE_FAILED_PREFIX)
+        format!("{} {label}", t(strings::TABLE_STATE_FAILED_PREFIX))
     } else {
         label.to_owned()
     }
@@ -720,7 +725,7 @@ fn name_is_truncated(response: &egui::Response) -> bool {
 /// 速率为 0 时显示统一占位符，否则格式化为可读速率。
 fn rate_text(rate: u64) -> String {
     if rate == 0 {
-        strings::EMPTY_VALUE.to_owned()
+        t(strings::EMPTY_VALUE).to_owned()
     } else {
         format::format_rate(rate)
     }
@@ -729,9 +734,9 @@ fn rate_text(rate: u64) -> String {
 /// 删除任务菜单项文案：多选时附加选中数量，单选时保持原文案。
 fn remove_menu_label(selected_count: usize) -> String {
     if selected_count > 1 {
-        format!("{} ({})", strings::CTX_REMOVE, selected_count)
+        format!("{} ({})", t(strings::CTX_REMOVE), selected_count)
     } else {
-        strings::CTX_REMOVE.to_owned()
+        t(strings::CTX_REMOVE).to_owned()
     }
 }
 
@@ -988,31 +993,31 @@ mod tests {
         let palette = theme::palette(false);
         let failed_text = state_cell_text(TorrentState::Failed);
         assert!(
-            failed_text.starts_with(strings::TABLE_STATE_FAILED_PREFIX),
+            failed_text.starts_with(t_static(strings::TABLE_STATE_FAILED_PREFIX)),
             "failed label should start with prefix: {failed_text}"
         );
-        assert!(failed_text.contains(strings::STATE_FAILED));
+        assert!(failed_text.contains(t_static(strings::STATE_FAILED)));
         assert_eq!(
             state_text_color(TorrentState::Failed, &palette),
             Some(palette.error)
         );
 
         let downloading_text = state_cell_text(TorrentState::Downloading);
-        assert_eq!(downloading_text, strings::STATE_DOWNLOADING);
+        assert_eq!(downloading_text, t(strings::STATE_DOWNLOADING));
         assert_eq!(
             state_text_color(TorrentState::Downloading, &palette),
             None
         );
 
         let checking_text = state_cell_text(TorrentState::Checking);
-        assert_eq!(checking_text, strings::STATE_CHECKING);
+        assert_eq!(checking_text, t(strings::STATE_CHECKING));
         assert_eq!(
             state_text_color(TorrentState::Checking, &palette),
             None
         );
 
         // Completed 在 qBittorrent 风格下显示为“做种中”。
-        assert_eq!(state_cell_text(TorrentState::Completed), strings::STATE_SEEDING);
+        assert_eq!(state_cell_text(TorrentState::Completed), t(strings::STATE_SEEDING));
     }
 
     #[test]
@@ -1891,7 +1896,7 @@ mod tests {
 
     #[test]
     fn rate_text_zero_uses_placeholder_and_nonzero_formats() {
-        assert_eq!(rate_text(0), strings::EMPTY_VALUE);
+        assert_eq!(rate_text(0), t(strings::EMPTY_VALUE));
         assert_eq!(
             rate_text(64 * 1024),
             format::format_rate(64 * 1024)
@@ -1900,11 +1905,11 @@ mod tests {
 
     #[test]
     fn remove_menu_label_shows_count_only_when_multiple() {
-        assert_eq!(remove_menu_label(0), strings::CTX_REMOVE);
-        assert_eq!(remove_menu_label(1), strings::CTX_REMOVE);
+        assert_eq!(remove_menu_label(0), t(strings::CTX_REMOVE));
+        assert_eq!(remove_menu_label(1), t(strings::CTX_REMOVE));
         assert_eq!(
             remove_menu_label(3),
-            format!("{} ({})", strings::CTX_REMOVE, 3)
+            format!("{} ({})", t(strings::CTX_REMOVE), 3)
         );
     }
 
@@ -2186,15 +2191,16 @@ mod tests {
             table_rect.width() <= 624.0 + 0.5,
             "table width should fit 624px: {table_rect:?}"
         );
+        let columns = columns();
         assert!(
-            rects.headers.len() >= COLUMNS.len() * 2,
+            rects.headers.len() >= columns.len() * 2,
             "two warm-up frames should capture all headers"
         );
         let headers: Vec<(SortColumn, egui::Rect)> =
-            rects.headers[rects.headers.len() - COLUMNS.len()..].to_vec();
+            rects.headers[rects.headers.len() - columns.len()..].to_vec();
         assert_eq!(headers.len(), 10);
 
-        for (index, (title, column)) in COLUMNS.iter().enumerate() {
+        for (index, (title, column)) in columns.iter().enumerate() {
             let (actual_column, rect) = headers[index];
             assert_eq!(
                 *column, actual_column,
@@ -2216,7 +2222,7 @@ mod tests {
                 rect.right() <= screen.right() + 0.5,
                 "header {title} overflows 624px screen: {rect:?}"
             );
-            if let Some((prev_title, _)) = index.checked_sub(1).and_then(|prev| COLUMNS.get(prev)) {
+            if let Some((prev_title, _)) = index.checked_sub(1).and_then(|prev| columns.get(prev)) {
                 let (_, prev_rect) = headers[index - 1];
                 assert!(
                     prev_rect.right() <= rect.left() + 0.5,
@@ -2371,14 +2377,16 @@ mod tests {
     }
 
     fn table_headers_total_width(headers: &[(SortColumn, egui::Rect)]) -> f32 {
-        COLUMNS
+        let columns = columns();
+        columns
             .iter()
             .map(|(_, column)| header_from(headers, *column).width())
             .sum()
     }
 
     fn assert_headers_not_below_minimums(headers: &[(SortColumn, egui::Rect)]) {
-        for (index, (title, column)) in COLUMNS.iter().enumerate() {
+        let columns = columns();
+        for (index, (title, column)) in columns.iter().enumerate() {
             let width = header_from(headers, *column).width();
             assert!(
                 width >= COLUMN_MIN_WIDTHS[index] - 1.0,

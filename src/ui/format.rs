@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::session::{FilePriority, SessionConfig, TorrentState, TorrentStatus};
 
 use super::strings;
+use super::i18n::{t, t_static};
 
 /// 格式化字节数为可读大小：`< 1024` 显示 `N B`；否则按 KiB/MiB/GiB/TiB，
 /// 数值小于 10 保留 2 位小数，其余保留 1 位小数（如 `1.50 KiB`、`32.0 MiB`）。
@@ -36,11 +37,11 @@ pub fn format_rate(bytes_per_sec: u64) -> String {
 /// 否则按 `MM:SS`（不足 1 小时）或 `HH:MM:SS` 显示。
 pub fn format_eta(remaining_bytes: u64, rate: u64) -> String {
     if remaining_bytes == 0 || rate == 0 {
-        return strings::EMPTY_VALUE.to_owned();
+        return t(strings::EMPTY_VALUE).to_owned();
     }
     let seconds = u128::from(remaining_bytes).div_ceil(u128::from(rate));
     if seconds > 99 * 3600 {
-        return strings::ETA_OVER_LIMIT.to_owned();
+        return t(strings::ETA_OVER_LIMIT).to_owned();
     }
     let seconds = seconds as u64;
     let hours = seconds / 3600;
@@ -56,10 +57,10 @@ pub fn format_eta(remaining_bytes: u64, rate: u64) -> String {
 /// 格式化分享率：两者皆 0 显示占位符；下载为 0 且上传大于 0 显示无穷；否则保留 2 位小数。
 pub fn format_ratio(uploaded: u64, downloaded: u64) -> String {
     if uploaded == 0 && downloaded == 0 {
-        return strings::EMPTY_VALUE.to_owned();
+        return t(strings::EMPTY_VALUE).to_owned();
     }
     if downloaded == 0 {
-        return strings::INFINITY_VALUE.to_owned();
+        return t(strings::INFINITY_VALUE).to_owned();
     }
     format!("{:.2}", uploaded as f64 / downloaded as f64)
 }
@@ -80,22 +81,22 @@ pub fn progress_fraction(status: &TorrentStatus) -> f32 {
 /// 任务状态的中文文案（`Completed` 沿用 qBittorrent 的“做种中”语义）。
 pub fn state_label(state: TorrentState) -> &'static str {
     match state {
-        TorrentState::Queued => strings::STATE_QUEUED,
-        TorrentState::Downloading => strings::STATE_DOWNLOADING,
-        TorrentState::Checking => strings::STATE_CHECKING,
-        TorrentState::Completed => strings::STATE_SEEDING,
-        TorrentState::Paused => strings::STATE_PAUSED,
-        TorrentState::Failed => strings::STATE_FAILED,
+        TorrentState::Queued => t_static(strings::STATE_QUEUED),
+        TorrentState::Downloading => t_static(strings::STATE_DOWNLOADING),
+        TorrentState::Checking => t_static(strings::STATE_CHECKING),
+        TorrentState::Completed => t_static(strings::STATE_SEEDING),
+        TorrentState::Paused => t_static(strings::STATE_PAUSED),
+        TorrentState::Failed => t_static(strings::STATE_FAILED),
     }
 }
 
 /// 文件优先级的中文文案。
 pub fn file_priority_label(priority: FilePriority) -> &'static str {
     match priority {
-        FilePriority::Skip => strings::PRIORITY_SKIP,
-        FilePriority::Low => strings::PRIORITY_LOW,
-        FilePriority::Normal => strings::PRIORITY_NORMAL,
-        FilePriority::High => strings::PRIORITY_HIGH,
+        FilePriority::Skip => t_static(strings::PRIORITY_SKIP),
+        FilePriority::Low => t_static(strings::PRIORITY_LOW),
+        FilePriority::Normal => t_static(strings::PRIORITY_NORMAL),
+        FilePriority::High => t_static(strings::PRIORITY_HIGH),
     }
 }
 
@@ -166,20 +167,20 @@ mod tests {
 
     #[test]
     fn format_eta_handles_placeholders_and_clock_formats() {
-        assert_eq!(format_eta(0, 100), strings::EMPTY_VALUE);
-        assert_eq!(format_eta(100, 0), strings::EMPTY_VALUE);
+        assert_eq!(format_eta(0, 100), t(strings::EMPTY_VALUE));
+        assert_eq!(format_eta(100, 0), t(strings::EMPTY_VALUE));
         assert_eq!(format_eta(3661, 1), "01:01:01");
         assert_eq!(format_eta(65, 1), "01:05");
         assert_eq!(format_eta(1, 1), "00:01");
-        assert_eq!(format_eta(100 * 3600, 1), strings::ETA_OVER_LIMIT);
+        assert_eq!(format_eta(100 * 3600, 1), t(strings::ETA_OVER_LIMIT));
         assert_eq!(format_eta(99 * 3600, 1), "99:00:00");
-        assert_eq!(format_eta(u64::MAX, 1), strings::ETA_OVER_LIMIT);
+        assert_eq!(format_eta(u64::MAX, 1), t(strings::ETA_OVER_LIMIT));
     }
 
     #[test]
     fn format_ratio_covers_zero_infinity_and_decimals() {
-        assert_eq!(format_ratio(0, 0), strings::EMPTY_VALUE);
-        assert_eq!(format_ratio(5, 0), strings::INFINITY_VALUE);
+        assert_eq!(format_ratio(0, 0), t(strings::EMPTY_VALUE));
+        assert_eq!(format_ratio(5, 0), t(strings::INFINITY_VALUE));
         assert_eq!(format_ratio(1_500_000, 1_000_000), "1.50");
         assert_eq!(format_ratio(0, 5), "0.00");
     }
@@ -206,28 +207,28 @@ mod tests {
 
     #[test]
     fn labels_match_strings() {
-        assert_eq!(state_label(TorrentState::Queued), strings::STATE_QUEUED);
+        assert_eq!(state_label(TorrentState::Queued), t(strings::STATE_QUEUED));
         assert_eq!(
             state_label(TorrentState::Downloading),
-            strings::STATE_DOWNLOADING
+            t(strings::STATE_DOWNLOADING)
         );
         assert_eq!(
             state_label(TorrentState::Checking),
-            strings::STATE_CHECKING
+            t(strings::STATE_CHECKING)
         );
         assert_eq!(
             state_label(TorrentState::Completed),
-            strings::STATE_SEEDING
+            t(strings::STATE_SEEDING)
         );
-        assert_eq!(state_label(TorrentState::Paused), strings::STATE_PAUSED);
-        assert_eq!(state_label(TorrentState::Failed), strings::STATE_FAILED);
-        assert_eq!(file_priority_label(FilePriority::Skip), strings::PRIORITY_SKIP);
-        assert_eq!(file_priority_label(FilePriority::Low), strings::PRIORITY_LOW);
+        assert_eq!(state_label(TorrentState::Paused), t(strings::STATE_PAUSED));
+        assert_eq!(state_label(TorrentState::Failed), t(strings::STATE_FAILED));
+        assert_eq!(file_priority_label(FilePriority::Skip), t(strings::PRIORITY_SKIP));
+        assert_eq!(file_priority_label(FilePriority::Low), t(strings::PRIORITY_LOW));
         assert_eq!(
             file_priority_label(FilePriority::Normal),
-            strings::PRIORITY_NORMAL
+            t(strings::PRIORITY_NORMAL)
         );
-        assert_eq!(file_priority_label(FilePriority::High), strings::PRIORITY_HIGH);
+        assert_eq!(file_priority_label(FilePriority::High), t(strings::PRIORITY_HIGH));
     }
 
     #[test]

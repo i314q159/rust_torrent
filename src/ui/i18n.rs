@@ -11,6 +11,10 @@
 //! 运行时 `t(key)` 若当前语言缺失该键，则回退到中文并对每个 `(语言, 键)` 只记录一次警告；
 //! 若两种语言都缺失，则直接返回 `key` 本身（不 panic）。切换语言通过 [`set_language`] 即时生效。
 //!
+//! 需要 `&'static str` 生命周期时使用 [`t_static`]（表头文案、枚举标签等）：
+//! 它按同一套回退规则返回常驻内存的文案；[`t_for`] / [`t_static_for`] 则显式指定语言。
+//! 语言切换后再次调用即可得到新语言的文案（资源常驻内存，不做回收）。
+//!
 //! # 常量键映射规则
 //!
 //! `src/ui/strings.rs` 中每个 `pub const` 对应一个资源键：常量名全小写，**第一个** `_` 替换为 `.`，
@@ -156,16 +160,71 @@ impl Language {
     }
 }
 
+/// 以 BCP 47 标签（`zh-CN` / `en-US`）序列化，便于人工编辑配置文件。
+impl serde::Serialize for Language {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.tag())
+    }
+}
+
+/// 从语言标签反序列化；无法识别时返回错误（调用方回退默认值）。
+impl<'de> serde::Deserialize<'de> for Language {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tag = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Language::from_tag(&tag).ok_or_else(|| {
+            serde::de::Error::custom(format!("unsupported language tag {tag:?}"))
+        })
+    }
+}
+
 static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(0);
 
 /// 设置当前界面语言，立即生效（`t` 每次读取当前值）。
 pub fn set_language(language: Language) {
     CURRENT_LANGUAGE.store(language.to_u8(), Ordering::Release);
+    // 显式全局切换优先于线程局部覆盖（单元测试用）。
+    #[cfg(test)]
+    scoped::set(None);
 }
 
 /// 返回当前界面语言（默认 [`Language::ZhCn`]）。
+///
+/// 单元测试构建下，线程局部覆盖（[`scoped_language`]）优先于全局语言。
 pub fn current() -> Language {
+    #[cfg(test)]
+    if let Some(language) = scoped::get() {
+        return language;
+    }
     Language::from_u8(CURRENT_LANGUAGE.load(Ordering::Acquire))
+}
+
+/// 单元测试专用的线程局部语言覆盖：只影响当前线程，避免与并行测试互相干扰。
+#[cfg(test)]
+mod scoped {
+    use std::cell::Cell;
+
+    use super::Language;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Language>> = const { Cell::new(None) };
+    }
+
+    pub fn get() -> Option<Language> {
+        OVERRIDE.with(Cell::get)
+    }
+
+    pub fn set(language: Option<Language>) {
+        OVERRIDE.with(|cell| cell.set(language));
+    }
+}
+
+/// 单元测试辅助：在当前线程内临时使用指定语言执行闭包，结束后恢复。
+#[cfg(test)]
+pub(crate) fn scoped_language<R>(language: Language, body: impl FnOnce() -> R) -> R {
+    scoped::set(Some(language));
+    let result = body();
+    scoped::set(None);
+    result
 }
 
 /// 解析语言选择：`RUST_TORRENT_LANG` 环境变量优先；缺失或非法时回退到 `config`，再回退默认中文。
@@ -192,7 +251,16 @@ fn const_name_to_key(const_name: &str) -> String {
 struct Tables {
     zh: HashMap<String, String>,
     en: HashMap<String, String>,
+    /// 静态化的中文表：键与值均为常驻 `&'static str`，供 [`t_static`] 查询。
+    zh_static: HashMap<&'static str, &'static str>,
+    /// 静态化的英文表：键与值均为常驻 `&'static str`，供 [`t_static`] 查询。
+    en_static: HashMap<&'static str, &'static str>,
     keys: Vec<&'static str>,
+}
+
+/// 把字符串常驻内存（进程生命周期内不回收），用于提供 `&'static str` 文案。
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
 }
 
 static TABLES: OnceLock<Tables> = OnceLock::new();
@@ -235,7 +303,24 @@ fn init_tables() -> Tables {
         .into_iter()
         .map(|key| -> &'static str { Box::leak(key.into_boxed_str()) })
         .collect();
-    Tables { zh, en, keys }
+    // 静态表：键与值都常驻内存，`t_static` 由此返回 `&'static str`。
+    let mut zh_static = HashMap::with_capacity(zh.len());
+    let mut en_static = HashMap::with_capacity(en.len());
+    for key in &keys {
+        if let Some(value) = zh.get(*key) {
+            zh_static.insert(*key, leak(value.clone()));
+        }
+        if let Some(value) = en.get(*key) {
+            en_static.insert(*key, leak(value.clone()));
+        }
+    }
+    Tables {
+        zh,
+        en,
+        zh_static,
+        en_static,
+        keys,
+    }
 }
 
 fn parse_table(source: &str) -> Result<HashMap<String, String>, String> {
@@ -337,9 +422,28 @@ fn warn_missing_once(language: Language, key: &str, fallback_to_zh: bool) {
 /// 当前语言缺失时回退中文并记录一次警告（同一 `(语言, 键)` 仅记录一次）；
 /// 两种语言都缺失时返回 `key` 本身，不 panic。
 pub fn t(key: &str) -> String {
+    t_for(current(), key)
+}
+
+/// 按指定语言查询文案（[`t`] 的显式语言版本）。
+///
+/// 回退规则与 [`t`] 完全一致；用于需要按语言取值而不改变全局语言状态的场景。
+pub fn t_for(language: Language, key: &str) -> String {
     let tables = tables();
-    let language = current();
-    match resolve_key(&tables.zh, &tables.en, language, key) {
+    t_in_tables(&tables.zh, &tables.en, language, key)
+}
+
+/// 在给定语言表中按语言解析文案：当前语言缺失时回退中文并记录一次警告，
+/// 两种语言都缺失时返回键本身（不 panic）。
+///
+/// [`t_for`] 使用内嵌资源表；本函数允许调用方传入自定义表，用于验证回退语义。
+pub fn t_in_tables(
+    zh: &HashMap<String, String>,
+    en: &HashMap<String, String>,
+    language: Language,
+    key: &str,
+) -> String {
+    match resolve_key(zh, en, language, key) {
         Resolved::Current(value) => value.to_owned(),
         Resolved::FallbackZh(value) => {
             warn_missing_once(language, key, true);
@@ -350,6 +454,35 @@ pub fn t(key: &str) -> String {
             key.to_owned()
         }
     }
+}
+
+/// 按当前语言查询文案，返回常驻的 `&'static str`。
+///
+/// 与 [`t`] 的回退规则一致，区别是结果的生命周期为 `'static`：
+/// 适合表头文案、枚举标签等需要长期借用文案的调用点。
+/// 两种语言都缺失时返回键本身（同样常驻内存），不 panic。
+pub fn t_static(key: &str) -> &'static str {
+    t_static_for(current(), key)
+}
+
+/// 按指定语言查询文案，返回常驻的 `&'static str`（[`t_static`] 的显式语言版本）。
+pub fn t_static_for(language: Language, key: &str) -> &'static str {
+    let tables = tables();
+    let primary = match language {
+        Language::ZhCn => &tables.zh_static,
+        Language::EnUs => &tables.en_static,
+    };
+    if let Some(value) = primary.get(key) {
+        return value;
+    }
+    if language != Language::ZhCn {
+        if let Some(value) = tables.zh_static.get(key) {
+            warn_missing_once(language, key, true);
+            return value;
+        }
+    }
+    warn_missing_once(language, key, false);
+    leak(key.to_owned())
 }
 
 /// 完整键集合（排序且去重的静态切片，合并自两种语言资源）。
@@ -390,29 +523,6 @@ pub fn format_template(template: &str, args: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    static GLOBAL_LANG_LOCK: Mutex<()> = Mutex::new(());
-
-    /// 串行化修改全局语言的测试，并在结束时恢复默认中文（即使断言 panic）。
-    struct LangSwitchGuard<'a> {
-        _guard: std::sync::MutexGuard<'a, ()>,
-    }
-
-    impl<'a> LangSwitchGuard<'a> {
-        fn new(language: Language) -> Self {
-            let guard = GLOBAL_LANG_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            set_language(language);
-            Self { _guard: guard }
-        }
-    }
-
-    impl Drop for LangSwitchGuard<'_> {
-        fn drop(&mut self) {
-            set_language(Language::ZhCn);
-        }
-    }
 
     #[test]
     fn zh_and_en_key_sets_are_identical() {
@@ -484,19 +594,23 @@ mod tests {
         zh.insert("test.only_zh".to_owned(), "仅中文".to_owned());
         let en = HashMap::new();
 
-        // 切到 EnUs：当前语言缺失 -> 回退中文；切回 ZhCn：直接命中中文。
-        let _guard = LangSwitchGuard::new(Language::EnUs);
-        assert_eq!(current(), Language::EnUs);
-        assert_eq!(
-            resolve_key(&zh, &en, current(), "test.only_zh"),
-            Resolved::FallbackZh("仅中文")
-        );
-        set_language(Language::ZhCn);
-        assert_eq!(current(), Language::ZhCn);
-        assert_eq!(
-            resolve_key(&zh, &en, current(), "test.only_zh"),
-            Resolved::Current("仅中文")
-        );
+        // 当前语言为英文且缺失该键 -> 回退中文（线程局部语言，不影响并行用例）。
+        scoped_language(Language::EnUs, || {
+            assert_eq!(current(), Language::EnUs);
+            assert_eq!(
+                resolve_key(&zh, &en, current(), "test.only_zh"),
+                Resolved::FallbackZh("仅中文")
+            );
+            assert_eq!(t_in_tables(&zh, &en, current(), "test.only_zh"), "仅中文");
+        });
+        // 当前语言为中文 -> 直接命中中文。
+        scoped_language(Language::ZhCn, || {
+            assert_eq!(current(), Language::ZhCn);
+            assert_eq!(
+                resolve_key(&zh, &en, current(), "test.only_zh"),
+                Resolved::Current("仅中文")
+            );
+        });
 
         // 两种语言都缺失时返回 Missing（`t` 会返回键本身）。
         assert_eq!(
@@ -511,10 +625,13 @@ mod tests {
 
     #[test]
     fn missing_in_both_languages_returns_key() {
-        let _guard = LangSwitchGuard::new(Language::EnUs);
-        assert_eq!(t("__test.missing.key__"), "__test.missing.key__");
-        set_language(Language::ZhCn);
-        assert_eq!(t("__test.missing.key__"), "__test.missing.key__");
+        scoped_language(Language::EnUs, || {
+            assert_eq!(t("__test.missing.key__"), "__test.missing.key__");
+            assert_eq!(t_static("__test.missing.key__"), "__test.missing.key__");
+        });
+        scoped_language(Language::ZhCn, || {
+            assert_eq!(t("__test.missing.key__"), "__test.missing.key__");
+        });
     }
 
     #[test]
@@ -529,25 +646,24 @@ mod tests {
         assert!(all_keys.contains(&"app.name"));
         assert!(all_keys.contains(&"tmpl.add_failed"));
 
-        let _guard = LangSwitchGuard::new(Language::ZhCn);
-        for key in all_keys {
-            let value = t(key);
-            assert!(!value.is_empty(), "empty zh-CN value for {key}");
-        }
-        set_language(Language::EnUs);
-        for key in all_keys {
-            let value = t(key);
-            assert!(!value.is_empty(), "empty en-US value for {key}");
-        }
-        set_language(Language::ZhCn);
+        scoped_language(Language::ZhCn, || {
+            for key in all_keys {
+                let value = t(key);
+                assert!(!value.is_empty(), "empty zh-CN value for {key}");
+            }
+        });
+        scoped_language(Language::EnUs, || {
+            for key in all_keys {
+                let value = t(key);
+                assert!(!value.is_empty(), "empty en-US value for {key}");
+            }
+        });
     }
 
     #[test]
     fn language_switch_changes_rendered_text() {
-        let _guard = LangSwitchGuard::new(Language::ZhCn);
-        let zh_start = t("toolbar.start");
-        set_language(Language::EnUs);
-        let en_start = t("toolbar.start");
+        let zh_start = scoped_language(Language::ZhCn, || t("toolbar.start"));
+        let en_start = scoped_language(Language::EnUs, || t("toolbar.start"));
         assert_eq!(zh_start, "开始");
         assert_eq!(en_start, "Start");
         assert_ne!(zh_start, en_start);
@@ -628,16 +744,18 @@ mod tests {
 
     #[test]
     fn t_fmt_interpolates_named_placeholders() {
-        let _guard = LangSwitchGuard::new(Language::EnUs);
-        assert_eq!(
-            t_fmt("tmpl.add_failed", &[("message", "timeout")]),
-            "Failed to add task: timeout"
-        );
-        set_language(Language::ZhCn);
-        assert_eq!(
-            t_fmt("tmpl.add_failed", &[("message", "timeout")]),
-            "添加任务失败: timeout"
-        );
+        scoped_language(Language::EnUs, || {
+            assert_eq!(
+                t_fmt("tmpl.add_failed", &[("message", "timeout")]),
+                "Failed to add task: timeout"
+            );
+        });
+        scoped_language(Language::ZhCn, || {
+            assert_eq!(
+                t_fmt("tmpl.add_failed", &[("message", "timeout")]),
+                "添加任务失败: timeout"
+            );
+        });
         assert_eq!(
             format_template("a {x} b {x} {unknown}", &[("x", "{y}")]),
             "a {y} b {y} {unknown}"

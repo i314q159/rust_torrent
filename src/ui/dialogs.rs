@@ -16,11 +16,13 @@ use crate::session::{
     TorrentId, TorrentInspection, parse_add_source,
 };
 
+use super::config;
 use super::format;
 use super::instance::StartupInput;
 use super::integration;
 use super::strings;
 use super::theme;
+use super::i18n::{self, Language, t, t_static};
 
 /// 一条由对话框渲染产生的界面通知（由调用方转为 toast）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +120,8 @@ pub struct AddDialogState {
 
 fn new_torrent_file_dialog() -> FileDialog {
     FileDialog::new()
-        .add_file_filter_extensions(strings::ADD_FILE_FILTER, vec![strings::ADD_FILE_FILTER_EXT])
-        .default_file_filter(strings::ADD_FILE_FILTER)
+        .add_file_filter_extensions(&t(strings::ADD_FILE_FILTER), vec![strings::ADD_FILE_FILTER_EXT])
+        .default_file_filter(&t(strings::ADD_FILE_FILTER))
 }
 
 impl Default for AddDialogState {
@@ -269,9 +271,9 @@ pub fn parse_kib_limit(text: &str) -> Result<Option<u64>, String> {
     }
     let kib: u64 = trimmed.parse().map_err(|err: std::num::ParseIntError| {
         if matches!(err.kind(), std::num::IntErrorKind::PosOverflow) {
-            strings::NUMBER_TOO_LARGE.to_owned()
+            t(strings::NUMBER_TOO_LARGE).to_owned()
         } else {
-            strings::INVALID_NON_NEGATIVE_INT.to_owned()
+            t(strings::INVALID_NON_NEGATIVE_INT).to_owned()
         }
     })?;
     if kib == 0 {
@@ -279,7 +281,7 @@ pub fn parse_kib_limit(text: &str) -> Result<Option<u64>, String> {
     }
     kib.checked_mul(1024)
         .map(Some)
-        .ok_or_else(|| strings::NUMBER_TOO_LARGE.to_owned())
+        .ok_or_else(|| t(strings::NUMBER_TOO_LARGE).to_owned())
 }
 
 fn clear_inspection(state: &mut AddDialogState) {
@@ -460,7 +462,7 @@ fn validate_add_request(state: &AddDialogState) -> Result<AddRequest, AddValidat
     if save_text.is_empty() {
         return Err(AddValidationError::new(
             AddErrorField::SavePath,
-            strings::ADD_SAVE_PATH_REQUIRED,
+            t(strings::ADD_SAVE_PATH_REQUIRED),
         ));
     }
     let options = |file_priorities: Vec<FilePriority>| AddTorrentOptions {
@@ -479,14 +481,14 @@ fn validate_add_request(state: &AddDialogState) -> Result<AddRequest, AddValidat
     if state.pending_inspect.is_some() {
         return Err(AddValidationError::new(
             AddErrorField::Inspect,
-            strings::ADD_INSPECT_IN_PROGRESS,
+            t(strings::ADD_INSPECT_IN_PROGRESS),
         ));
     }
     let trimmed = state.text_source.trim();
     if trimmed.is_empty() {
         return Err(AddValidationError::new(
             AddErrorField::Source,
-            strings::ADD_SOURCE_REQUIRED,
+            t(strings::ADD_SOURCE_REQUIRED),
         ));
     }
     match parse_add_source(trimmed) {
@@ -500,7 +502,7 @@ fn validate_add_request(state: &AddDialogState) -> Result<AddRequest, AddValidat
                 strings::add_source_invalid(&detail)
             } else {
                 // 非磁力/HTTP(S) 输入：session 的解析提示为英文，这里使用本地化固定文案。
-                strings::ADD_SOURCE_INVALID.to_owned()
+                t(strings::ADD_SOURCE_INVALID).to_owned()
             };
             Err(AddValidationError::new(AddErrorField::Source, message))
         }
@@ -715,15 +717,15 @@ fn source_live_hint(text: &str, has_inspection: bool) -> Option<(bool, String)> 
     match parse_add_source(trimmed) {
         Ok(AddTorrentSource::Magnet(_)) => Some((
             true,
-            strings::ADD_SOURCE_HINT_VALID_MAGNET.to_owned(),
+            t(strings::ADD_SOURCE_HINT_VALID_MAGNET).to_owned(),
         )),
         Ok(AddTorrentSource::Url(_)) => Some((
             true,
-            strings::ADD_SOURCE_HINT_VALID_URL.to_owned(),
+            t(strings::ADD_SOURCE_HINT_VALID_URL).to_owned(),
         )),
         // 文本解析不会产生 File 变体；此处仅为穷尽匹配。
         Ok(AddTorrentSource::File(_)) => None,
-        Err(_) => Some((false, strings::ADD_SOURCE_HINT_INVALID.to_owned())),
+        Err(_) => Some((false, t(strings::ADD_SOURCE_HINT_INVALID).to_owned())),
     }
 }
 
@@ -794,7 +796,7 @@ pub fn show_add_dialog(
     let mut submit = false;
     let mut clear_file = false;
     let window_palette = context_palette(ctx);
-    let _ = egui::Window::new(egui::RichText::new(strings::ADD_DIALOG_TITLE).strong())
+    let _ = egui::Window::new(egui::RichText::new(t(strings::ADD_DIALOG_TITLE)).strong())
         .id(add_dialog_id())
         .open(&mut open)
         .collapsible(false)
@@ -830,11 +832,11 @@ pub fn show_add_dialog(
                 .max_height(scroll_max)
                 .show(ui, |ui| {
                     // ---- 来源区 ----
-                    dialog_section(ui, Some(strings::ADD_SOURCE_LABEL), |ui| {
+                    dialog_section(ui, Some(&t(strings::ADD_SOURCE_LABEL)), |ui| {
                         let source_invalid = *error_field == Some(AddErrorField::Source);
                         let live_hint = source_live_hint(text_source, inspection.is_some());
                         let source_edit = egui::TextEdit::singleline(text_source)
-                            .hint_text(strings::ADD_SOURCE_HINT)
+                            .hint_text(t(strings::ADD_SOURCE_HINT))
                             .desired_width(f32::INFINITY)
                             .text_color(palette.text)
                             .background_color(if source_invalid {
@@ -852,11 +854,11 @@ pub fn show_add_dialog(
                             submit = true;
                         }
                         ui.horizontal(|ui| {
-                            if ui.button(strings::ADD_PASTE).clicked() {
+                            if ui.button(t(strings::ADD_PASTE)).clicked() {
                                 *paste_requested = true;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                             }
-                            if ui.button(strings::ADD_CLEAR).clicked() {
+                            if ui.button(t(strings::ADD_CLEAR)).clicked() {
                                 text_source.clear();
                                 *error = None;
                                 *error_field = None;
@@ -891,7 +893,7 @@ pub fn show_add_dialog(
                         }
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(strings::ADD_SOURCE_HELP)
+                                egui::RichText::new(t(strings::ADD_SOURCE_HELP))
                                     .small()
                                     .color(palette.weak_text),
                             )
@@ -901,13 +903,13 @@ pub fn show_add_dialog(
                     ui.add_space(6.0);
 
                     // ---- 文件区 ----
-                    dialog_section(ui, Some(strings::ADD_FILE_LABEL), |ui| {
+                    dialog_section(ui, Some(&t(strings::ADD_FILE_LABEL)), |ui| {
                         let inspecting = pending_inspect.is_some();
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     !inspecting,
-                                    egui::Button::new(strings::ADD_CHOOSE_FILE),
+                                    egui::Button::new(t(strings::ADD_CHOOSE_FILE)),
                                 )
                                 .clicked()
                             {
@@ -915,7 +917,7 @@ pub fn show_add_dialog(
                             }
                             if inspecting {
                                 ui.spinner();
-                                ui.label(strings::ADD_INSPECTING);
+                                ui.label(t(strings::ADD_INSPECTING));
                             }
                         });
                         if let Some(path) = selected_file.as_ref() {
@@ -923,7 +925,7 @@ pub fn show_add_dialog(
                                 ui.label(strings::add_selected_file(
                                     &path.display().to_string(),
                                 ));
-                                if ui.button(strings::ADD_CLEAR_FILE).clicked() {
+                                if ui.button(t(strings::ADD_CLEAR_FILE)).clicked() {
                                     clear_file = true;
                                 }
                             });
@@ -952,19 +954,19 @@ pub fn show_add_dialog(
                                             selected_count,
                                             inspection.files.len(),
                                         ));
-                                        if ui.button(strings::ADD_SELECT_ALL).clicked() {
+                                        if ui.button(t(strings::ADD_SELECT_ALL)).clicked() {
                                             for checked in file_checks.iter_mut() {
                                                 *checked = true;
                                             }
                                         }
-                                        if ui.button(strings::ADD_SELECT_NONE).clicked() {
+                                        if ui.button(t(strings::ADD_SELECT_NONE)).clicked() {
                                             for checked in file_checks.iter_mut() {
                                                 *checked = false;
                                             }
                                         }
                                     });
                                     if inspection.files.is_empty() {
-                                        ui.label(strings::ADD_NO_FILES);
+                                        ui.label(t(strings::ADD_NO_FILES));
                                     } else {
                                         // 固定行高虚拟化（egui show_rows）：无论文件数多少，
                                         // 每帧仅实例化可见范围内的文件行，保留复选框、路径、
@@ -1033,7 +1035,7 @@ pub fn show_add_dialog(
                     ui.add_space(6.0);
 
                     // ---- 保存路径区 ----
-                    dialog_section(ui, Some(strings::ADD_SAVE_PATH_LABEL), |ui| {
+                    dialog_section(ui, Some(&t(strings::ADD_SAVE_PATH_LABEL)), |ui| {
                         let path_invalid = *error_field == Some(AddErrorField::SavePath);
                         let path_edit_width = (ui.available_width() - 80.0).max(160.0);
                         ui.horizontal(|ui| {
@@ -1052,7 +1054,7 @@ pub fn show_add_dialog(
                             if field_enter_submit(ctx, &path_response) {
                                 submit = true;
                             }
-                            if ui.button(strings::DIALOG_BROWSE).clicked() {
+                            if ui.button(t(strings::DIALOG_BROWSE)).clicked() {
                                 dir_dialog.pick_directory();
                             }
                         });
@@ -1072,7 +1074,7 @@ pub fn show_add_dialog(
 
                     // ---- 选项区 ----
                     dialog_section(ui, None, |ui| {
-                        ui.checkbox(start_now, strings::ADD_START_NOW);
+                        ui.checkbox(start_now, t(strings::ADD_START_NOW));
                     });
 
                     // 检视进行中错误（无对应文本框）与无字段归属的全局错误在主体内展示；
@@ -1099,19 +1101,19 @@ pub fn show_add_dialog(
             ui.horizontal(|ui| {
                 let busy = pending_add.is_some();
                 ui.label(
-                    egui::RichText::new(strings::DIALOG_KEYBOARD_HINT)
+                    egui::RichText::new(t(strings::DIALOG_KEYBOARD_HINT))
                         .weak()
                         .small(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let cancel_button =
-                        ui.add_enabled(!busy, egui::Button::new(strings::DIALOG_CANCEL));
+                        ui.add_enabled(!busy, egui::Button::new(t(strings::DIALOG_CANCEL)));
                     #[cfg(test)]
                     probe::record_cancel(cancel_button.rect);
                     if cancel_button.clicked() {
                         cancel = true;
                     }
-                    let confirm_button = primary_button(ui, strings::DIALOG_CONFIRM, !busy);
+                    let confirm_button = primary_button(ui, &t(strings::DIALOG_CONFIRM), !busy);
                     #[cfg(test)]
                     probe::record_confirm(confirm_button.rect);
                     if confirm_button.clicked() {
@@ -1120,7 +1122,7 @@ pub fn show_add_dialog(
                     if busy {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(strings::ADD_SUBMITTING);
+                            ui.label(t(strings::ADD_SUBMITTING));
                         });
                     }
                 });
@@ -1206,7 +1208,7 @@ impl UrlDialogState {
 pub fn parse_url_dialog_line(line: &str) -> Result<AddTorrentSource, String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return Err(strings::URL_DIALOG_INVALID.to_owned());
+        return Err(t(strings::URL_DIALOG_INVALID).to_owned());
     }
     let is_hex_hash = trimmed.len() == 40 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit());
     let is_base32_hash = trimmed.len() == 32
@@ -1219,7 +1221,7 @@ pub fn parse_url_dialog_line(line: &str) -> Result<AddTorrentSource, String> {
     } else {
         parse_add_source(trimmed)
     };
-    parsed.map_err(|_| strings::URL_DIALOG_INVALID.to_owned())
+    parsed.map_err(|_| t(strings::URL_DIALOG_INVALID).to_owned())
 }
 
 /// 解析多行输入：返回全部有效来源；遇到第一行无效输入时返回带行号前缀的错误文案。
@@ -1236,7 +1238,7 @@ pub fn parse_url_dialog_lines(text: &str) -> Result<Vec<AddTorrentSource>, Strin
         }
     }
     if sources.is_empty() {
-        return Err(strings::URL_DIALOG_EMPTY.to_owned());
+        return Err(t(strings::URL_DIALOG_EMPTY).to_owned());
     }
     Ok(sources)
 }
@@ -1274,7 +1276,7 @@ pub fn show_url_dialog(
     let mut download = false;
     let mut cancel = false;
     let window_palette = context_palette(ctx);
-    let _ = egui::Window::new(egui::RichText::new(strings::URL_DIALOG_TITLE).strong())
+    let _ = egui::Window::new(egui::RichText::new(t(strings::URL_DIALOG_TITLE)).strong())
         .id(url_dialog_id())
         .open(&mut open)
         .collapsible(false)
@@ -1286,7 +1288,7 @@ pub fn show_url_dialog(
             let palette = theme::current(ui);
             ui.set_min_width(504.0);
             ui.label(
-                egui::RichText::new(strings::URL_DIALOG_LABEL)
+                egui::RichText::new(t(strings::URL_DIALOG_LABEL))
                     .strong()
                     .color(palette.text),
             );
@@ -1308,13 +1310,13 @@ pub fn show_url_dialog(
                 );
             } else {
                 ui.label(
-                    egui::RichText::new(strings::URL_DIALOG_HINT).color(palette.text),
+                    egui::RichText::new(t(strings::URL_DIALOG_HINT)).color(palette.text),
                 );
             }
             ui.add_space(8.0);
             // 居中按钮行：下载 / 取消。
-            let download_width = measure_dialog_button_width(ui, strings::URL_DIALOG_DOWNLOAD);
-            let cancel_width = measure_dialog_button_width(ui, strings::DIALOG_CANCEL);
+            let download_width = measure_dialog_button_width(ui, &t(strings::URL_DIALOG_DOWNLOAD));
+            let cancel_width = measure_dialog_button_width(ui, &t(strings::DIALOG_CANCEL));
             let spacing = ui.spacing().item_spacing.x;
             let total = download_width + cancel_width + spacing;
             ui.horizontal(|ui| {
@@ -1322,7 +1324,7 @@ pub fn show_url_dialog(
                 ui.add_space(pad);
                 let download_button = ui.add_sized(
                     [download_width, 26.0],
-                    egui::Button::new(strings::URL_DIALOG_DOWNLOAD),
+                    egui::Button::new(t(strings::URL_DIALOG_DOWNLOAD)),
                 );
                 #[cfg(test)]
                 probe::record_confirm(download_button.rect);
@@ -1331,7 +1333,7 @@ pub fn show_url_dialog(
                 }
                 let cancel_button = ui.add_sized(
                     [cancel_width, 26.0],
-                    egui::Button::new(strings::DIALOG_CANCEL),
+                    egui::Button::new(t(strings::DIALOG_CANCEL)),
                 );
                 #[cfg(test)]
                 probe::record_cancel(cancel_button.rect);
@@ -1478,7 +1480,7 @@ impl SettingsDraft {
             Err(err) => {
                 errors.push(tagged(
                     SettingsField::ListenPort,
-                    strings::SETTINGS_LISTEN_PORT,
+                    t_static(strings::SETTINGS_LISTEN_PORT),
                     err,
                 ));
                 0
@@ -1489,7 +1491,7 @@ impl SettingsDraft {
             Err(err) => {
                 errors.push(tagged(
                     SettingsField::MaxConnections,
-                    strings::SETTINGS_MAX_CONNECTIONS,
+                    t_static(strings::SETTINGS_MAX_CONNECTIONS),
                     err,
                 ));
                 0
@@ -1501,7 +1503,7 @@ impl SettingsDraft {
                 Err(err) => {
                     errors.push(tagged(
                         SettingsField::MaxActiveDownloads,
-                        strings::SETTINGS_MAX_ACTIVE_DOWNLOADS,
+                        t_static(strings::SETTINGS_MAX_ACTIVE_DOWNLOADS),
                         err,
                     ));
                     0
@@ -1512,7 +1514,7 @@ impl SettingsDraft {
             Err(err) => {
                 errors.push(tagged(
                     SettingsField::MaxActiveSeeds,
-                    strings::SETTINGS_MAX_ACTIVE_SEEDS,
+                    t_static(strings::SETTINGS_MAX_ACTIVE_SEEDS),
                     err,
                 ));
                 0
@@ -1527,7 +1529,7 @@ impl SettingsDraft {
                 Err(err) => {
                     errors.push(tagged(
                         SettingsField::DownloadLimit,
-                        strings::SETTINGS_DOWNLOAD_LIMIT,
+                        t_static(strings::SETTINGS_DOWNLOAD_LIMIT),
                         err,
                     ));
                     None
@@ -1542,7 +1544,7 @@ impl SettingsDraft {
                 Err(err) => {
                     errors.push(tagged(
                         SettingsField::UploadLimit,
-                        strings::SETTINGS_UPLOAD_LIMIT,
+                        t_static(strings::SETTINGS_UPLOAD_LIMIT),
                         err,
                     ));
                     None
@@ -1553,7 +1555,7 @@ impl SettingsDraft {
         if download_dir.is_empty() {
             errors.push(SettingsValidationError {
                 field: SettingsField::DownloadDir,
-                message: strings::SETTINGS_ERR_DOWNLOAD_DIR.to_owned(),
+                message: t(strings::SETTINGS_ERR_DOWNLOAD_DIR).to_owned(),
             });
         }
 
@@ -1600,8 +1602,8 @@ impl RegistryAction {
     /// 动作显示名（用于确认弹窗与结果通知）。
     pub fn label(self) -> &'static str {
         match self {
-            RegistryAction::TorrentAssociation => strings::REGISTRY_ACTION_TORRENT,
-            RegistryAction::MagnetProtocol => strings::REGISTRY_ACTION_MAGNET,
+            RegistryAction::TorrentAssociation => t_static(strings::REGISTRY_ACTION_TORRENT),
+            RegistryAction::MagnetProtocol => t_static(strings::REGISTRY_ACTION_MAGNET),
         }
     }
 
@@ -1782,15 +1784,15 @@ fn show_settings_sections(
     focus_field: &mut Option<SettingsField>,
     enter_submit: &mut bool,
 ) {
-    dialog_section(ui, Some(strings::SETTINGS_SECTION_CONNECTION), |ui| {
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_CONNECTION)), |ui| {
         egui::Grid::new("settings_connection_grid")
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 settings_field_row(
                     ui,
-                    strings::SETTINGS_LISTEN_PORT,
-                    strings::SETTINGS_TIP_LISTEN_PORT,
+                    &t(strings::SETTINGS_LISTEN_PORT),
+                    &t(strings::SETTINGS_TIP_LISTEN_PORT),
                     &mut draft.listen_port,
                     SettingsField::ListenPort,
                     field_errors,
@@ -1799,8 +1801,8 @@ fn show_settings_sections(
                 );
                 settings_field_row(
                     ui,
-                    strings::SETTINGS_MAX_CONNECTIONS,
-                    strings::SETTINGS_TIP_MAX_CONNECTIONS,
+                    &t(strings::SETTINGS_MAX_CONNECTIONS),
+                    &t(strings::SETTINGS_TIP_MAX_CONNECTIONS),
                     &mut draft.max_connections,
                     SettingsField::MaxConnections,
                     field_errors,
@@ -1809,8 +1811,8 @@ fn show_settings_sections(
                 );
                 settings_field_row(
                     ui,
-                    &strings::settings_restart_hint(strings::SETTINGS_MAX_ACTIVE_DOWNLOADS),
-                    strings::SETTINGS_TIP_MAX_ACTIVE_DOWNLOADS,
+                    &strings::settings_restart_hint(&t(strings::SETTINGS_MAX_ACTIVE_DOWNLOADS)),
+                    &t(strings::SETTINGS_TIP_MAX_ACTIVE_DOWNLOADS),
                     &mut draft.max_active_downloads,
                     SettingsField::MaxActiveDownloads,
                     field_errors,
@@ -1819,8 +1821,8 @@ fn show_settings_sections(
                 );
                 settings_field_row(
                     ui,
-                    &strings::settings_restart_hint(strings::SETTINGS_MAX_ACTIVE_SEEDS),
-                    strings::SETTINGS_TIP_MAX_ACTIVE_SEEDS,
+                    &strings::settings_restart_hint(&t(strings::SETTINGS_MAX_ACTIVE_SEEDS)),
+                    &t(strings::SETTINGS_TIP_MAX_ACTIVE_SEEDS),
                     &mut draft.max_active_seeds,
                     SettingsField::MaxActiveSeeds,
                     field_errors,
@@ -1831,12 +1833,12 @@ fn show_settings_sections(
     });
     ui.add_space(6.0);
 
-    dialog_section(ui, Some(strings::SETTINGS_SECTION_DIRECTORIES), |ui| {
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_DIRECTORIES)), |ui| {
         let palette = theme::current(ui);
         let dir_error = settings_field_error_for(field_errors, SettingsField::DownloadDir);
         let dir_invalid = dir_error.is_some();
-        ui.label(egui::RichText::new(strings::SETTINGS_DOWNLOAD_DIR).color(palette.text))
-            .on_hover_text(strings::SETTINGS_TIP_DOWNLOAD_DIR);
+        ui.label(egui::RichText::new(t(strings::SETTINGS_DOWNLOAD_DIR)).color(palette.text))
+            .on_hover_text(t(strings::SETTINGS_TIP_DOWNLOAD_DIR));
         let dir_edit_width = (ui.available_width() - 80.0).max(180.0);
         ui.horizontal(|ui| {
             let dir_edit = egui::TextEdit::singleline(&mut draft.download_dir)
@@ -1856,8 +1858,8 @@ fn show_settings_sections(
             if field_enter_submit(ui.ctx(), &dir_response) {
                 *enter_submit = true;
             }
-            dir_response.on_hover_text(strings::SETTINGS_TIP_DOWNLOAD_DIR);
-            if ui.button(strings::DIALOG_BROWSE).clicked() {
+            dir_response.on_hover_text(t(strings::SETTINGS_TIP_DOWNLOAD_DIR));
+            if ui.button(t(strings::DIALOG_BROWSE)).clicked() {
                 seed_dir_dialog(dir_dialog, &draft.download_dir);
                 dir_dialog.pick_directory();
             }
@@ -1868,15 +1870,15 @@ fn show_settings_sections(
     });
     ui.add_space(6.0);
 
-    dialog_section(ui, Some(strings::SETTINGS_SECTION_LIMITS), |ui| {
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_LIMITS)), |ui| {
         egui::Grid::new("settings_limits_grid")
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 settings_field_row(
                     ui,
-                    strings::SETTINGS_DOWNLOAD_LIMIT,
-                    strings::SETTINGS_TIP_DOWNLOAD_LIMIT,
+                    &t(strings::SETTINGS_DOWNLOAD_LIMIT),
+                    &t(strings::SETTINGS_TIP_DOWNLOAD_LIMIT),
                     &mut draft.download_limit_kib,
                     SettingsField::DownloadLimit,
                     field_errors,
@@ -1885,8 +1887,8 @@ fn show_settings_sections(
                 );
                 settings_field_row(
                     ui,
-                    strings::SETTINGS_UPLOAD_LIMIT,
-                    strings::SETTINGS_TIP_UPLOAD_LIMIT,
+                    &t(strings::SETTINGS_UPLOAD_LIMIT),
+                    &t(strings::SETTINGS_TIP_UPLOAD_LIMIT),
                     &mut draft.upload_limit_kib,
                     SettingsField::UploadLimit,
                     field_errors,
@@ -1896,18 +1898,18 @@ fn show_settings_sections(
             });
         let palette = theme::current(ui);
         ui.label(
-            egui::RichText::new(strings::SETTINGS_LIMIT_HINT).color(palette.weak_text),
+            egui::RichText::new(t(strings::SETTINGS_LIMIT_HINT)).color(palette.weak_text),
         );
     });
     ui.add_space(6.0);
 
-    dialog_section(ui, Some(strings::SETTINGS_SECTION_PROTOCOL), |ui| {
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_PROTOCOL)), |ui| {
         let palette = theme::current(ui);
-        ui.checkbox(&mut draft.pex_enabled, strings::SETTINGS_ENABLE_PEX);
-        ui.checkbox(&mut draft.dht_enabled, strings::SETTINGS_ENABLE_DHT);
+        ui.checkbox(&mut draft.pex_enabled, t(strings::SETTINGS_ENABLE_PEX));
+        ui.checkbox(&mut draft.dht_enabled, t(strings::SETTINGS_ENABLE_DHT));
         ui.add(
             egui::Label::new(
-                egui::RichText::new(strings::SETTINGS_DHT_NOTE)
+                egui::RichText::new(t(strings::SETTINGS_DHT_NOTE))
                     .small()
                     .color(palette.weak_text),
             )
@@ -1916,34 +1918,62 @@ fn show_settings_sections(
     });
     ui.add_space(6.0);
 
-    dialog_section(ui, Some(strings::SETTINGS_SECTION_TRAY), |ui| {
-        ui.checkbox(
-            &mut draft.start_minimized,
-            strings::SETTINGS_START_MINIMIZED,
-        );
-        ui.checkbox(
-            &mut draft.minimize_to_tray,
-            strings::SETTINGS_MINIMIZE_TO_TRAY,
-        );
-        ui.checkbox(&mut draft.close_to_tray, strings::SETTINGS_CLOSE_TO_TRAY);
+    // 界面语言：切换立即生效（当前帧之后的文案随之切换）并写入 UI 配置文件。
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_APPEARANCE)), |ui| {
+        let palette = theme::current(ui);
+        let mut selected = i18n::current();
+        egui::Grid::new("settings_appearance_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(t(strings::SETTINGS_LANGUAGE)).color(palette.text));
+                egui::ComboBox::from_id_salt("settings_language_combo")
+                    .selected_text(t(strings::language_label_key(selected)))
+                    .show_ui(ui, |ui| {
+                        for language in Language::ALL {
+                            ui.selectable_value(
+                                &mut selected,
+                                language,
+                                t(strings::language_label_key(language)),
+                            );
+                        }
+                    });
+                ui.end_row();
+            });
+        if selected != i18n::current() {
+            config::set_ui_language(selected);
+        }
     });
     ui.add_space(6.0);
 
-    dialog_section(ui, Some(strings::SETTINGS_SECTION_ASSOCIATION), |ui| {
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_TRAY)), |ui| {
+        ui.checkbox(
+            &mut draft.start_minimized,
+            t(strings::SETTINGS_START_MINIMIZED),
+        );
+        ui.checkbox(
+            &mut draft.minimize_to_tray,
+            t(strings::SETTINGS_MINIMIZE_TO_TRAY),
+        );
+        ui.checkbox(&mut draft.close_to_tray, t(strings::SETTINGS_CLOSE_TO_TRAY));
+    });
+    ui.add_space(6.0);
+
+    dialog_section(ui, Some(&t(strings::SETTINGS_SECTION_ASSOCIATION)), |ui| {
         let palette = theme::current(ui);
         ui.add(
             egui::Label::new(
-                egui::RichText::new(strings::SETTINGS_ASSOCIATION_HINT)
+                egui::RichText::new(t(strings::SETTINGS_ASSOCIATION_HINT))
                     .small()
                     .color(palette.weak_text),
             )
             .wrap(),
         );
         ui.horizontal(|ui| {
-            if ui.button(strings::REGISTRY_BUTTON_TORRENT).clicked() {
+            if ui.button(t(strings::REGISTRY_BUTTON_TORRENT)).clicked() {
                 *registry_click = Some(RegistryAction::TorrentAssociation);
             }
-            if ui.button(strings::REGISTRY_BUTTON_MAGNET).clicked() {
+            if ui.button(t(strings::REGISTRY_BUTTON_MAGNET)).clicked() {
                 *registry_click = Some(RegistryAction::MagnetProtocol);
             }
         });
@@ -2023,7 +2053,7 @@ pub fn show_settings_dialog(
                 state.registry_confirm = None;
                 state.dir_dialog = FileDialog::new();
                 notices.push(UiNotice {
-                    text: strings::SETTINGS_SAVED.to_owned(),
+                    text: t(strings::SETTINGS_SAVED).to_owned(),
                     is_error: false,
                 });
                 saved = Some(effective);
@@ -2063,7 +2093,7 @@ pub fn show_settings_dialog(
     let mut enter_submit = false;
     let mut registry_click: Option<RegistryAction> = None;
     let window_palette = context_palette(ctx);
-    let _ = egui::Window::new(egui::RichText::new(strings::SETTINGS_DIALOG_TITLE).strong())
+    let _ = egui::Window::new(egui::RichText::new(t(strings::SETTINGS_DIALOG_TITLE)).strong())
         .id(settings_dialog_id())
         .open(&mut open)
         .collapsible(false)
@@ -2118,21 +2148,21 @@ pub fn show_settings_dialog(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(strings::DIALOG_KEYBOARD_HINT)
+                    egui::RichText::new(t(strings::DIALOG_KEYBOARD_HINT))
                         .weak()
                         .small(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let saving = pending_save.is_some();
                     let cancel_button =
-                        ui.add_enabled(!saving, egui::Button::new(strings::DIALOG_CANCEL));
+                        ui.add_enabled(!saving, egui::Button::new(t(strings::DIALOG_CANCEL)));
                     #[cfg(test)]
                     probe::record_cancel(cancel_button.rect);
                     if cancel_button.clicked() {
                         cancel_clicked = true;
                     }
                     let save_button =
-                        primary_button(ui, strings::SETTINGS_SAVE, !saving);
+                        primary_button(ui, &t(strings::SETTINGS_SAVE), !saving);
                     #[cfg(test)]
                     probe::record_confirm(save_button.rect);
                     if save_button.clicked() {
@@ -2141,7 +2171,7 @@ pub fn show_settings_dialog(
                     if saving {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(strings::SETTINGS_SAVING);
+                            ui.label(t(strings::SETTINGS_SAVING));
                         });
                     }
                 });
@@ -2205,7 +2235,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
     // target_lines 已包含打开命令（第三种/最后一行）；获取 exe 失败时用占位符并在下方显示错误。
     let command_line = match &exe {
         Ok(path) => integration::open_command_value(path),
-        Err(_) => strings::EMPTY_VALUE.to_owned(),
+        Err(_) => t(strings::EMPTY_VALUE).to_owned(),
     };
     let focus_marker = egui::Id::unique("rust_torrent_registry_confirm_focus");
     let mut confirm = false;
@@ -2218,7 +2248,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
             ui.set_min_width(420.0);
             ui.set_max_width(520.0);
             ui.label(
-                egui::RichText::new(strings::REGISTRY_CONFIRM_TITLE)
+                egui::RichText::new(t(strings::REGISTRY_CONFIRM_TITLE))
                     .strong()
                     .color(palette.text),
             );
@@ -2232,7 +2262,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(strings::REGISTRY_CONFIRM_INTRO)
+                            egui::RichText::new(t(strings::REGISTRY_CONFIRM_INTRO))
                                 .color(palette.text),
                         )
                         .wrap(),
@@ -2244,7 +2274,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
                             .color(palette.accent),
                     );
                     ui.label(
-                        egui::RichText::new(strings::REGISTRY_CONFIRM_TARGETS_LABEL)
+                        egui::RichText::new(t(strings::REGISTRY_CONFIRM_TARGETS_LABEL))
                             .color(palette.weak_text),
                     );
                     egui::Frame::new()
@@ -2271,7 +2301,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cancel_button = ui.button(strings::DIALOG_CANCEL);
+                    let cancel_button = ui.button(t(strings::DIALOG_CANCEL));
                     #[cfg(test)]
                     probe::record_cancel(cancel_button.rect);
                     // 默认焦点放在“取消”，避免回车/误触直接写入注册表；
@@ -2281,7 +2311,7 @@ fn show_registry_confirm(ctx: &egui::Context, state: &mut SettingsDialogState) {
                         cancel = true;
                     }
                     let confirm_button =
-                        primary_button(ui, strings::REGISTRY_CONFIRM_BUTTON, true);
+                        primary_button(ui, &t(strings::REGISTRY_CONFIRM_BUTTON), true);
                     #[cfg(test)]
                     probe::record_confirm(confirm_button.rect);
                     if confirm_button.clicked() {
@@ -2350,7 +2380,7 @@ pub fn show_delete_confirm(
             let palette = theme::current(ui);
             ui.set_min_width(340.0);
             ui.label(
-                egui::RichText::new(strings::DELETE_CONFIRM_TITLE)
+                egui::RichText::new(t(strings::DELETE_CONFIRM_TITLE))
                     .strong()
                     .color(palette.text),
             );
@@ -2372,7 +2402,7 @@ pub fn show_delete_confirm(
                         .wrap(),
                     );
                     ui.add_space(4.0);
-                    ui.checkbox(&mut state.delete_files, strings::DELETE_CONFIRM_FILES);
+                    ui.checkbox(&mut state.delete_files, t(strings::DELETE_CONFIRM_FILES));
                     ui.add_space(4.0);
                     if state.delete_files {
                         egui::Frame::new()
@@ -2384,7 +2414,7 @@ pub fn show_delete_confirm(
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(
-                                            strings::DELETE_CONFIRM_FILES_DELETE_WARNING,
+                                            t(strings::DELETE_CONFIRM_FILES_DELETE_WARNING),
                                         )
                                         .color(palette.error),
                                     )
@@ -2394,7 +2424,7 @@ pub fn show_delete_confirm(
                     } else {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(strings::DELETE_CONFIRM_FILES_KEEP_NOTE)
+                                egui::RichText::new(t(strings::DELETE_CONFIRM_FILES_KEEP_NOTE))
                                     .color(palette.weak_text),
                             )
                             .wrap(),
@@ -2405,7 +2435,7 @@ pub fn show_delete_confirm(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cancel = ui.button(strings::DIALOG_CANCEL);
+                    let cancel = ui.button(t(strings::DIALOG_CANCEL));
                     #[cfg(test)]
                     probe::record_cancel(cancel.rect);
                     // 删除为不可逆操作：默认焦点放在“取消”，防止回车误删。
@@ -2413,7 +2443,7 @@ pub fn show_delete_confirm(
                     if cancel.clicked() {
                         outcome = Some(DeleteConfirmOutcome::Cancel);
                     }
-                    let confirm = danger_button(ui, strings::DELETE_CONFIRM_BUTTON);
+                    let confirm = danger_button(ui, &t(strings::DELETE_CONFIRM_BUTTON));
                     #[cfg(test)]
                     probe::record_confirm(confirm.rect);
                     if confirm.clicked() {
@@ -2790,9 +2820,9 @@ mod tests {
 
     #[test]
     fn dht_note_explains_save_only_behavior() {
-        assert!(!strings::SETTINGS_DHT_NOTE.is_empty());
-        assert!(strings::SETTINGS_DHT_NOTE.contains("DHT"));
-        assert!(strings::SETTINGS_DHT_NOTE.contains("状态栏"));
+        assert!(!t(strings::SETTINGS_DHT_NOTE).is_empty());
+        assert!(t(strings::SETTINGS_DHT_NOTE).contains("DHT"));
+        assert!(t(strings::SETTINGS_DHT_NOTE).contains("状态栏"));
     }
 
     #[test]
@@ -2800,25 +2830,25 @@ mod tests {
         // 超过 u64::MAX 的数字：PosOverflow → 数值过大。
         assert_eq!(
             parse_kib_limit("18446744073709551616"),
-            Err(strings::NUMBER_TOO_LARGE.to_owned())
+            Err(t(strings::NUMBER_TOO_LARGE).to_owned())
         );
         assert_eq!(
             parse_kib_limit("99999999999999999999999999999999999999"),
-            Err(strings::NUMBER_TOO_LARGE.to_owned())
+            Err(t(strings::NUMBER_TOO_LARGE).to_owned())
         );
         // 乘法溢出（u64::MAX KiB）同样提示数值过大。
         assert_eq!(
             parse_kib_limit("18446744073709551615"),
-            Err(strings::NUMBER_TOO_LARGE.to_owned())
+            Err(t(strings::NUMBER_TOO_LARGE).to_owned())
         );
         // 负数与非数字仍提示非负整数。
         assert_eq!(
             parse_kib_limit("-1"),
-            Err(strings::INVALID_NON_NEGATIVE_INT.to_owned())
+            Err(t(strings::INVALID_NON_NEGATIVE_INT).to_owned())
         );
         assert_eq!(
             parse_kib_limit("abc"),
-            Err(strings::INVALID_NON_NEGATIVE_INT.to_owned())
+            Err(t(strings::INVALID_NON_NEGATIVE_INT).to_owned())
         );
     }
 
@@ -2987,7 +3017,7 @@ mod tests {
         state.text_source = "https://example.com/a.torrent".to_owned();
         assert_eq!(
             build_add_request(&state),
-            Err(strings::ADD_SAVE_PATH_REQUIRED.to_owned())
+            Err(t(strings::ADD_SAVE_PATH_REQUIRED).to_owned())
         );
 
         // 文本源为空。
@@ -2995,7 +3025,7 @@ mod tests {
         state.text_source = "   ".to_owned();
         assert_eq!(
             build_add_request(&state),
-            Err(strings::ADD_SOURCE_REQUIRED.to_owned())
+            Err(t(strings::ADD_SOURCE_REQUIRED).to_owned())
         );
 
         // 检视进行中阻止提交。
@@ -3004,14 +3034,14 @@ mod tests {
         state.pending_inspect = Some(rx);
         assert_eq!(
             build_add_request(&state),
-            Err(strings::ADD_INSPECT_IN_PROGRESS.to_owned())
+            Err(t(strings::ADD_INSPECT_IN_PROGRESS).to_owned())
         );
         state.pending_inspect = None;
 
         // 非磁力/HTTP(S) 输入：本地化固定文案，不泄露 session 英文提示。
         state.text_source = "ftp://example.com/a.torrent".to_owned();
         let err = build_add_request(&state).expect_err("invalid source");
-        assert_eq!(err, strings::ADD_SOURCE_INVALID);
+        assert_eq!(err, t(strings::ADD_SOURCE_INVALID));
         assert!(!err.contains("source must be"));
         assert!(err.contains("磁力链接"));
 
@@ -3019,7 +3049,7 @@ mod tests {
         state.text_source = "magnet:?xt=urn:btih:not-a-valid-hash".to_owned();
         let err = build_add_request(&state).expect_err("invalid magnet");
         assert!(err.starts_with("无效的添加来源: "));
-        assert_ne!(err, strings::ADD_SOURCE_INVALID);
+        assert_ne!(err, t(strings::ADD_SOURCE_INVALID));
     }
 
     #[test]
@@ -3039,7 +3069,10 @@ mod tests {
         invalid.text_source = "not a source".to_owned();
         submit_add(&mut invalid, &client);
         assert!(invalid.pending_add.is_none());
-        assert_eq!(invalid.error.as_deref(), Some(strings::ADD_SOURCE_INVALID));
+        assert_eq!(
+            invalid.error.as_deref(),
+            Some(t_static(strings::ADD_SOURCE_INVALID))
+        );
     }
 
     #[test]
@@ -3440,7 +3473,7 @@ mod tests {
                 && line.contains(strings::REGISTRY_TORRENT_PROG_ID)
         }));
         assert!(torrent_lines.iter().any(|line| {
-            line.contains(strings::REGISTRY_TORRENT_DESC)
+            line.contains(t_static(strings::REGISTRY_TORRENT_DESC))
                 && line.contains(strings::REGISTRY_TORRENT_PROG_ID)
         }));
         assert!(torrent_lines.iter().any(|line| {
@@ -3450,7 +3483,7 @@ mod tests {
         let magnet_lines = RegistryAction::MagnetProtocol.target_lines(command);
         assert!(magnet_lines.iter().any(|line| {
             line.contains(r"HKCU\Software\Classes\magnet = ")
-                && line.contains(strings::REGISTRY_MAGNET_DESC)
+                && line.contains(t_static(strings::REGISTRY_MAGNET_DESC))
         }));
         assert!(
             magnet_lines
@@ -3462,11 +3495,11 @@ mod tests {
         }));
         assert_eq!(
             RegistryAction::TorrentAssociation.label(),
-            strings::REGISTRY_ACTION_TORRENT
+            t(strings::REGISTRY_ACTION_TORRENT)
         );
         assert_eq!(
             RegistryAction::MagnetProtocol.label(),
-            strings::REGISTRY_ACTION_MAGNET
+            t(strings::REGISTRY_ACTION_MAGNET)
         );
     }
 
@@ -3635,7 +3668,7 @@ mod tests {
     fn reopen_clears_pending_registry_confirm_and_notice() {
         let mut state = SettingsDialogState::from_config(&SessionConfig::default());
         state.registry_confirm = Some(RegistryAction::TorrentAssociation);
-        state.notice = Some((strings::REGISTRY_ACTION_TORRENT.to_owned(), false));
+        state.notice = Some((t(strings::REGISTRY_ACTION_TORRENT).to_owned(), false));
         state.reopen(&SessionConfig::default());
         assert!(state.registry_confirm.is_none());
         assert!(state.notice.is_none());
@@ -3672,17 +3705,17 @@ mod tests {
         )
         .expect("magnet hint");
         assert!(valid);
-        assert_eq!(message, strings::ADD_SOURCE_HINT_VALID_MAGNET);
+        assert_eq!(message, t(strings::ADD_SOURCE_HINT_VALID_MAGNET));
 
         let (valid, message) =
             source_live_hint("https://example.com/a.torrent", false).expect("url hint");
         assert!(valid);
-        assert_eq!(message, strings::ADD_SOURCE_HINT_VALID_URL);
+        assert_eq!(message, t(strings::ADD_SOURCE_HINT_VALID_URL));
 
         // 无效内容仅即时提示、不阻塞提交。
         let (valid, message) = source_live_hint("not-a-source", false).expect("invalid hint");
         assert!(!valid);
-        assert_eq!(message, strings::ADD_SOURCE_HINT_INVALID);
+        assert_eq!(message, t(strings::ADD_SOURCE_HINT_INVALID));
     }
 
     #[test]
@@ -3695,14 +3728,14 @@ mod tests {
         state.text_source = "https://example.com/a.torrent".to_owned();
         let err = validate_add_request(&state).expect_err("empty save path");
         assert_eq!(err.field, AddErrorField::SavePath);
-        assert_eq!(err.message, strings::ADD_SAVE_PATH_REQUIRED);
+        assert_eq!(err.message, t(strings::ADD_SAVE_PATH_REQUIRED));
 
         // 来源为空 -> Source。
         state.save_path = r"C:\downloads".to_owned();
         state.text_source = "   ".to_owned();
         let err = validate_add_request(&state).expect_err("empty source");
         assert_eq!(err.field, AddErrorField::Source);
-        assert_eq!(err.message, strings::ADD_SOURCE_REQUIRED);
+        assert_eq!(err.message, t(strings::ADD_SOURCE_REQUIRED));
 
         // 检视进行中 -> Inspect（无对应文本框）。
         state.text_source = "https://example.com/a.torrent".to_owned();
@@ -3710,14 +3743,14 @@ mod tests {
         state.pending_inspect = Some(rx);
         let err = validate_add_request(&state).expect_err("inspect in progress");
         assert_eq!(err.field, AddErrorField::Inspect);
-        assert_eq!(err.message, strings::ADD_INSPECT_IN_PROGRESS);
+        assert_eq!(err.message, t(strings::ADD_INSPECT_IN_PROGRESS));
         state.pending_inspect = None;
 
         // 非法来源 -> Source。
         state.text_source = "ftp://example.com/a.torrent".to_owned();
         let err = validate_add_request(&state).expect_err("invalid source");
         assert_eq!(err.field, AddErrorField::Source);
-        assert_eq!(err.message, strings::ADD_SOURCE_INVALID);
+        assert_eq!(err.message, t(strings::ADD_SOURCE_INVALID));
 
         // 合法输入通过。
         state.text_source = "https://example.com/a.torrent".to_owned();
@@ -4475,18 +4508,18 @@ mod tests {
             texts = collect_shape_texts(&out.shapes);
             out.drop_without_applying_deltas();
         }
-        assert!(texts.iter().any(|text| text == strings::SETTINGS_SAVE));
-        assert!(texts.iter().any(|text| text == strings::DIALOG_CANCEL));
+        assert!(texts.iter().any(|text| text == t_static(strings::SETTINGS_SAVE)));
+        assert!(texts.iter().any(|text| text == t_static(strings::DIALOG_CANCEL)));
         assert!(
             texts
                 .iter()
-                .any(|text| text == strings::DIALOG_KEYBOARD_HINT)
+                .any(|text| text == t_static(strings::DIALOG_KEYBOARD_HINT))
         );
         // 滚动区首屏可见的分区标题与字段（其余分区在滚动区下方按需渲染）。
         for section in [
-            strings::SETTINGS_SECTION_CONNECTION,
-            strings::SETTINGS_SECTION_DIRECTORIES,
-            strings::SETTINGS_SECTION_LIMITS,
+            t_static(strings::SETTINGS_SECTION_CONNECTION),
+            t_static(strings::SETTINGS_SECTION_DIRECTORIES),
+            t_static(strings::SETTINGS_SECTION_LIMITS),
         ] {
             assert!(
                 texts.iter().any(|text| text == section),
@@ -4495,6 +4528,47 @@ mod tests {
         }
         assert!(state.open);
         assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn settings_sections_render_interface_language_selector() {
+        let ctx = themed_ctx(false);
+        let mut draft = SettingsDraft::from_config(&SessionConfig::default());
+        let mut dir_dialog = FileDialog::new();
+        let mut registry_click = None;
+        let mut focus_field = None;
+        let mut enter_submit = false;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        // 直接渲染设置分区（不经滚动区）：界面语言下拉位于“外观”分区。
+        let out = ctx.run_ui(input, |ui| {
+            show_settings_sections(
+                ui,
+                &mut draft,
+                &mut dir_dialog,
+                &mut registry_click,
+                &[],
+                &mut focus_field,
+                &mut enter_submit,
+            );
+        });
+        let texts = collect_shape_texts(&out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|text| text == t_static(strings::SETTINGS_LANGUAGE)),
+            "interface language label should be rendered: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == t_static(strings::SETTINGS_LANGUAGE_ZH_CN)),
+            "current language name should be rendered: {texts:?}"
+        );
     }
 
     fn run_url_dialog_frame(
@@ -4597,11 +4671,11 @@ mod tests {
         ));
         assert_eq!(
             parse_url_dialog_line("   "),
-            Err(strings::URL_DIALOG_INVALID.to_owned())
+            Err(t(strings::URL_DIALOG_INVALID).to_owned())
         );
         assert_eq!(
             parse_url_dialog_line("not a link"),
-            Err(strings::URL_DIALOG_INVALID.to_owned())
+            Err(t(strings::URL_DIALOG_INVALID).to_owned())
         );
 
         // 多行：跳过空行，按顺序返回全部来源。
@@ -4620,7 +4694,7 @@ mod tests {
         // 空输入与含无效行的输入返回对应错误文案。
         assert_eq!(
             parse_url_dialog_lines("  \n\n "),
-            Err(strings::URL_DIALOG_EMPTY.to_owned())
+            Err(t(strings::URL_DIALOG_EMPTY).to_owned())
         );
         let err = parse_url_dialog_lines("https://example.com/a.torrent\nbad line")
             .expect_err("invalid line should fail");
@@ -4646,11 +4720,11 @@ mod tests {
             rect = frame_rect;
         }
         for expected in [
-            strings::URL_DIALOG_TITLE,
-            strings::URL_DIALOG_LABEL,
-            strings::URL_DIALOG_HINT,
-            strings::URL_DIALOG_DOWNLOAD,
-            strings::DIALOG_CANCEL,
+            t_static(strings::URL_DIALOG_TITLE),
+            t_static(strings::URL_DIALOG_LABEL),
+            t_static(strings::URL_DIALOG_HINT),
+            t_static(strings::URL_DIALOG_DOWNLOAD),
+            t_static(strings::DIALOG_CANCEL),
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),

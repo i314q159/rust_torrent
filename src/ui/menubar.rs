@@ -6,6 +6,7 @@
 use eframe::egui;
 
 use super::{strings, theme};
+use super::i18n::t;
 
 /// 菜单栏触发的动作；由 `TorrentApp` 在主窗口渲染后统一处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,67 +101,67 @@ pub fn show_menu_bar(
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
-                ui.menu_button(strings::MENU_FILE, |ui| {
-                    if menu_action_item(ui, strings::MENU_FILE_ADD_FILE, true) {
+                ui.menu_button(t(strings::MENU_FILE), |ui| {
+                    if menu_action_item(ui, &t(strings::MENU_FILE_ADD_FILE), true) {
                         action = Some(MenuAction::AddFile);
                         ui.close();
                     }
-                    if menu_action_item(ui, strings::MENU_FILE_ADD_LINK, true) {
+                    if menu_action_item(ui, &t(strings::MENU_FILE_ADD_LINK), true) {
                         action = Some(MenuAction::AddLink);
                         ui.close();
                     }
                     ui.separator();
-                    if menu_action_item(ui, strings::MENU_FILE_EXIT, true) {
+                    if menu_action_item(ui, &t(strings::MENU_FILE_EXIT), true) {
                         action = Some(MenuAction::Exit);
                         ui.close();
                     }
                 });
 
-                ui.menu_button(strings::MENU_EDIT, |ui| {
-                    if menu_action_item(ui, strings::MENU_EDIT_RESUME, has_selection) {
+                ui.menu_button(t(strings::MENU_EDIT), |ui| {
+                    if menu_action_item(ui, &t(strings::MENU_EDIT_RESUME), has_selection) {
                         action = Some(MenuAction::Resume);
                         ui.close();
                     }
-                    if menu_action_item(ui, strings::MENU_EDIT_PAUSE, has_selection) {
+                    if menu_action_item(ui, &t(strings::MENU_EDIT_PAUSE), has_selection) {
                         action = Some(MenuAction::Pause);
                         ui.close();
                     }
-                    if menu_action_item(ui, strings::MENU_EDIT_RECHECK, has_selection) {
+                    if menu_action_item(ui, &t(strings::MENU_EDIT_RECHECK), has_selection) {
                         action = Some(MenuAction::Recheck);
                         ui.close();
                     }
-                    if menu_action_item(ui, strings::MENU_EDIT_DELETE, has_selection) {
+                    if menu_action_item(ui, &t(strings::MENU_EDIT_DELETE), has_selection) {
                         action = Some(MenuAction::Delete);
                         ui.close();
                     }
                     ui.separator();
-                    if menu_action_item(ui, strings::MENU_EDIT_SELECT_ALL, true) {
+                    if menu_action_item(ui, &t(strings::MENU_EDIT_SELECT_ALL), true) {
                         action = Some(MenuAction::SelectAll);
                         ui.close();
                     }
-                    if menu_action_item(ui, strings::MENU_EDIT_SELECT_NONE, true) {
+                    if menu_action_item(ui, &t(strings::MENU_EDIT_SELECT_NONE), true) {
                         action = Some(MenuAction::SelectNone);
                         ui.close();
                     }
                 });
 
-                ui.menu_button(strings::MENU_VIEW, |ui| {
-                    menu_toggle_item(ui, &mut toggles.toolbar, strings::MENU_VIEW_TOOLBAR);
-                    menu_toggle_item(ui, &mut toggles.status_bar, strings::MENU_VIEW_STATUSBAR);
-                    menu_toggle_item(ui, &mut toggles.filters, strings::MENU_VIEW_FILTERS);
-                    menu_toggle_item(ui, &mut toggles.search_filter, strings::MENU_VIEW_SEARCH);
-                    menu_toggle_item(ui, &mut toggles.details, strings::MENU_VIEW_DETAILS);
+                ui.menu_button(t(strings::MENU_VIEW), |ui| {
+                    menu_toggle_item(ui, &mut toggles.toolbar, &t(strings::MENU_VIEW_TOOLBAR));
+                    menu_toggle_item(ui, &mut toggles.status_bar, &t(strings::MENU_VIEW_STATUSBAR));
+                    menu_toggle_item(ui, &mut toggles.filters, &t(strings::MENU_VIEW_FILTERS));
+                    menu_toggle_item(ui, &mut toggles.search_filter, &t(strings::MENU_VIEW_SEARCH));
+                    menu_toggle_item(ui, &mut toggles.details, &t(strings::MENU_VIEW_DETAILS));
                 });
 
-                ui.menu_button(strings::MENU_TOOLS, |ui| {
-                    if menu_action_item(ui, strings::MENU_TOOLS_OPTIONS, true) {
+                ui.menu_button(t(strings::MENU_TOOLS), |ui| {
+                    if menu_action_item(ui, &t(strings::MENU_TOOLS_OPTIONS), true) {
                         action = Some(MenuAction::Options);
                         ui.close();
                     }
                 });
 
-                ui.menu_button(strings::MENU_HELP, |ui| {
-                    if menu_action_item(ui, strings::MENU_HELP_ABOUT, true) {
+                ui.menu_button(t(strings::MENU_HELP), |ui| {
+                    if menu_action_item(ui, &t(strings::MENU_HELP_ABOUT), true) {
                         action = Some(MenuAction::About);
                         ui.close();
                     }
@@ -197,7 +198,7 @@ pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) {
         .inner_margin(egui::Margin::same(12));
     let mut close_clicked = false;
 
-    egui::Window::new(strings::ABOUT_DIALOG_TITLE)
+    egui::Window::new(t(strings::ABOUT_DIALOG_TITLE))
         .id(about_dialog_id())
         .open(open)
         .collapsible(false)
@@ -215,12 +216,12 @@ pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) {
                 ));
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(
-                    egui::RichText::new(strings::ABOUT_DESCRIPTION).color(palette.weak_text),
+                    egui::RichText::new(t(strings::ABOUT_DESCRIPTION)).color(palette.weak_text),
                 ));
                 ui.add_space(10.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button = egui::Button::new(
-                        egui::RichText::new(strings::DIALOG_CLOSE).color(palette.text),
+                        egui::RichText::new(t(strings::DIALOG_CLOSE)).color(palette.text),
                     )
                     .fill(palette.button_bg)
                     .stroke(egui::Stroke::new(1.0, palette.border));
@@ -421,13 +422,13 @@ mod tests {
         let frame = run_menu_frame(&ctx, &mut toggles, true, Vec::new());
         assert_eq!(frame.action, None);
         for label in [
-            strings::MENU_FILE,
-            strings::MENU_EDIT,
-            strings::MENU_VIEW,
-            strings::MENU_TOOLS,
-            strings::MENU_HELP,
+            t(strings::MENU_FILE),
+            t(strings::MENU_EDIT),
+            t(strings::MENU_VIEW),
+            t(strings::MENU_TOOLS),
+            t(strings::MENU_HELP),
         ] {
-            assert_has(&frame.texts, label);
+            assert_has(&frame.texts, &label);
         }
         assert_eq!(toggles, ViewToggles::default());
     }
@@ -440,14 +441,14 @@ mod tests {
             &ctx,
             &mut toggles,
             true,
-            strings::MENU_FILE,
-            strings::MENU_FILE_ADD_FILE,
+            &t(strings::MENU_FILE),
+            &t(strings::MENU_FILE_ADD_FILE),
         );
-        assert_has(&frame.texts, strings::MENU_FILE_ADD_FILE);
-        assert_has(&frame.texts, strings::MENU_FILE_ADD_LINK);
-        assert_has(&frame.texts, strings::MENU_FILE_EXIT);
+        assert_has(&frame.texts, &t(strings::MENU_FILE_ADD_FILE));
+        assert_has(&frame.texts, &t(strings::MENU_FILE_ADD_LINK));
+        assert_has(&frame.texts, &t(strings::MENU_FILE_EXIT));
 
-        let item_pos = find_text_rect(&frame.rects, strings::MENU_FILE_ADD_FILE)
+        let item_pos = find_text_rect(&frame.rects, &t(strings::MENU_FILE_ADD_FILE))
             .expect("add-file menu item rect")
             .center();
         let clicked = click_at(&ctx, &mut toggles, true, item_pos);
@@ -464,20 +465,20 @@ mod tests {
             &ctx,
             &mut toggles,
             false,
-            strings::MENU_EDIT,
-            strings::MENU_EDIT_RESUME,
+            &t(strings::MENU_EDIT),
+            &t(strings::MENU_EDIT_RESUME),
         );
         for label in [
-            strings::MENU_EDIT_RESUME,
-            strings::MENU_EDIT_PAUSE,
-            strings::MENU_EDIT_RECHECK,
-            strings::MENU_EDIT_DELETE,
-            strings::MENU_EDIT_SELECT_ALL,
-            strings::MENU_EDIT_SELECT_NONE,
+            t(strings::MENU_EDIT_RESUME),
+            t(strings::MENU_EDIT_PAUSE),
+            t(strings::MENU_EDIT_RECHECK),
+            t(strings::MENU_EDIT_DELETE),
+            t(strings::MENU_EDIT_SELECT_ALL),
+            t(strings::MENU_EDIT_SELECT_NONE),
         ] {
-            assert_has(&frame.texts, label);
+            assert_has(&frame.texts, &label);
         }
-        let resume_pos = find_text_rect(&frame.rects, strings::MENU_EDIT_RESUME)
+        let resume_pos = find_text_rect(&frame.rects, &t(strings::MENU_EDIT_RESUME))
             .expect("resume item rect")
             .center();
         let clicked = click_at(&ctx, &mut toggles, false, resume_pos);
@@ -490,10 +491,10 @@ mod tests {
             &ctx2,
             &mut toggles2,
             true,
-            strings::MENU_EDIT,
-            strings::MENU_EDIT_RESUME,
+            &t(strings::MENU_EDIT),
+            &t(strings::MENU_EDIT_RESUME),
         );
-        let resume_pos = find_text_rect(&frame.rects, strings::MENU_EDIT_RESUME)
+        let resume_pos = find_text_rect(&frame.rects, &t(strings::MENU_EDIT_RESUME))
             .expect("resume item rect")
             .center();
         let clicked = click_at(&ctx2, &mut toggles2, true, resume_pos);
@@ -508,19 +509,19 @@ mod tests {
             &ctx,
             &mut toggles,
             true,
-            strings::MENU_VIEW,
-            strings::MENU_VIEW_TOOLBAR,
+            &t(strings::MENU_VIEW),
+            &t(strings::MENU_VIEW_TOOLBAR),
         );
         for label in [
-            strings::MENU_VIEW_TOOLBAR,
-            strings::MENU_VIEW_STATUSBAR,
-            strings::MENU_VIEW_FILTERS,
-            strings::MENU_VIEW_SEARCH,
-            strings::MENU_VIEW_DETAILS,
+            t(strings::MENU_VIEW_TOOLBAR),
+            t(strings::MENU_VIEW_STATUSBAR),
+            t(strings::MENU_VIEW_FILTERS),
+            t(strings::MENU_VIEW_SEARCH),
+            t(strings::MENU_VIEW_DETAILS),
         ] {
-            assert_has(&frame.texts, label);
+            assert_has(&frame.texts, &label);
         }
-        let toolbar_pos = find_text_rect(&frame.rects, strings::MENU_VIEW_TOOLBAR)
+        let toolbar_pos = find_text_rect(&frame.rects, &t(strings::MENU_VIEW_TOOLBAR))
             .expect("toolbar toggle rect")
             .center();
         let clicked = click_at(&ctx, &mut toggles, true, toolbar_pos);
@@ -533,8 +534,8 @@ mod tests {
 
         // 菜单切换后已关闭（下一帧不再渲染视图菜单项）。
         let closed = run_menu_frame(&ctx, &mut toggles, true, Vec::new());
-        assert_lacks(&closed.texts, strings::MENU_VIEW_TOOLBAR);
-        assert_lacks(&closed.texts, strings::MENU_FILE_ADD_FILE);
+        assert_lacks(&closed.texts, &t(strings::MENU_VIEW_TOOLBAR));
+        assert_lacks(&closed.texts, &t(strings::MENU_FILE_ADD_FILE));
     }
 
     #[test]
@@ -545,10 +546,10 @@ mod tests {
             &ctx,
             &mut toggles,
             true,
-            strings::MENU_TOOLS,
-            strings::MENU_TOOLS_OPTIONS,
+            &t(strings::MENU_TOOLS),
+            &t(strings::MENU_TOOLS_OPTIONS),
         );
-        let pos = find_text_rect(&frame.rects, strings::MENU_TOOLS_OPTIONS)
+        let pos = find_text_rect(&frame.rects, &t(strings::MENU_TOOLS_OPTIONS))
             .expect("options item rect")
             .center();
         let clicked = click_at(&ctx, &mut toggles, true, pos);
@@ -560,10 +561,10 @@ mod tests {
             &ctx,
             &mut toggles,
             true,
-            strings::MENU_HELP,
-            strings::MENU_HELP_ABOUT,
+            &t(strings::MENU_HELP),
+            &t(strings::MENU_HELP_ABOUT),
         );
-        let pos = find_text_rect(&frame.rects, strings::MENU_HELP_ABOUT)
+        let pos = find_text_rect(&frame.rects, &t(strings::MENU_HELP_ABOUT))
             .expect("about item rect")
             .center();
         let clicked = click_at(&ctx, &mut toggles, true, pos);
@@ -581,10 +582,10 @@ mod tests {
         let frame = run_about_frame(&ctx, &mut open, Vec::new());
         assert!(open);
         assert_has(&frame.texts, &strings::app_title());
-        assert_has(&frame.texts, strings::ABOUT_DESCRIPTION);
-        assert_has(&frame.texts, strings::DIALOG_CLOSE);
+        assert_has(&frame.texts, &t(strings::ABOUT_DESCRIPTION));
+        assert_has(&frame.texts, &t(strings::DIALOG_CLOSE));
 
-        let close_pos = find_text_rect(&frame.rects, strings::DIALOG_CLOSE)
+        let close_pos = find_text_rect(&frame.rects, &t(strings::DIALOG_CLOSE))
             .expect("close button rect")
             .center();
         let _ = run_about_frame(&ctx, &mut open, vec![egui::Event::PointerMoved(close_pos)]);
@@ -612,8 +613,8 @@ mod tests {
 
         let closed = run_about_frame(&ctx, &mut open, Vec::new());
         assert_lacks(&closed.texts, &strings::app_title());
-        assert_lacks(&closed.texts, strings::ABOUT_DESCRIPTION);
-        assert_lacks(&closed.texts, strings::DIALOG_CLOSE);
+        assert_lacks(&closed.texts, &t(strings::ABOUT_DESCRIPTION));
+        assert_lacks(&closed.texts, &t(strings::DIALOG_CLOSE));
     }
 
     #[test]

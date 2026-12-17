@@ -5,6 +5,7 @@ use eframe::egui;
 use super::icons::{self, Icon};
 use super::theme::{self, QbtPalette};
 use super::{format, strings};
+use super::i18n::t;
 
 /// 状态栏展示所需的聚合统计（由 `TorrentApp` 每帧从快照计算）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, stats: &StatusBarStats) {
                     let detail = stats
                         .dht_status
                         .clone()
-                        .unwrap_or_else(|| strings::STATUS_DISCONNECTED.to_owned());
+                        .unwrap_or_else(|| t(strings::STATUS_DISCONNECTED).to_owned());
                     let _ = globe_response.on_hover_text(detail);
                 }
 
@@ -75,11 +76,11 @@ pub fn show_status_bar(ui: &mut egui::Ui, stats: &StatusBarStats) {
                 let flame_response = status_icon(ui, Icon::Flame);
                 let summary = format!(
                     "{}: {}  {}: {}  {}: {}",
-                    strings::STATUS_TASKS,
+                    t(strings::STATUS_TASKS),
                     stats.torrent_count,
-                    strings::STATUS_PEERS,
+                    t(strings::STATUS_PEERS),
                     stats.connected_peers,
-                    strings::STATUS_SEEDS,
+                    t(strings::STATUS_SEEDS),
                     stats.connected_seeds
                 );
                 let _ = flame_response.on_hover_text(summary);
@@ -136,6 +137,7 @@ fn separator(ui: &mut egui::Ui, palette: &QbtPalette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::i18n::t_static;
 
     const SCREEN_WIDTH: f32 = 800.0;
     const SCREEN_HEIGHT: f32 = 600.0;
@@ -232,8 +234,8 @@ mod tests {
             ),
         );
         // 旧版的“已连接”文本与计数文本不再出现在状态栏。
-        assert!(!texts.iter().any(|text| text == strings::STATUS_CONNECTED));
-        assert!(!texts.iter().any(|text| text.contains(strings::STATUS_TASKS)));
+        assert!(!texts.iter().any(|text| text == t_static(strings::STATUS_CONNECTED)));
+        assert!(!texts.iter().any(|text| text.contains(t_static(strings::STATUS_TASKS))));
 
         // 内容靠右排列：DHT 文本位于下行速率左侧，下行位于上行左侧，且全部位于窗口内。
         let center_of = |needle: &str| {

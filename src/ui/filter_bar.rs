@@ -3,6 +3,7 @@
 use eframe::egui;
 
 use super::strings;
+use super::i18n::t;
 
 /// 渲染筛选行（不创建面板，由调用方放在中央区域顶部）。
 ///
@@ -21,14 +22,14 @@ pub fn show_filter_bar(ui: &mut egui::Ui, query: &mut String) -> bool {
                 let edit_width = (ui.available_width() - clear_width - 8.0).max(120.0);
                 let response = ui.add(
                     egui::TextEdit::singleline(query)
-                        .hint_text(strings::SEARCH_FILTER_HINT)
+                        .hint_text(t(strings::SEARCH_FILTER_HINT))
                         .desired_width(edit_width),
                 );
                 changed |= response.changed();
                 let clear_enabled = !query.is_empty();
                 let clear = ui
                     .add_enabled(clear_enabled, egui::Button::new("×").small())
-                    .on_hover_text(strings::SEARCH_FILTER_CLEAR);
+                    .on_hover_text(t(strings::SEARCH_FILTER_CLEAR));
                 if clear.clicked() {
                     query.clear();
                     changed = true;

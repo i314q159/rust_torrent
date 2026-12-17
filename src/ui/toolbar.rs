@@ -10,6 +10,7 @@ use super::icons::{self, Icon};
 use super::state::SearchField;
 use super::strings;
 use super::theme::{self, QbtPalette};
+use super::i18n::t;
 
 /// 单个工具栏图标按钮的边长（正方形）。
 const BUTTON_SIZE: f32 = 28.0;
@@ -167,7 +168,7 @@ fn show_search_area(
         );
         let lock_response = lock_response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(strings::SEARCH_LOCK_HINT);
+            .on_hover_text(t(strings::SEARCH_LOCK_HINT));
         if lock_response.clicked() {
             *locked = !*locked;
             changed = true;
@@ -204,7 +205,7 @@ fn show_search_area(
         let _ = combo;
 
         ui.label(
-            egui::RichText::new(strings::SEARCH_FIELD_LABEL).color(palette.text),
+            egui::RichText::new(t(strings::SEARCH_FIELD_LABEL)).color(palette.text),
         );
 
         // 搜索框：白底细边框 + 左侧放大镜 + 无边框输入。
@@ -225,7 +226,7 @@ fn show_search_area(
                     let edit = egui::TextEdit::singleline(query)
                         .frame(egui::Frame::NONE)
                         .hint_text(
-                            egui::RichText::new(strings::SEARCH_FILTER_HINT)
+                            egui::RichText::new(t(strings::SEARCH_FILTER_HINT))
                                 .color(palette.weak_text),
                         )
                         .desired_width((box_width - 34.0).max(60.0))
@@ -265,10 +266,10 @@ pub fn show_toolbar(
                 ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
 
                 let add_link_tip = tooltip_lines(
-                    strings::TOOLBAR_ADD_LINK,
-                    strings::TOOLBAR_ADD_LINK_HINT,
+                    &t(strings::TOOLBAR_ADD_LINK),
+                    &t(strings::TOOLBAR_ADD_LINK_HINT),
                     None,
-                    Some(strings::SHORTCUT_HINT_ADD),
+                    Some(&t(strings::SHORTCUT_HINT_ADD)),
                 );
                 if let Some(action) = toolbar_button(
                     ui,
@@ -282,8 +283,8 @@ pub fn show_toolbar(
                 }
 
                 let add_file_tip = tooltip_lines(
-                    strings::TOOLBAR_ADD_FILE,
-                    strings::TOOLBAR_ADD_FILE_HINT,
+                    &t(strings::TOOLBAR_ADD_FILE),
+                    &t(strings::TOOLBAR_ADD_FILE_HINT),
                     None,
                     None,
                 );
@@ -299,10 +300,10 @@ pub fn show_toolbar(
                 }
 
                 let delete_tip = tooltip_lines(
-                    strings::TOOLBAR_DELETE,
-                    strings::TOOLBAR_DELETE_HINT,
+                    &t(strings::TOOLBAR_DELETE),
+                    &t(strings::TOOLBAR_DELETE_HINT),
                     count_line,
-                    Some(strings::SHORTCUT_HINT_DELETE),
+                    Some(&t(strings::SHORTCUT_HINT_DELETE)),
                 );
                 if let Some(action) = toolbar_button(
                     ui,
@@ -318,10 +319,10 @@ pub fn show_toolbar(
                 separator(ui, palette.border);
 
                 let resume_tip = tooltip_lines(
-                    strings::TOOLBAR_START,
-                    strings::TOOLBAR_START_HINT,
+                    &t(strings::TOOLBAR_START),
+                    &t(strings::TOOLBAR_START_HINT),
                     count_line,
-                    Some(strings::SHORTCUT_HINT_SPACE),
+                    Some(&t(strings::SHORTCUT_HINT_SPACE)),
                 );
                 if let Some(action) = toolbar_button(
                     ui,
@@ -335,10 +336,10 @@ pub fn show_toolbar(
                 }
 
                 let pause_tip = tooltip_lines(
-                    strings::TOOLBAR_PAUSE,
-                    strings::TOOLBAR_PAUSE_HINT,
+                    &t(strings::TOOLBAR_PAUSE),
+                    &t(strings::TOOLBAR_PAUSE_HINT),
                     count_line,
-                    Some(strings::SHORTCUT_HINT_SPACE),
+                    Some(&t(strings::SHORTCUT_HINT_SPACE)),
                 );
                 if let Some(action) = toolbar_button(
                     ui,
@@ -354,10 +355,10 @@ pub fn show_toolbar(
                 separator(ui, palette.border);
 
                 let settings_tip = tooltip_lines(
-                    strings::TOOLBAR_SETTINGS,
-                    strings::TOOLBAR_SETTINGS_HINT,
+                    &t(strings::TOOLBAR_SETTINGS),
+                    &t(strings::TOOLBAR_SETTINGS_HINT),
                     None,
-                    Some(strings::SHORTCUT_HINT_SETTINGS),
+                    Some(&t(strings::SHORTCUT_HINT_SETTINGS)),
                 );
                 if let Some(action) = toolbar_button(
                     ui,
@@ -434,6 +435,7 @@ pub(crate) mod probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::i18n::t_static;
     use eframe::egui::{self, Event, PointerButton, Pos2, Rect};
 
     const ALL_ACTIONS: [ToolbarAction; 6] = [
@@ -713,9 +715,9 @@ mod tests {
         };
         let result = frame_with_search(&ctx, ToolbarState::default(), &mut search, Vec::new());
         for expected in [
-            strings::SEARCH_FILTER_HINT,
-            strings::SEARCH_FIELD_LABEL,
-            strings::SEARCH_FIELD_NAME,
+            t_static(strings::SEARCH_FILTER_HINT),
+            t_static(strings::SEARCH_FIELD_LABEL),
+            t_static(strings::SEARCH_FIELD_NAME),
         ] {
             assert!(
                 result.texts.iter().any(|text| text == expected),
@@ -732,8 +734,8 @@ mod tests {
             locked: &mut locked,
         };
         let result = frame_with_search(&ctx, ToolbarState::default(), &mut hidden, Vec::new());
-        assert!(!result.texts.iter().any(|text| text == strings::SEARCH_FILTER_HINT));
-        assert!(!result.texts.iter().any(|text| text == strings::SEARCH_FIELD_LABEL));
+        assert!(!result.texts.iter().any(|text| text == t_static(strings::SEARCH_FILTER_HINT)));
+        assert!(!result.texts.iter().any(|text| text == t_static(strings::SEARCH_FIELD_LABEL)));
 
         // 过滤依据切到哈希时下拉显示“哈希”。
         let mut hash_search = ToolbarSearch {
@@ -744,32 +746,32 @@ mod tests {
         };
         *hash_search.field = SearchField::Hash;
         let result = frame_with_search(&ctx, ToolbarState::default(), &mut hash_search, Vec::new());
-        assert!(result.texts.iter().any(|text| text == strings::SEARCH_FIELD_HASH));
+        assert!(result.texts.iter().any(|text| text == t_static(strings::SEARCH_FIELD_HASH)));
     }
 
     #[test]
     fn tooltip_lines_include_selection_count_and_shortcuts() {
         let count = strings::selected_count_hint(4);
         let delete_tip = tooltip_lines(
-            strings::TOOLBAR_DELETE,
-            strings::TOOLBAR_DELETE_HINT,
+            &t(strings::TOOLBAR_DELETE),
+            &t(strings::TOOLBAR_DELETE_HINT),
             Some(&count),
-            Some(strings::SHORTCUT_HINT_DELETE),
+            Some(&t(strings::SHORTCUT_HINT_DELETE)),
         );
         let lines: Vec<&str> = delete_tip.lines().collect();
         assert_eq!(
             lines,
             vec![
-                strings::TOOLBAR_DELETE,
-                strings::TOOLBAR_DELETE_HINT,
+                t_static(strings::TOOLBAR_DELETE),
+                t_static(strings::TOOLBAR_DELETE_HINT),
                 count.as_str(),
-                strings::SHORTCUT_HINT_DELETE,
+                t_static(strings::SHORTCUT_HINT_DELETE),
             ]
         );
 
         let add_file_tip = tooltip_lines(
-            strings::TOOLBAR_ADD_FILE,
-            strings::TOOLBAR_ADD_FILE_HINT,
+            &t(strings::TOOLBAR_ADD_FILE),
+            &t(strings::TOOLBAR_ADD_FILE_HINT),
             None,
             None,
         );

@@ -7,6 +7,7 @@ use crate::session::{SessionSnapshot, TorrentId, TorrentState, TorrentStatus};
 
 use super::format;
 use super::strings;
+use super::i18n::t_static;
 
 /// 可排序的列（与 qBittorrent 默认传输列表列一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,8 +68,8 @@ impl SearchField {
 
     pub fn label(self) -> &'static str {
         match self {
-            SearchField::Name => strings::SEARCH_FIELD_NAME,
-            SearchField::Hash => strings::SEARCH_FIELD_HASH,
+            SearchField::Name => t_static(strings::SEARCH_FIELD_NAME),
+            SearchField::Hash => t_static(strings::SEARCH_FIELD_HASH),
         }
     }
 }
@@ -128,20 +129,20 @@ impl StatusFilter {
     /// 过滤项文案。
     pub fn label(self) -> &'static str {
         match self {
-            StatusFilter::All => strings::FILTER_ALL,
-            StatusFilter::Downloading => strings::FILTER_DOWNLOADING,
-            StatusFilter::Seeding => strings::FILTER_SEEDING,
-            StatusFilter::Completed => strings::FILTER_COMPLETED,
-            StatusFilter::Resumed => strings::FILTER_RESUMED,
-            StatusFilter::Stopped => strings::FILTER_STOPPED,
-            StatusFilter::Active => strings::FILTER_ACTIVE,
-            StatusFilter::Inactive => strings::FILTER_INACTIVE,
-            StatusFilter::Paused => strings::FILTER_PAUSED,
-            StatusFilter::UploadPaused => strings::FILTER_UPLOAD_PAUSED,
-            StatusFilter::DownloadPaused => strings::FILTER_DOWNLOAD_PAUSED,
-            StatusFilter::Checking => strings::FILTER_CHECKING,
-            StatusFilter::Moving => strings::FILTER_MOVING,
-            StatusFilter::Errored => strings::FILTER_FAILED,
+            StatusFilter::All => t_static(strings::FILTER_ALL),
+            StatusFilter::Downloading => t_static(strings::FILTER_DOWNLOADING),
+            StatusFilter::Seeding => t_static(strings::FILTER_SEEDING),
+            StatusFilter::Completed => t_static(strings::FILTER_COMPLETED),
+            StatusFilter::Resumed => t_static(strings::FILTER_RESUMED),
+            StatusFilter::Stopped => t_static(strings::FILTER_STOPPED),
+            StatusFilter::Active => t_static(strings::FILTER_ACTIVE),
+            StatusFilter::Inactive => t_static(strings::FILTER_INACTIVE),
+            StatusFilter::Paused => t_static(strings::FILTER_PAUSED),
+            StatusFilter::UploadPaused => t_static(strings::FILTER_UPLOAD_PAUSED),
+            StatusFilter::DownloadPaused => t_static(strings::FILTER_DOWNLOAD_PAUSED),
+            StatusFilter::Checking => t_static(strings::FILTER_CHECKING),
+            StatusFilter::Moving => t_static(strings::FILTER_MOVING),
+            StatusFilter::Errored => t_static(strings::FILTER_FAILED),
         }
     }
 
@@ -206,8 +207,8 @@ impl CategoryFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            CategoryFilter::All => strings::FILTER_CATEGORIES_ALL,
-            CategoryFilter::Uncategorized => strings::FILTER_CATEGORIES_UNCATEGORIZED,
+            CategoryFilter::All => t_static(strings::FILTER_CATEGORIES_ALL),
+            CategoryFilter::Uncategorized => t_static(strings::FILTER_CATEGORIES_UNCATEGORIZED),
         }
     }
 
@@ -230,8 +231,8 @@ impl TagFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            TagFilter::All => strings::FILTER_TAGS_ALL,
-            TagFilter::Untagged => strings::FILTER_TAGS_UNTAGGED,
+            TagFilter::All => t_static(strings::FILTER_TAGS_ALL),
+            TagFilter::Untagged => t_static(strings::FILTER_TAGS_UNTAGGED),
         }
     }
 
@@ -267,12 +268,12 @@ impl DetailTab {
     /// 页签中文文案。
     pub fn label(self) -> &'static str {
         match self {
-            DetailTab::General => strings::DETAILS_TAB_GENERAL,
-            DetailTab::Peers => strings::DETAILS_TAB_PEERS,
-            DetailTab::Trackers => strings::DETAILS_TAB_TRACKERS,
-            DetailTab::HttpSources => strings::DETAILS_TAB_HTTP_SOURCES,
-            DetailTab::Files => strings::DETAILS_TAB_FILES,
-            DetailTab::Pieces => strings::DETAILS_TAB_PIECES,
+            DetailTab::General => t_static(strings::DETAILS_TAB_GENERAL),
+            DetailTab::Peers => t_static(strings::DETAILS_TAB_PEERS),
+            DetailTab::Trackers => t_static(strings::DETAILS_TAB_TRACKERS),
+            DetailTab::HttpSources => t_static(strings::DETAILS_TAB_HTTP_SOURCES),
+            DetailTab::Files => t_static(strings::DETAILS_TAB_FILES),
+            DetailTab::Pieces => t_static(strings::DETAILS_TAB_PIECES),
         }
     }
 }
@@ -573,6 +574,7 @@ pub fn keyboard_target_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::i18n::t;
     use std::path::PathBuf;
 
     fn status(id: u64, state: TorrentState, name: &str) -> TorrentStatus {
@@ -668,32 +670,32 @@ mod tests {
 
     #[test]
     fn filter_labels_come_from_strings() {
-        assert_eq!(StatusFilter::All.label(), strings::FILTER_ALL);
-        assert_eq!(StatusFilter::Downloading.label(), strings::FILTER_DOWNLOADING);
-        assert_eq!(StatusFilter::Seeding.label(), strings::FILTER_SEEDING);
-        assert_eq!(StatusFilter::Completed.label(), strings::FILTER_COMPLETED);
-        assert_eq!(StatusFilter::Resumed.label(), strings::FILTER_RESUMED);
-        assert_eq!(StatusFilter::Stopped.label(), strings::FILTER_STOPPED);
-        assert_eq!(StatusFilter::Paused.label(), strings::FILTER_PAUSED);
-        assert_eq!(StatusFilter::UploadPaused.label(), strings::FILTER_UPLOAD_PAUSED);
+        assert_eq!(StatusFilter::All.label(), t(strings::FILTER_ALL));
+        assert_eq!(StatusFilter::Downloading.label(), t(strings::FILTER_DOWNLOADING));
+        assert_eq!(StatusFilter::Seeding.label(), t(strings::FILTER_SEEDING));
+        assert_eq!(StatusFilter::Completed.label(), t(strings::FILTER_COMPLETED));
+        assert_eq!(StatusFilter::Resumed.label(), t(strings::FILTER_RESUMED));
+        assert_eq!(StatusFilter::Stopped.label(), t(strings::FILTER_STOPPED));
+        assert_eq!(StatusFilter::Paused.label(), t(strings::FILTER_PAUSED));
+        assert_eq!(StatusFilter::UploadPaused.label(), t(strings::FILTER_UPLOAD_PAUSED));
         assert_eq!(
             StatusFilter::DownloadPaused.label(),
-            strings::FILTER_DOWNLOAD_PAUSED
+            t(strings::FILTER_DOWNLOAD_PAUSED)
         );
-        assert_eq!(StatusFilter::Checking.label(), strings::FILTER_CHECKING);
-        assert_eq!(StatusFilter::Moving.label(), strings::FILTER_MOVING);
-        assert_eq!(StatusFilter::Active.label(), strings::FILTER_ACTIVE);
-        assert_eq!(StatusFilter::Inactive.label(), strings::FILTER_INACTIVE);
-        assert_eq!(StatusFilter::Errored.label(), strings::FILTER_FAILED);
-        assert_eq!(CategoryFilter::All.label(), strings::FILTER_CATEGORIES_ALL);
+        assert_eq!(StatusFilter::Checking.label(), t(strings::FILTER_CHECKING));
+        assert_eq!(StatusFilter::Moving.label(), t(strings::FILTER_MOVING));
+        assert_eq!(StatusFilter::Active.label(), t(strings::FILTER_ACTIVE));
+        assert_eq!(StatusFilter::Inactive.label(), t(strings::FILTER_INACTIVE));
+        assert_eq!(StatusFilter::Errored.label(), t(strings::FILTER_FAILED));
+        assert_eq!(CategoryFilter::All.label(), t(strings::FILTER_CATEGORIES_ALL));
         assert_eq!(
             CategoryFilter::Uncategorized.label(),
-            strings::FILTER_CATEGORIES_UNCATEGORIZED
+            t(strings::FILTER_CATEGORIES_UNCATEGORIZED)
         );
-        assert_eq!(TagFilter::All.label(), strings::FILTER_TAGS_ALL);
-        assert_eq!(TagFilter::Untagged.label(), strings::FILTER_TAGS_UNTAGGED);
-        assert_eq!(SearchField::Name.label(), strings::SEARCH_FIELD_NAME);
-        assert_eq!(SearchField::Hash.label(), strings::SEARCH_FIELD_HASH);
+        assert_eq!(TagFilter::All.label(), t(strings::FILTER_TAGS_ALL));
+        assert_eq!(TagFilter::Untagged.label(), t(strings::FILTER_TAGS_UNTAGGED));
+        assert_eq!(SearchField::Name.label(), t(strings::SEARCH_FIELD_NAME));
+        assert_eq!(SearchField::Hash.label(), t(strings::SEARCH_FIELD_HASH));
     }
 
     #[test]

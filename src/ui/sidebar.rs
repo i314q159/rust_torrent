@@ -8,6 +8,7 @@ use super::icons::{self, Icon};
 use super::state::{CategoryFilter, StatusFilter, TagFilter, TorrentFilter};
 use super::strings;
 use super::theme::{self, QbtPalette};
+use super::i18n::{t, t_static};
 
 /// 侧栏默认宽度。
 const SIDEBAR_DEFAULT_WIDTH: f32 = 160.0;
@@ -83,7 +84,7 @@ pub fn show_filter_sidebar(
                     collapsing_section(
                         ui,
                         "sidebar_status_section",
-                        strings::FILTER_SECTION_STATUS,
+                        t_static(strings::FILTER_SECTION_STATUS),
                         |ui| {
                             for status_filter in StatusFilter::ALL {
                                 let count = snapshot
@@ -118,7 +119,7 @@ pub fn show_filter_sidebar(
                     collapsing_section(
                         ui,
                         "sidebar_categories_section",
-                        strings::FILTER_SECTION_CATEGORIES,
+                        t_static(strings::FILTER_SECTION_CATEGORIES),
                         |ui| {
                             // 当前快照不带类别元数据：所有任务均视为未分类。
                             let count = snapshot.torrents.len();
@@ -146,7 +147,7 @@ pub fn show_filter_sidebar(
                     collapsing_section(
                         ui,
                         "sidebar_tags_section",
-                        strings::FILTER_SECTION_TAGS,
+                        t_static(strings::FILTER_SECTION_TAGS),
                         |ui| {
                             // 当前快照不带标签元数据：所有任务均视为无标签。
                             let count = snapshot.torrents.len();
@@ -174,23 +175,23 @@ pub fn show_filter_sidebar(
                     collapsing_section(
                         ui,
                         "sidebar_trackers_section",
-                        strings::FILTER_SECTION_TRACKERS,
+                        t_static(strings::FILTER_SECTION_TRACKERS),
                         |ui| {
                             // 暂无 Tracker 数据：仅展示各项计数，点击不改变任何状态。
                             let total = snapshot.torrents.len();
                             let entries = [
-                                (strings::FILTER_TRACKERS_ALL, Icon::TrackerAll, total),
-                                (strings::FILTER_TRACKERS_MISSING, Icon::TrackerMissing, 0),
-                                (strings::FILTER_TRACKERS_ERROR, Icon::TrackerError, 0),
+                                (t(strings::FILTER_TRACKERS_ALL), Icon::TrackerAll, total),
+                                (t(strings::FILTER_TRACKERS_MISSING), Icon::TrackerMissing, 0),
+                                (t(strings::FILTER_TRACKERS_ERROR), Icon::TrackerError, 0),
                                 (
-                                    strings::FILTER_TRACKERS_OTHER_ERROR,
+                                    t(strings::FILTER_TRACKERS_OTHER_ERROR),
                                     Icon::TrackerOtherError,
                                     0,
                                 ),
-                                (strings::FILTER_TRACKERS_WARNING, Icon::TrackerWarning, 0),
+                                (t(strings::FILTER_TRACKERS_WARNING), Icon::TrackerWarning, 0),
                             ];
                             for (index, (label, icon, count)) in entries.into_iter().enumerate() {
-                                let text = strings::filter_count_label(label, count);
+                                let text = strings::filter_count_label(&label, count);
                                 let _ = filter_row(ui, &text, icon, index == 0, &palette);
                             }
                         },
@@ -497,14 +498,14 @@ mod tests {
         }
 
         // 侧栏不再显示旧的“筛选”标题，只保留四个分组标题。
-        assert!(!has_text(&frame.texts, strings::FILTERS_TITLE));
+        assert!(!has_text(&frame.texts, &t(strings::FILTERS_TITLE)));
         for title in [
-            strings::FILTER_SECTION_STATUS,
-            strings::FILTER_SECTION_CATEGORIES,
-            strings::FILTER_SECTION_TAGS,
-            strings::FILTER_SECTION_TRACKERS,
+            t(strings::FILTER_SECTION_STATUS),
+            t(strings::FILTER_SECTION_CATEGORIES),
+            t(strings::FILTER_SECTION_TAGS),
+            t(strings::FILTER_SECTION_TRACKERS),
         ] {
-            assert!(has_text(&frame.texts, title), "missing section {title:?}");
+            assert!(has_text(&frame.texts, &title), "missing section {title:?}");
         }
 
         let expected_counts = [4usize, 1, 1, 1, 2, 1, 1, 3, 1, 0, 1, 0, 0, 1];
@@ -526,13 +527,13 @@ mod tests {
             assert!(has_text(&frame.texts, &label), "missing {label:?}");
         }
         for (label, count) in [
-            (strings::FILTER_TRACKERS_ALL, 4),
-            (strings::FILTER_TRACKERS_MISSING, 0),
-            (strings::FILTER_TRACKERS_ERROR, 0),
-            (strings::FILTER_TRACKERS_OTHER_ERROR, 0),
-            (strings::FILTER_TRACKERS_WARNING, 0),
+            (t(strings::FILTER_TRACKERS_ALL), 4),
+            (t(strings::FILTER_TRACKERS_MISSING), 0),
+            (t(strings::FILTER_TRACKERS_ERROR), 0),
+            (t(strings::FILTER_TRACKERS_OTHER_ERROR), 0),
+            (t(strings::FILTER_TRACKERS_WARNING), 0),
         ] {
-            let text = strings::filter_count_label(label, count);
+            let text = strings::filter_count_label(&label, count);
             assert!(has_text(&frame.texts, &text), "missing {text:?}");
         }
 
@@ -628,7 +629,7 @@ mod tests {
 
         // Tracker：点击不改变任何筛选字段，始终不返回变化。
         let tracker_label = strings::filter_count_label(
-            strings::FILTER_TRACKERS_ERROR,
+            &t(strings::FILTER_TRACKERS_ERROR),
             0,
         );
         let tracker_center = text_center(&frame, &tracker_label);
@@ -667,13 +668,13 @@ mod tests {
             assert!(has_text(&frame.texts, &label), "missing {label:?}");
         }
         for label in [
-            strings::FILTER_TRACKERS_ALL,
-            strings::FILTER_TRACKERS_MISSING,
-            strings::FILTER_TRACKERS_ERROR,
-            strings::FILTER_TRACKERS_OTHER_ERROR,
-            strings::FILTER_TRACKERS_WARNING,
+            t(strings::FILTER_TRACKERS_ALL),
+            t(strings::FILTER_TRACKERS_MISSING),
+            t(strings::FILTER_TRACKERS_ERROR),
+            t(strings::FILTER_TRACKERS_OTHER_ERROR),
+            t(strings::FILTER_TRACKERS_WARNING),
         ] {
-            let text = strings::filter_count_label(label, 0);
+            let text = strings::filter_count_label(&label, 0);
             assert!(has_text(&frame.texts, &text), "missing {text:?}");
         }
     }
@@ -690,13 +691,13 @@ mod tests {
         let frame = run_frame(&ctx, &snapshot, &mut filter, Vec::new());
         assert!(has_text(&frame.texts, &paused_label));
 
-        let header_center = text_center(&frame, strings::FILTER_SECTION_STATUS);
+        let header_center = text_center(&frame, &t(strings::FILTER_SECTION_STATUS));
         let frames = click_at(&ctx, &snapshot, &mut filter, header_center);
         let collapsed = frames.last().expect("release frame");
         assert!(!has_text(&collapsed.texts, &paused_label));
-        assert!(has_text(&collapsed.texts, strings::FILTER_SECTION_STATUS));
+        assert!(has_text(&collapsed.texts, &t(strings::FILTER_SECTION_STATUS)));
 
-        let header_center = text_center(collapsed, strings::FILTER_SECTION_STATUS);
+        let header_center = text_center(collapsed, &t(strings::FILTER_SECTION_STATUS));
         let frames = click_at(&ctx, &snapshot, &mut filter, header_center);
         let expanded = frames.last().expect("release frame");
         assert!(has_text(&expanded.texts, &paused_label));

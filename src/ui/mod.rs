@@ -3,6 +3,7 @@
 //! 模块依赖方向：`ui → session`（仅使用 `crate::session` 的公共接口）与 ui 内部模块。
 
 pub mod app;
+pub mod config;
 pub mod details;
 pub mod dialogs;
 pub mod filter_bar;
@@ -32,6 +33,8 @@ use tokio::runtime::Builder;
 
 use crate::session::{Session, SessionClient, SessionConfig};
 
+use self::i18n::t;
+
 /// 启动桌面界面：解析数据目录、单实例获取/参数转发、创建 tokio 运行时、
 /// 打开（或回退新建）会话，并以 glow 渲染器运行 eframe 原生窗口。
 ///
@@ -41,6 +44,11 @@ use crate::session::{Session, SessionClient, SessionConfig};
 pub fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let data_dir = paths::data_dir();
+    // 界面语言：解析内嵌资源并做一次启动校验（缺键/键集不一致时记录警告，不 panic）；
+    // 语言优先级为环境变量 RUST_TORRENT_LANG > UI 配置（ui.toml）> 默认中文。
+    i18n::init();
+    let ui_config = config::UiConfig::load();
+    i18n::set_language(i18n::language_from_env_and_config(ui_config.ui_language));
     // 单实例互斥锁名按数据目录派生：同目录保持单实例，不同数据目录（RUST_TORRENT_DATA_DIR）互不冲突。
     let app_id = instance::scoped_app_id(&data_dir);
     let (guard, receiver) = match instance::acquire(&app_id, &data_dir, &args)
@@ -97,7 +105,7 @@ pub fn run() -> anyhow::Result<()> {
     };
 
     eframe::run_native(
-        strings::WINDOW_TITLE,
+        &t(strings::WINDOW_TITLE),
         native_options,
         Box::new(move |cc| {
             let mut app = app::TorrentApp::new(

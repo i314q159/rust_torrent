@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::strings;
+use super::i18n::t;
 
 /// 生成文件关联/协议注册表中 `shell\\open\\command` 的默认命令值。
 /// 路径中的双引号替换为空格，避免注入额外参数或破坏命令行引用。
@@ -21,9 +22,9 @@ pub fn current_exe_path() -> Result<PathBuf, String> {
 #[cfg(windows)]
 fn write_error(relative: &str, err: &std::io::Error) -> String {
     let target = if relative.is_empty() {
-        strings::REGISTRY_CLASSES_DISPLAY.to_owned()
+        t(strings::REGISTRY_CLASSES_DISPLAY).to_owned()
     } else {
-        format!("{}\\{relative}", strings::REGISTRY_CLASSES_DISPLAY)
+        format!("{}\\{relative}", t(strings::REGISTRY_CLASSES_DISPLAY))
     };
     strings::registry_write_error(&target, &err.to_string())
 }
@@ -48,7 +49,7 @@ pub fn register_torrent_association(exe: &Path) -> Result<(), String> {
         .create_subkey(strings::REGISTRY_TORRENT_PROG_ID)
         .map_err(|err| write_error(strings::REGISTRY_TORRENT_PROG_ID, &err))?;
     prog_key
-        .set_value("", &strings::REGISTRY_TORRENT_DESC)
+        .set_value("", &t(strings::REGISTRY_TORRENT_DESC))
         .map_err(|err| write_error(strings::REGISTRY_TORRENT_PROG_ID, &err))?;
     let (command_key, _) = classes
         .create_subkey(strings::REGISTRY_TORRENT_COMMAND_SUBKEY)
@@ -73,7 +74,7 @@ pub fn register_magnet_protocol(exe: &Path) -> Result<(), String> {
         .create_subkey(strings::REGISTRY_MAGNET_KEY)
         .map_err(|err| write_error(strings::REGISTRY_MAGNET_KEY, &err))?;
     magnet_key
-        .set_value("", &strings::REGISTRY_MAGNET_DESC)
+        .set_value("", &t(strings::REGISTRY_MAGNET_DESC))
         .map_err(|err| write_error(strings::REGISTRY_MAGNET_KEY, &err))?;
     let empty: &str = "";
     magnet_key
@@ -91,13 +92,13 @@ pub fn register_magnet_protocol(exe: &Path) -> Result<(), String> {
 /// 非 Windows 平台占位实现：保证跨平台编译，不执行任何操作。
 #[cfg(not(windows))]
 pub fn register_torrent_association(_exe: &Path) -> Result<(), String> {
-    Err(strings::WINDOWS_ONLY.to_owned())
+    Err(t(strings::WINDOWS_ONLY).to_owned())
 }
 
 /// 非 Windows 平台占位实现：保证跨平台编译，不执行任何操作。
 #[cfg(not(windows))]
 pub fn register_magnet_protocol(_exe: &Path) -> Result<(), String> {
-    Err(strings::WINDOWS_ONLY.to_owned())
+    Err(t(strings::WINDOWS_ONLY).to_owned())
 }
 
 #[cfg(test)]
@@ -128,11 +129,11 @@ mod tests {
         let exe = Path::new("rust_torrent.exe");
         assert_eq!(
             register_torrent_association(exe),
-            Err(strings::WINDOWS_ONLY.to_owned())
+            Err(t(strings::WINDOWS_ONLY).to_owned())
         );
         assert_eq!(
             register_magnet_protocol(exe),
-            Err(strings::WINDOWS_ONLY.to_owned())
+            Err(t(strings::WINDOWS_ONLY).to_owned())
         );
     }
 }

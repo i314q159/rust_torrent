@@ -39,6 +39,7 @@ use super::theme;
 use super::toolbar::{ToolbarAction, ToolbarSearch, ToolbarState, show_toolbar};
 use super::tray::{self, TrayAction, TrayManager};
 use super::window_geometry::{WindowGeometry, WindowStore};
+use super::i18n::{t, t_static};
 
 /// 普通 toast 存活时长（秒级自动消失由每帧清理完成）。
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -100,8 +101,8 @@ impl MainTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            MainTab::Transfer => strings::TAB_TRANSFER,
-            MainTab::Rss => strings::TAB_RSS,
+            MainTab::Transfer => t_static(strings::TAB_TRANSFER),
+            MainTab::Rss => t_static(strings::TAB_RSS),
         }
     }
 
@@ -229,7 +230,7 @@ impl TorrentApp {
                 Err(err) => {
                     errors.push(strings::tray_create_failed(&err));
                     // 补充恢复方式说明，避免用户在“关闭到托盘”开启时误以为程序消失。
-                    errors.push(strings::TRAY_CREATE_FAILED_RECOVERY_HINT.to_owned());
+                    errors.push(t(strings::TRAY_CREATE_FAILED_RECOVERY_HINT).to_owned());
                 }
             }
             spawn_wake_tasks(
@@ -1163,8 +1164,8 @@ impl TorrentApp {
             .show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(banner_text);
                 ui.horizontal(|ui| {
-                    ui.strong(strings::ERROR_BANNER_TITLE);
-                    if ui.button(strings::DISMISS).clicked() {
+                    ui.strong(t(strings::ERROR_BANNER_TITLE));
+                    if ui.button(t(strings::DISMISS)).clicked() {
                         self.dismissed_errors = true;
                     }
                 });
@@ -1317,7 +1318,7 @@ impl TorrentApp {
             egui::CentralPanel::default().show(ui, |ui| {
                 let palette = theme::current(ui);
                 ui.centered_and_justified(|ui| {
-                    ui.label(egui::RichText::new(strings::RSS_EMPTY).color(palette.weak_text));
+                    ui.label(egui::RichText::new(t(strings::RSS_EMPTY)).color(palette.weak_text));
                 });
             });
             return;
@@ -1331,16 +1332,16 @@ impl TorrentApp {
                     .collect();
             // P2-02：区分“任务库为空”与“库里有任务但当前筛选无匹配”两种空态。
             let empty_hint = if self.snapshot.torrents.is_empty() {
-                strings::EMPTY_TORRENT_LIST
+                t(strings::EMPTY_TORRENT_LIST)
             } else {
-                strings::EMPTY_FILTERED_TORRENT_LIST
+                t(strings::EMPTY_FILTERED_TORRENT_LIST)
             };
             actions = show_task_table_with_empty_hint(
                 ui,
                 &rows_owned,
                 &mut self.selection,
                 &mut self.sort,
-                empty_hint,
+                &empty_hint,
             );
         });
         for action in actions {
@@ -1428,7 +1429,7 @@ impl TorrentApp {
                                 .with_layout(
                                     egui::Layout::right_to_left(egui::Align::TOP),
                                     |ui| {
-                                        if ui.small_button(strings::TOAST_DISMISS).clicked() {
+                                        if ui.small_button(t(strings::TOAST_DISMISS)).clicked() {
                                             dismiss.push(index);
                                         }
                                         ui.add(
@@ -1444,7 +1445,7 @@ impl TorrentApp {
                             if row_response.container_contains_pointer() {
                                 hovered_indices.push(index);
                             }
-                            row_response.on_hover_text(strings::TOAST_HOVER_PAUSE_HINT);
+                            row_response.on_hover_text(t(strings::TOAST_HOVER_PAUSE_HINT));
                         }
                     });
             });
@@ -2747,9 +2748,9 @@ mod tests {
         assert!(app.settings_dialog.open);
         assert!(app.delete_confirm.is_some());
         // 设置对话框包含 DHT 说明文案常量。
-        assert!(!strings::SETTINGS_DHT_NOTE.is_empty());
-        assert!(strings::SETTINGS_DHT_NOTE.contains("DHT"));
-        assert!(strings::SETTINGS_DHT_NOTE.contains("状态栏"));
+        assert!(!t(strings::SETTINGS_DHT_NOTE).is_empty());
+        assert!(t(strings::SETTINGS_DHT_NOTE).contains("DHT"));
+        assert!(t(strings::SETTINGS_DHT_NOTE).contains("状态栏"));
     }
 
     #[test]
@@ -2831,7 +2832,7 @@ mod tests {
         assert!(!app.settings_dialog.open);
         assert_eq!(app.settings, effective);
         let texts: Vec<&str> = app.toasts.iter().map(|toast| toast.text.as_str()).collect();
-        assert_eq!(texts, vec![strings::SETTINGS_SAVED]);
+        assert_eq!(texts, vec![t(strings::SETTINGS_SAVED)]);
         assert!(app.toasts.iter().all(|toast| !toast.is_error));
     }
 
@@ -2865,7 +2866,7 @@ mod tests {
         assert!(
             app.toasts
                 .iter()
-                .any(|toast| toast.text == strings::SETTINGS_SAVED && !toast.is_error)
+                .any(|toast| toast.text == t(strings::SETTINGS_SAVED) && !toast.is_error)
         );
     }
 
@@ -3942,15 +3943,15 @@ mod tests {
         let texts = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
         let dht_label = strings::dht_nodes_label(0);
         for expected in [
-            strings::MENU_FILE,
-            strings::MENU_EDIT,
-            strings::MENU_VIEW,
-            strings::MENU_TOOLS,
-            strings::MENU_HELP,
-            strings::FILTER_SECTION_TRACKERS,
+            t_static(strings::MENU_FILE),
+            t_static(strings::MENU_EDIT),
+            t_static(strings::MENU_VIEW),
+            t_static(strings::MENU_TOOLS),
+            t_static(strings::MENU_HELP),
+            t_static(strings::FILTER_SECTION_TRACKERS),
             dht_label.as_str(),
-            strings::SEARCH_FILTER_HINT,
-            strings::SEARCH_FIELD_LABEL,
+            t_static(strings::SEARCH_FILTER_HINT),
+            t_static(strings::SEARCH_FIELD_LABEL),
         ]
         .map(str::to_owned)
         .iter()
@@ -3963,8 +3964,8 @@ mod tests {
         }
         // 主窗口页签：“传输 (N)”与“RSS (0)”。
         for expected in [
-            strings::tab_count_label(strings::TAB_TRANSFER, 2),
-            strings::tab_count_label(strings::TAB_RSS, 0),
+            strings::tab_count_label(&t(strings::TAB_TRANSFER), 2),
+            strings::tab_count_label(&t(strings::TAB_RSS), 0),
         ] {
             assert!(
                 texts.iter().any(|text| *text == expected),
@@ -3979,16 +3980,16 @@ mod tests {
         let _ = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
         let texts = collect_app_texts(&ctx, &mut app, 1120.0, 720.0);
         for hidden in [
-            strings::SEARCH_FILTER_HINT,
+            t_static(strings::SEARCH_FILTER_HINT),
             dht_label.as_str(),
-            strings::FILTER_SECTION_TRACKERS,
+            t_static(strings::FILTER_SECTION_TRACKERS),
         ] {
             assert!(
                 !texts.iter().any(|text| text == hidden),
                 "{hidden:?} should be hidden when its view toggle is off"
             );
         }
-        assert!(texts.iter().any(|text| text == strings::MENU_FILE));
+        assert!(texts.iter().any(|text| text == t_static(strings::MENU_FILE)));
     }
 
     #[test]
@@ -4112,19 +4113,19 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|text| text == &strings::tab_count_label(strings::TAB_TRANSFER, 1)),
+                .any(|text| text == &strings::tab_count_label(&t(strings::TAB_TRANSFER), 1)),
             "missing transfer tab label: {texts:?}"
         );
         assert!(
             texts
                 .iter()
-                .any(|text| text == &strings::tab_count_label(strings::TAB_RSS, 0)),
+                .any(|text| text == &strings::tab_count_label(&t(strings::TAB_RSS), 0)),
             "missing RSS tab label: {texts:?}"
         );
-        assert!(!texts.iter().any(|text| text == strings::RSS_EMPTY));
+        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_EMPTY)));
 
         // 点击 RSS 页签：切换到 RSS 占位视图，隐藏任务表。
-        let rss_label = strings::tab_count_label(strings::TAB_RSS, 0);
+        let rss_label = strings::tab_count_label(&t(strings::TAB_RSS), 0);
         let rss_pos = rects
             .iter()
             .rev()
@@ -4144,13 +4145,13 @@ mod tests {
         let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
         let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
         let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
-        assert!(texts.iter().any(|text| text == strings::RSS_EMPTY));
+        assert!(texts.iter().any(|text| text == t_static(strings::RSS_EMPTY)));
         // 任务表头与任务行均不渲染（工具栏搜索字段“名称”与表头同名，故用列名/行名断言）。
-        assert!(!texts.iter().any(|text| text == strings::COL_SIZE));
+        assert!(!texts.iter().any(|text| text == t_static(strings::COL_SIZE)));
         assert!(!texts.iter().any(|text| text == "one"));
 
         // 点击回“传输”页签：恢复任务表。
-        let transfer_label = strings::tab_count_label(strings::TAB_TRANSFER, 1);
+        let transfer_label = strings::tab_count_label(&t(strings::TAB_TRANSFER), 1);
         let transfer_pos = rects
             .iter()
             .rev()
@@ -4170,9 +4171,9 @@ mod tests {
         let _ = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
         let rects = collect_app_text_rects(&ctx, &mut app, 1120.0, 720.0);
         let texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
-        assert!(texts.iter().any(|text| text == strings::COL_SIZE));
+        assert!(texts.iter().any(|text| text == t_static(strings::COL_SIZE)));
         assert!(texts.iter().any(|text| text == "one"));
-        assert!(!texts.iter().any(|text| text == strings::RSS_EMPTY));
+        assert!(!texts.iter().any(|text| text == t_static(strings::RSS_EMPTY)));
     }
 
     #[test]
