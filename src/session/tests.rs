@@ -316,6 +316,7 @@ async fn open_loads_persisted_config_and_torrent() {
         owned_bitfield: store::pack_bitfield(&[false]),
         files: Vec::new(),
         file_priorities: Vec::new(),
+        paused: false,
     };
     persistence.save_resume(&resume).unwrap();
 
@@ -378,6 +379,7 @@ async fn open_skips_corrupt_resume_and_loads_valid_torrent() {
             owned_bitfield: store::pack_bitfield(&[false]),
             files: Vec::new(),
             file_priorities: Vec::new(),
+            paused: false,
         })
         .unwrap();
     std::fs::write(
@@ -414,6 +416,7 @@ async fn open_skips_corrupt_torrent_and_loads_valid_torrent() {
             owned_bitfield: store::pack_bitfield(&[false]),
             files: Vec::new(),
             file_priorities: Vec::new(),
+            paused: false,
         })
         .unwrap();
     std::fs::write(
@@ -748,6 +751,7 @@ fn save_progress_if_current_skips_stale_or_removed_generation() {
             &storage,
             &[true],
             &[crate::picker::FilePriority::High],
+            false,
         )
         .unwrap();
     let saved = persistence.load_resume(&info_hash).unwrap().unwrap();
@@ -769,6 +773,7 @@ fn save_progress_if_current_skips_stale_or_removed_generation() {
             &storage,
             &[true],
             &[crate::picker::FilePriority::Skip],
+            false,
         )
         .unwrap();
     assert!(
@@ -787,6 +792,7 @@ fn save_progress_if_current_skips_stale_or_removed_generation() {
             &storage,
             &[true],
             &[crate::picker::FilePriority::Skip],
+            false,
         )
         .unwrap();
     assert!(
@@ -802,6 +808,7 @@ fn save_progress_if_current_skips_stale_or_removed_generation() {
             &storage,
             &[false],
             &[crate::picker::FilePriority::Low],
+            false,
         )
         .unwrap();
     let saved = persistence.load_resume(&info_hash).unwrap().unwrap();
@@ -823,6 +830,7 @@ fn save_progress_if_current_skips_stale_or_removed_generation() {
             &storage,
             &[true],
             &[crate::picker::FilePriority::Normal],
+            false,
         )
         .unwrap();
     assert!(
@@ -2126,6 +2134,7 @@ async fn open_with_corrupt_config_falls_back_and_still_loads_torrents() {
             owned_bitfield: store::pack_bitfield(&[false]),
             files: Vec::new(),
             file_priorities: Vec::new(),
+            paused: false,
         })
         .unwrap();
 
@@ -2181,6 +2190,7 @@ async fn corrupt_owned_bitfield_is_reported_not_silently_reset() {
             owned_bitfield: "0000".to_owned(),
             files: Vec::new(),
             file_priorities: Vec::new(),
+            paused: false,
         })
         .unwrap();
 

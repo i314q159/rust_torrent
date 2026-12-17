@@ -82,6 +82,7 @@ pub fn state_label(state: TorrentState) -> &'static str {
     match state {
         TorrentState::Queued => strings::STATE_QUEUED,
         TorrentState::Downloading => strings::STATE_DOWNLOADING,
+        TorrentState::Checking => strings::STATE_CHECKING,
         TorrentState::Completed => strings::STATE_COMPLETED,
         TorrentState::Paused => strings::STATE_PAUSED,
         TorrentState::Failed => strings::STATE_FAILED,
@@ -209,6 +210,10 @@ mod tests {
         assert_eq!(
             state_label(TorrentState::Downloading),
             strings::STATE_DOWNLOADING
+        );
+        assert_eq!(
+            state_label(TorrentState::Checking),
+            strings::STATE_CHECKING
         );
         assert_eq!(
             state_label(TorrentState::Completed),

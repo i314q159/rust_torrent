@@ -40,6 +40,7 @@ const CELL_MARGIN: egui::Margin = egui::Margin::symmetric(2, 2);
 pub enum TableAction {
     Pause(TorrentId),
     Resume(TorrentId),
+    Recheck(TorrentId),
     Remove(Vec<TorrentId>),
 }
 
@@ -279,6 +280,13 @@ pub fn show_task_table_with_empty_hint(
                         // 多选时对整个选择集逐个下发 Pause（不新增 TableAction 变体）。
                         for id in context_menu_targets(selection) {
                             actions.push(TableAction::Pause(id));
+                        }
+                    }
+                    if ui.button(strings::CTX_RECHECK).clicked() {
+                        ui.close();
+                        // 多选时对整个选择集逐个下发 Recheck。
+                        for id in context_menu_targets(selection) {
+                            actions.push(TableAction::Recheck(id));
                         }
                     }
                     if ui.button(strings::TABLE_MENU_COPY_NAME).clicked() {
@@ -699,6 +707,13 @@ mod tests {
         assert_eq!(downloading_text, strings::STATE_DOWNLOADING);
         assert_eq!(
             state_text_color(TorrentState::Downloading, &visuals),
+            None
+        );
+
+        let checking_text = state_cell_text(TorrentState::Checking);
+        assert_eq!(checking_text, strings::STATE_CHECKING);
+        assert_eq!(
+            state_text_color(TorrentState::Checking, &visuals),
             None
         );
     }

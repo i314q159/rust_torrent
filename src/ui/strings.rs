@@ -18,16 +18,19 @@ pub const SORT_DESC_SUFFIX: &str = " ▼";
 // ---- 工具栏 ----
 pub const TOOLBAR_START: &str = "开始";
 pub const TOOLBAR_PAUSE: &str = "暂停";
+pub const TOOLBAR_RECHECK: &str = "重新校验";
 pub const TOOLBAR_ADD: &str = "添加";
 pub const TOOLBAR_SETTINGS: &str = "设置";
 pub const TOOLBAR_DELETE: &str = "删除";
 pub const TOOLBAR_START_HINT: &str = "开始选中的任务";
 pub const TOOLBAR_PAUSE_HINT: &str = "暂停选中的任务";
+pub const TOOLBAR_RECHECK_HINT: &str = "重新校验选中的任务";
 
 // ---- 过滤侧栏 ----
 pub const FILTERS_TITLE: &str = "筛选";
 pub const FILTER_ALL: &str = "全部";
 pub const FILTER_DOWNLOADING: &str = "下载中";
+pub const FILTER_CHECKING: &str = "校验中";
 pub const FILTER_COMPLETED: &str = "已完成";
 pub const FILTER_PAUSED: &str = "已暂停";
 pub const FILTER_FAILED: &str = "错误";
@@ -35,6 +38,7 @@ pub const FILTER_FAILED: &str = "错误";
 // ---- 任务状态名 ----
 pub const STATE_QUEUED: &str = "排队中";
 pub const STATE_DOWNLOADING: &str = "下载中";
+pub const STATE_CHECKING: &str = "校验中";
 pub const STATE_COMPLETED: &str = "已完成";
 pub const STATE_PAUSED: &str = "已暂停";
 pub const STATE_FAILED: &str = "错误";
@@ -60,6 +64,7 @@ pub const EMPTY_TORRENT_LIST: &str = "暂无任务，点击“添加”开始下
 // ---- 右键菜单 ----
 pub const CTX_RESUME: &str = "开始";
 pub const CTX_PAUSE: &str = "暂停";
+pub const CTX_RECHECK: &str = "重新校验";
 pub const CTX_REMOVE: &str = "删除任务";
 
 // ---- 状态栏 ----

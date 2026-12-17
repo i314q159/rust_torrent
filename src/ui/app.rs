@@ -757,6 +757,19 @@ impl TorrentApp {
         }
     }
 
+    /// 工具栏/右键“重新校验”：仅对快照中存在且不处于 Checking 的任务下发 recheck。
+    fn recheck_selected(&mut self, ids: &[TorrentId]) {
+        for &id in ids {
+            let recheckable = self.snapshot.torrents.iter().any(|status| {
+                status.id == id && status.state != TorrentState::Checking
+            });
+            if recheckable {
+                let result = self.client.recheck(id);
+                self.track_command(result);
+            }
+        }
+    }
+
     /// 全局快捷键：仅在没有任何对话框打开、且焦点不在文本输入控件时生效。
     /// Esc 仅在该门控通过时清空选择；对话框打开时提前返回，Esc 归 dialogs.rs 处理。
     /// 按键事件在控件渲染前消费，避免与焦点按钮重复触发。
@@ -816,7 +829,7 @@ impl TorrentApp {
                 status.id == *id
                     && matches!(
                         status.state,
-                        TorrentState::Queued | TorrentState::Downloading
+                        TorrentState::Queued | TorrentState::Downloading | TorrentState::Checking
                     )
             })
         });
@@ -866,6 +879,7 @@ impl TorrentApp {
                 let result = self.client.resume(id);
                 self.track_command(result);
             }
+            TableAction::Recheck(id) => self.recheck_selected(&[id]),
             TableAction::Remove(ids) => self.record_pending_remove(ids),
         }
     }
@@ -919,6 +933,22 @@ impl TorrentApp {
                     .on_disabled_hover_text(pause_hint);
                 if pause.clicked() {
                     self.pause_selected(&selected);
+                }
+                let recheck_hint = match count_line.as_deref() {
+                    Some(count_line) => {
+                        format!("{}\n{count_line}", strings::TOOLBAR_RECHECK_HINT)
+                    }
+                    None => strings::TOOLBAR_RECHECK_HINT.to_owned(),
+                };
+                let recheck = ui
+                    .add_enabled(
+                        actions.can_recheck,
+                        egui::Button::new(strings::TOOLBAR_RECHECK),
+                    )
+                    .on_hover_text(recheck_hint.clone())
+                    .on_disabled_hover_text(recheck_hint);
+                if recheck.clicked() {
+                    self.recheck_selected(&selected);
                 }
                 ui.separator();
                 let add_hint = format!(
@@ -1409,25 +1439,34 @@ fn resize_details_height(current: f32, delta_y: f32) -> f32 {
 struct SelectionActions {
     /// 存在 Paused/Failed 任务时可“开始/恢复”。
     can_resume: bool,
-    /// 存在 Queued/Downloading 任务时可“暂停”。
+    /// 存在 Queued/Downloading/Checking 任务时可“暂停”。
     can_pause: bool,
+    /// 存在非 Checking 任务时可“重新校验”。
+    can_recheck: bool,
 }
 
-/// 依据选中 id 与当前快照推导开始/暂停按钮的启用态：
+/// 依据选中 id 与当前快照推导开始/暂停/重新校验按钮的启用态：
 /// - 存在 Paused/Failed → `can_resume`；
-/// - 存在 Queued/Downloading → `can_pause`；
-/// - Completed 与快照中不存在的 id 不贡献任何动作。
+/// - 存在 Queued/Downloading/Checking → `can_pause`；
+/// - 存在非 Checking 任务 → `can_recheck`；
+/// - 快照中不存在的 id 不贡献任何动作。
 ///
-/// 纯函数，便于无头单测；不改变 `resume_selected`/`pause_selected` 下发的引擎命令。
+/// 纯函数，便于无头单测；不改变 `resume_selected`/`pause_selected`/`recheck_selected`
+/// 下发的引擎命令。
 fn selection_actions(ids: &[TorrentId], snapshot: &SessionSnapshot) -> SelectionActions {
     let mut actions = SelectionActions::default();
     for id in ids {
         let Some(status) = snapshot.torrents.iter().find(|status| status.id == *id) else {
             continue;
         };
+        if status.state != TorrentState::Checking {
+            actions.can_recheck = true;
+        }
         match status.state {
             TorrentState::Paused | TorrentState::Failed => actions.can_resume = true,
-            TorrentState::Queued | TorrentState::Downloading => actions.can_pause = true,
+            TorrentState::Queued | TorrentState::Downloading | TorrentState::Checking => {
+                actions.can_pause = true
+            }
             TorrentState::Completed => {}
         }
     }
@@ -1669,9 +1708,10 @@ mod tests {
     }
 
     fn make_torrent(index: u64) -> TorrentStatus {
-        const STATES: [TorrentState; 5] = [
+        const STATES: [TorrentState; 6] = [
             TorrentState::Queued,
             TorrentState::Downloading,
+            TorrentState::Checking,
             TorrentState::Completed,
             TorrentState::Paused,
             TorrentState::Failed,
@@ -3493,68 +3533,94 @@ mod tests {
                 status(3, TorrentState::Failed, "failed"),
                 status(4, TorrentState::Queued, "queued"),
                 status(5, TorrentState::Downloading, "downloading"),
+                status(6, TorrentState::Checking, "checking"),
             ],
             ..Default::default()
         };
         let ids = |ns: &[u64]| ns.iter().map(|n| TorrentId(*n)).collect::<Vec<_>>();
 
-        // 空选择：两个动作都不可用。
+        // 空选择：所有动作都不可用。
         assert_eq!(
             selection_actions(&[], &snapshot),
             SelectionActions::default()
         );
-        // 全已完成：开始/暂停都无意义。
+        // 全已完成：开始/暂停无意义，但可重新校验。
         assert_eq!(
             selection_actions(&ids(&[1]), &snapshot),
             SelectionActions {
                 can_resume: false,
-                can_pause: false
+                can_pause: false,
+                can_recheck: true
             }
         );
-        // Paused/Failed 仅可开始。
+        // Paused/Failed 可开始与重新校验，不可暂停。
         assert_eq!(
             selection_actions(&ids(&[2]), &snapshot),
             SelectionActions {
                 can_resume: true,
-                can_pause: false
+                can_pause: false,
+                can_recheck: true
             }
         );
         assert_eq!(
             selection_actions(&ids(&[3]), &snapshot),
             SelectionActions {
                 can_resume: true,
-                can_pause: false
+                can_pause: false,
+                can_recheck: true
             }
         );
-        // Queued/Downloading 仅可暂停。
+        // Queued/Downloading 可暂停与重新校验。
         assert_eq!(
             selection_actions(&ids(&[4]), &snapshot),
             SelectionActions {
                 can_resume: false,
-                can_pause: true
+                can_pause: true,
+                can_recheck: true
             }
         );
         assert_eq!(
             selection_actions(&ids(&[5]), &snapshot),
             SelectionActions {
                 can_resume: false,
-                can_pause: true
+                can_pause: true,
+                can_recheck: true
             }
         );
-        // 混合：两个动作都可用。
+        // Checking 可暂停，但重新校验与开始不可用。
+        assert_eq!(
+            selection_actions(&ids(&[6]), &snapshot),
+            SelectionActions {
+                can_resume: false,
+                can_pause: true,
+                can_recheck: false
+            }
+        );
+        // 混合：暂停/下载组合三个动作都可用。
         assert_eq!(
             selection_actions(&ids(&[2, 5]), &snapshot),
             SelectionActions {
                 can_resume: true,
-                can_pause: true
+                can_pause: true,
+                can_recheck: true
             }
         );
-        // 已完成 + 暂停：只可开始。
+        // 已完成 + 暂停：可开始与重新校验。
         assert_eq!(
             selection_actions(&ids(&[1, 2]), &snapshot),
             SelectionActions {
                 can_resume: true,
-                can_pause: false
+                can_pause: false,
+                can_recheck: true
+            }
+        );
+        // Checking + 已完成：可暂停且至少一项可重新校验（已完成项）。
+        assert_eq!(
+            selection_actions(&ids(&[6, 1]), &snapshot),
+            SelectionActions {
+                can_resume: false,
+                can_pause: true,
+                can_recheck: true
             }
         );
         // 快照中不存在的 id 被忽略（不贡献动作）。
@@ -3562,6 +3628,35 @@ mod tests {
             selection_actions(&ids(&[99]), &snapshot),
             SelectionActions::default()
         );
+    }
+
+    #[test]
+    fn recheck_selection_and_table_action_skip_checking_tasks() {
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        let mut app = app_with_snapshot(vec![
+            status(1, TorrentState::Checking, "checking"),
+            status(2, TorrentState::Paused, "paused"),
+            status(3, TorrentState::Completed, "done"),
+        ]);
+
+        // 工具栏重新校验：跳过 Checking，仅对 Paused/Completed 下发（2 条）。
+        app.recheck_selected(&[TorrentId(1), TorrentId(2), TorrentId(3)]);
+        assert_eq!(app.pending_ops.len(), 2);
+
+        // 右键/表格动作：Recheck 同样跳过 Checking。
+        app.handle_table_action(TableAction::Recheck(TorrentId(1)));
+        assert_eq!(app.pending_ops.len(), 2);
+        app.handle_table_action(TableAction::Recheck(TorrentId(2)));
+        assert_eq!(app.pending_ops.len(), 3);
+
+        // resume 仍只对 Paused/Failed 生效（Checking 不可恢复）。
+        app.resume_selected(&[TorrentId(1)]);
+        assert_eq!(app.pending_ops.len(), 3);
+
+        // Space 切换：Checking 属活动任务，触发暂停。
+        app.toggle_selected(&[TorrentId(1)]);
+        assert_eq!(app.pending_ops.len(), 4);
     }
 
     #[test]

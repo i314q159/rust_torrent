@@ -232,6 +232,8 @@ pub enum TorrentState {
     #[default]
     Queued,
     Downloading,
+    /// 正在全量校验已落盘分片（仅接受 pause/resume 之外不改变校验的命令）。
+    Checking,
     Completed,
     Paused,
     Failed,
@@ -312,6 +314,35 @@ struct TorrentEntry {
     save_path: PathBuf,
     priorities: Vec<FilePriority>,
     details: Arc<Mutex<TorrentDetails>>,
+}
+
+impl TorrentEntry {
+    fn persist_target(&self) -> Option<PersistTarget> {
+        match (&self.meta, &self.storage) {
+            (Some(meta), Some(storage)) => Some(PersistTarget::Torrent {
+                meta: meta.clone(),
+                storage: Arc::clone(storage),
+                priorities: self.priorities.clone(),
+            }),
+            _ => self.magnet.as_ref().map(|magnet| PersistTarget::Magnet {
+                magnet: magnet.clone(),
+                save_path: self.save_path.clone(),
+            }),
+        }
+    }
+}
+
+/// 持久化暂停状态时所需的条目快照（在锁内克隆，锁外/持代际锁写盘）。
+enum PersistTarget {
+    Torrent {
+        meta: TorrentMeta,
+        storage: Arc<TorrentStorage>,
+        priorities: Vec<FilePriority>,
+    },
+    Magnet {
+        magnet: MagnetLink,
+        save_path: PathBuf,
+    },
 }
 
 /// 启动任务所需的、从条目克隆出的不可变数据（BF-SC-01/02：在锁内取出，锁外 spawn）。
@@ -463,6 +494,20 @@ impl SessionInner {
             .lock()
             .map(|generations| generations.get(&id).copied() == Some(generation))
             .unwrap_or(false)
+    }
+
+    /// 若指定代际仍是当前代际，则移除 tasks 中的句柄（用于暂停态 recheck 完成后的自清理）。
+    /// 仅锁 generations -> tasks（固定锁序），不 abort 正在运行的自身任务。
+    pub(super) fn remove_task_handle_if_generation(&self, id: TorrentId, generation: u64) {
+        let Ok(generations) = self.generations.lock() else {
+            return;
+        };
+        if generations.get(&id).copied() != Some(generation) {
+            return;
+        }
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.remove(&id);
+        }
     }
 
     pub(super) fn config(&self) -> SessionConfig {
@@ -643,13 +688,41 @@ impl SessionInner {
         Arc::clone(&self.upload_limiter)
     }
 
-    /// 保存当前已校验分片位图、文件元数据与文件优先级到 resume 文件；无持久化目录时为空操作。
+    /// 按条目快照把暂停标志（以及 resume 当前位图/优先级）立即落盘；
+    /// 磁力任务写入 `.magnet.json` 的状态字段。无持久化目录时为空操作。
+    pub(super) fn persist_target_state(
+        &self,
+        target: &PersistTarget,
+        paused: bool,
+    ) -> Result<(), StoreError> {
+        match target {
+            PersistTarget::Torrent {
+                meta,
+                storage,
+                priorities,
+            } => {
+                let piece_count = storage.piece_count() as usize;
+                let owned = self.load_resume_owned(meta, piece_count);
+                self.save_progress(meta, storage, &owned, priorities, paused)
+            }
+            PersistTarget::Magnet { magnet, save_path } => {
+                if let Some(persistence) = &self.persistence {
+                    persistence.save_magnet_state(magnet, save_path, paused)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 保存当前已校验分片位图、文件元数据、文件优先级与暂停标志到 resume 文件；
+    /// 无持久化目录时为空操作。
     pub(super) fn save_progress(
         &self,
         meta: &TorrentMeta,
         storage: &TorrentStorage,
         owned: &[bool],
         priorities: &[FilePriority],
+        paused: bool,
     ) -> Result<(), StoreError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -672,6 +745,7 @@ impl SessionInner {
                 .iter()
                 .map(|priority| priority.as_u8())
                 .collect(),
+            paused,
         };
         persistence.save_resume(&resume)
     }
@@ -690,6 +764,7 @@ impl SessionInner {
         storage: &TorrentStorage,
         owned: &[bool],
         priorities: &[FilePriority],
+        paused: bool,
     ) -> Result<(), StoreError> {
         let Ok(generations) = self.generations.lock() else {
             return Ok(());
@@ -697,7 +772,7 @@ impl SessionInner {
         if generations.get(&id).copied() != Some(generation) {
             return Ok(());
         }
-        self.save_progress(meta, storage, owned, priorities)
+        self.save_progress(meta, storage, owned, priorities, paused)
     }
 
     fn persist_torrent(
@@ -705,6 +780,7 @@ impl SessionInner {
         meta: &TorrentMeta,
         storage: &TorrentStorage,
         priorities: &[FilePriority],
+        paused: bool,
     ) -> Result<(), StoreError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -712,7 +788,7 @@ impl SessionInner {
         persistence.save_torrent(meta)?;
         if persistence.load_resume(&meta.info_hash)?.is_none() {
             let empty = vec![false; storage.piece_count() as usize];
-            self.save_progress(meta, storage, &empty, priorities)?;
+            self.save_progress(meta, storage, &empty, priorities, paused)?;
         }
         Ok(())
     }
@@ -758,12 +834,18 @@ impl SessionInner {
                 // 条目已被 remove 移除：本任务刚创建的 storage 是孤儿，安全清理。
                 return Err(("torrent entry missing".to_owned(), Some(storage)));
             }
-            if !statuses.contains_key(&id) {
-                return Err(("torrent status missing".to_owned(), Some(storage)));
-            }
-            if let Err(err) = self.persist_torrent(&meta, &storage, &priorities) {
+            let paused = match statuses.get(&id) {
+                Some(status) => status.state == TorrentState::Paused,
+                None => return Err(("torrent status missing".to_owned(), Some(storage))),
+            };
+            if let Err(err) = self.persist_torrent(&meta, &storage, &priorities, paused) {
                 // 持久化失败且条目尚未更新：清理本次创建的孤儿数据文件。
                 return Err((format!("persist torrent failed: {err}"), Some(storage)));
+            }
+            // 元数据已成功落盘为 .torrent + .resume.json：在同一临界区内删除 .magnet.json，
+            // 避免重启时把同一任务再次当作磁力任务加载。teardown 只在该临界区成功路径执行。
+            if let Some(persistence) = &self.persistence {
+                let _ = persistence.remove_magnet(&meta.info_hash);
             }
             let Some(entry) = entries.get_mut(&id) else {
                 return Err(("torrent entry missing".to_owned(), Some(storage)));
@@ -989,6 +1071,53 @@ impl Drop for Session {
     }
 }
 
+/// 懒创建模式下打开阶段不触碰文件系统，因此显式校验保存路径最近已存在祖先
+/// 必须是目录（例如保存路径本身是普通文件/保存路径父级是文件时，保持与 eager
+/// 打开一致的 Storage 错误语义）；不存在的路径段允许在首次写入时创建。
+fn validate_lazy_save_path(save_path: &Path) -> Result<(), StorageError> {
+    let mut current = save_path;
+    loop {
+        match std::fs::metadata(current) {
+            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "save path ancestor is not a directory: {}",
+                        current.display()
+                    ),
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = current.parent() else {
+                    return Ok(());
+                };
+                if parent == current || parent.as_os_str().is_empty() {
+                    return Ok(());
+                }
+                current = parent;
+            }
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+    }
+}
+
+/// resume 位图对应的分片总数：v2-only 为各非 padding 文件 v2 分片数之和，
+/// 其余（v1/hybrid）为全局 v1 分片数。与 `TorrentStorage::piece_count` 语义一致。
+fn resume_piece_count(meta: &TorrentMeta) -> usize {
+    if !meta.is_v2_only() {
+        return meta.pieces.len();
+    }
+    if meta.piece_length == 0 {
+        return 0;
+    }
+    meta.files
+        .iter()
+        .filter(|file| !file.padding)
+        .map(|file| file.length.div_ceil(u64::from(meta.piece_length)) as usize)
+        .sum()
+}
+
 impl Session {
     /// 在 tokio 运行时上下文中创建；`add_torrent` 会调用 `tokio::spawn`。
     pub fn new(config: SessionConfig) -> Self {
@@ -1043,12 +1172,14 @@ impl Session {
         }
         for meta in torrents {
             let info_hash = meta.info_hash;
-            let (save_path, priorities) = match persistence.load_resume(&info_hash) {
+            let (save_path, priorities, start_paused) = match persistence.load_resume(&info_hash) {
                 Ok(Some(resume)) => {
                     // BF-STORE-03：位图长度/hex 损坏时不静默重置：记录 load_error、备份坏文件，
                     // 仍采用其 save_path/优先级加载该 torrent（运行期按全 false 重新续传）。
+                    // v2-only 的分片空间为各文件 v2 分片之和；v1/hybrid 为全局 v1 分片数。
+                    let piece_count = resume_piece_count(&meta);
                     if let Err(bitfield_err) =
-                        store::unpack_bitfield(&resume.owned_bitfield, meta.pieces.len())
+                        store::unpack_bitfield(&resume.owned_bitfield, piece_count)
                     {
                         session.record_load_error(format!(
                             "{info_hash}: corrupt owned bitfield: {bitfield_err}"
@@ -1057,7 +1188,7 @@ impl Session {
                     }
                     let priorities =
                         decode_resume_priorities(&resume.file_priorities, meta.files.len());
-                    (resume.save_path, priorities)
+                    (resume.save_path, priorities, resume.paused)
                 }
                 Ok(None) => {
                     session.record_load_error(format!(
@@ -1075,12 +1206,54 @@ impl Session {
             let options = AddTorrentOptions {
                 save_path,
                 file_priorities: priorities,
-                start_paused: false,
+                start_paused,
                 ..Default::default()
             };
             if let Err(err) = session.add_torrent_with_options(meta, options) {
                 session.record_load_error(format!(
                     "{info_hash}: failed to add persisted torrent: {err}"
+                ));
+            }
+        }
+        // 恢复磁力任务（.magnet.json）：保存路径与暂停状态来自记录本身；
+        // 已由 .torrent 恢复的同 info hash 任务优先（清理残留磁力记录避免重复）。
+        let (magnets, magnet_errors) = persistence.load_magnets_with_errors();
+        for message in magnet_errors {
+            session.record_load_error(message);
+        }
+        for (magnet, save_path, paused) in magnets {
+            let info_hash = magnet.info_hash;
+            let already_loaded = session
+                .inner
+                .entries
+                .lock()
+                .map(|entries| {
+                    entries.values().any(|entry| {
+                        entry
+                            .meta
+                            .as_ref()
+                            .is_some_and(|meta| meta.info_hash == info_hash)
+                            || entry
+                                .magnet
+                                .as_ref()
+                                .is_some_and(|existing| existing.info_hash == info_hash)
+                    })
+                })
+                .unwrap_or(false);
+            if already_loaded {
+                let _ = persistence.remove_magnet(&info_hash);
+                continue;
+            }
+            let save_path = save_path.unwrap_or_else(|| session.inner.config().download_dir);
+            let options = AddTorrentOptions {
+                save_path,
+                file_priorities: Vec::new(),
+                start_paused: paused,
+                ..Default::default()
+            };
+            if let Err(err) = session.add_magnet_with_options(magnet, options) {
+                session.record_load_error(format!(
+                    "{info_hash}: failed to add persisted magnet: {err}"
                 ));
             }
         }
@@ -1216,12 +1389,16 @@ impl Session {
             if duplicate {
                 return Err(SessionError::DuplicateTorrent(meta.info_hash.to_hex()));
             }
-            let storage = Arc::new(TorrentStorage::open_selected(
+            validate_lazy_save_path(&options.save_path)?;
+            let storage = Arc::new(TorrentStorage::open_lazy(
                 &meta,
                 &options.save_path,
                 &selected,
             )?);
-            if let Err(error) = self.inner.persist_torrent(&meta, &storage, &priorities) {
+            if let Err(error) =
+                self.inner
+                    .persist_torrent(&meta, &storage, &priorities, start_paused)
+            {
                 // BF-SC-10：持久化失败时条目尚未插入；先释放 entries 锁，再 best-effort
                 // 删除本次已创建的数据文件/空目录，避免失败后残留孤儿文件。
                 drop(entries);
@@ -1384,12 +1561,22 @@ impl Session {
                 TorrentEntry {
                     meta: None,
                     storage: None,
-                    magnet: Some(magnet),
+                    magnet: Some(magnet.clone()),
                     save_path: save_path.clone(),
                     priorities: Vec::new(),
                     details: Arc::new(Mutex::new(details)),
                 },
             );
+            // 条目插入后立即落盘磁力任务及其暂停/保存路径；写盘失败回滚内存条目，
+            // 避免出现未持久化且无状态的半成品条目。
+            if let Some(persistence) = &self.inner.persistence {
+                if let Err(err) =
+                    persistence.save_magnet_state(&magnet, &save_path, start_paused)
+                {
+                    entries.remove(&id);
+                    return Err(err.into());
+                }
+            }
         }
         self.inner.set_status(TorrentStatus {
             id,
@@ -1524,7 +1711,11 @@ impl Session {
                 }
             }),
         };
-        // 发布前复核代际：pause/remove/更新的 spawn 可能在占代际后、发布前移除/替换它。
+        self.publish_task_handle(id, generation, handle);
+    }
+
+    /// 在 `generations -> tasks` 临界区内复核代际并发布任务句柄；代际已过期时自毁句柄。
+    fn publish_task_handle(&self, id: TorrentId, generation: u64, handle: JoinHandle<()>) {
         let Ok(generations) = self.inner.generations.lock() else {
             handle.abort();
             return;
@@ -1554,7 +1745,145 @@ impl Session {
         }
     }
 
-    /// 暂停 torrent：中止任务并保留当前进度计数，不删除已保存的续传文件。
+    /// 启动 recheck 校验任务：校验完成后按是否原暂停决定保持暂停或重启下载，
+    /// 全程沿用同一新代际（校验任务句柄发布到 tasks 以便 pause/remove 中止）。
+    fn spawn_recheck(
+        &self,
+        id: TorrentId,
+        generation: u64,
+        task_data: TaskKind,
+        base_status: TorrentStatus,
+        was_paused: bool,
+    ) {
+        let TaskKind::Torrent(meta, storage, priorities, details) = task_data else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            torrent::run_recheck(
+                id,
+                meta,
+                storage,
+                priorities,
+                Arc::clone(&inner),
+                generation,
+                details,
+                base_status,
+                was_paused,
+            )
+            .await;
+            if was_paused {
+                inner.remove_task_handle_if_generation(id, generation);
+            } else if inner.is_current_generation(id, generation) {
+                inner.unregister_inbound(id);
+            }
+        });
+        self.publish_task_handle(id, generation, handle);
+    }
+
+    /// 重新校验任务：中止旧任务与旧代际，置 Checking，立即持久化暂停标志，
+    /// 再启动校验任务在 blocking 线程池逐分片 `verify_piece`；校验不访问网络。
+    pub fn recheck_torrent(&self, id: TorrentId) -> Result<(), SessionError> {
+        let (generation, base_status, was_paused, task_data, old_handle) = {
+            let mut generations = self
+                .inner
+                .generations
+                .lock()
+                .map_err(|_| SessionError::Internal("generations lock poisoned".to_owned()))?;
+            let mut statuses = self
+                .inner
+                .statuses
+                .lock()
+                .map_err(|_| SessionError::Internal("statuses lock poisoned".to_owned()))?;
+            let entries = self
+                .inner
+                .entries
+                .lock()
+                .map_err(|_| SessionError::Internal("entries lock poisoned".to_owned()))?;
+            let Some(entry) = entries.get(&id) else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            let (Some(meta), Some(storage)) = (entry.meta.as_ref(), entry.storage.as_ref()) else {
+                return Err(SessionError::MetadataUnavailable);
+            };
+            let Some(status) = statuses.get_mut(&id) else {
+                return Err(SessionError::UnknownTorrent(id));
+            };
+            if status.state == TorrentState::Checking {
+                return Err(SessionError::InvalidOptions(
+                    "torrent is already checking".to_owned(),
+                ));
+            }
+            let was_paused = status.state == TorrentState::Paused;
+            let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+            generations.insert(id, generation);
+            // 置 Checking 并重置校验进度；上传/总长/选区等其余字段保留。
+            status.state = TorrentState::Checking;
+            status.error = None;
+            status.total_pieces = storage.piece_count();
+            status.completed_pieces = 0;
+            status.downloaded = 0;
+            status.selected_downloaded = 0;
+            status.connected_peers = 0;
+            status.connected_seeds = 0;
+            status.download_rate = 0;
+            status.upload_rate = 0;
+            let base_status = status.clone();
+            let priorities = entry.priorities.clone();
+            let details = Arc::clone(&entry.details);
+            let task_data = TaskKind::Torrent(
+                meta.clone(),
+                Arc::clone(storage),
+                priorities,
+                details,
+            );
+            let old_handle = self
+                .inner
+                .tasks
+                .lock()
+                .ok()
+                .and_then(|mut tasks| tasks.remove(&id));
+            (generation, base_status, was_paused, task_data, old_handle)
+        };
+        if let Some(handle) = old_handle {
+            handle.abort();
+        }
+        self.inner.unregister_inbound(id);
+        let TaskKind::Torrent(meta, storage, priorities, details) = task_data else {
+            return Ok(());
+        };
+        // 状态变更后立即落盘暂停标志（代际门控：并发 pause/remove 后本次写入自动跳过）；
+        // 写盘失败记事件但不阻断校验任务。
+        let owned = self
+            .inner
+            .load_resume_owned(&meta, storage.piece_count() as usize);
+        if let Err(err) = self.inner.save_progress_if_current(
+            id,
+            generation,
+            &meta,
+            &storage,
+            &owned,
+            &priorities,
+            was_paused,
+        ) {
+            self.inner.emit_event(SessionEvent::Error {
+                id,
+                name: base_status.name.clone(),
+                message: format!("failed to persist paused state: {err}"),
+            });
+        }
+        self.spawn_recheck(
+            id,
+            generation,
+            TaskKind::Torrent(meta, storage, priorities, details),
+            base_status,
+            was_paused,
+        );
+        Ok(())
+    }
+
+    /// 暂停 torrent：中止任务并保留当前进度计数，不删除已保存的续传文件；
+    /// 状态置为 Paused 后立即持久化暂停标志（写盘失败记事件不阻断）。
     pub fn pause_torrent(&self, id: TorrentId) -> Result<(), SessionError> {
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             if let Some(handle) = tasks.remove(&id) {
@@ -1576,6 +1905,27 @@ impl Session {
             return Err(SessionError::UnknownTorrent(id));
         };
         status.state = TorrentState::Paused;
+        let status_snapshot = status.clone();
+        drop(statuses);
+        // 持 generations 锁完成落盘，保证与并发 resume 的 paused=false 写入按状态变更顺序生效。
+        let target = self
+            .inner
+            .entries
+            .lock()
+            .ok()
+            .and_then(|entries| entries.get(&id).and_then(TorrentEntry::persist_target));
+        let persist_result = match target {
+            Some(target) => self.inner.persist_target_state(&target, true),
+            None => Ok(()),
+        };
+        drop(generations);
+        if let Err(err) = persist_result {
+            self.inner.emit_event(SessionEvent::Error {
+                id,
+                name: status_snapshot.name.clone(),
+                message: format!("failed to persist paused state: {err}"),
+            });
+        }
         Ok(())
     }
 
@@ -1627,15 +1977,30 @@ impl Session {
         }
         status.state = TorrentState::Queued;
         status.error = None;
+        let status_name = status.name.clone();
         let generation = self
             .inner
             .next_generation
             .fetch_add(1, Ordering::Relaxed);
         generations.insert(id, generation);
         let task_data = Self::extract_task_data(&entries, id);
+        let persist_target = entries.get(&id).and_then(TorrentEntry::persist_target);
         drop(entries);
         drop(statuses);
+        // 状态变更后立即持久化 paused=false；整个写盘持 generations 锁，保证与并发 pause
+        // 的 paused=true 写入按状态变更顺序串行化。写盘失败记事件但不撤销恢复。
+        let persist_result = match persist_target {
+            Some(target) => self.inner.persist_target_state(&target, false),
+            None => Ok(()),
+        };
         drop(generations);
+        if let Err(err) = persist_result {
+            self.inner.emit_event(SessionEvent::Error {
+                id,
+                name: status_name,
+                message: format!("failed to persist paused state: {err}"),
+            });
+        }
         let Some(task_data) = task_data else {
             return Err(SessionError::Internal(
                 "torrent entry missing task data".to_owned(),
@@ -1677,18 +2042,10 @@ impl Session {
             }
             (meta.clone(), Arc::clone(storage))
         };
-        // 2) 先中止旧任务并立即移除旧代际；此后旧任务的 save_progress_if_current 全部跳过。
-        match self.inner.tasks.lock() {
-            Ok(mut tasks) => {
-                if let Some(handle) = tasks.remove(&id) {
-                    handle.abort();
-                }
-            }
-            Err(_) => return Err(SessionError::Internal("tasks lock poisoned".to_owned())),
-        }
-        // 在移除代际的同一临界区内（锁序 generations -> statuses）读取任务是否处于暂停，
-        // 以便落盘失败时决定是否恢复运行中的任务。
-        let was_paused = {
+        // 2) 在移除代际的同一临界区内（锁序 generations -> statuses -> tasks）复核状态：
+        //    Checking 任务不接受除 pause/resume 之外的命令，直接拒绝且不中止校验任务；
+        //    其余状态先移除旧代际并取出待中止句柄，此后旧任务的 save_progress_if_current 全部跳过。
+        let (was_paused, old_handle) = {
             let mut generations = match self.inner.generations.lock() {
                 Ok(generations) => generations,
                 Err(_) => {
@@ -1705,18 +2062,38 @@ impl Session {
                     ));
                 }
             };
-            let paused = match statuses.get(&id) {
-                Some(status) => status.state == TorrentState::Paused,
+            let state = match statuses.get(&id) {
+                Some(status) => status.state,
                 None => return Err(SessionError::UnknownTorrent(id)),
             };
+            if state == TorrentState::Checking {
+                return Err(SessionError::InvalidOptions(
+                    "cannot change file priorities while checking".to_owned(),
+                ));
+            }
+            let was_paused = state == TorrentState::Paused;
             generations.remove(&id);
-            paused
+            let old_handle = match self.inner.tasks.lock() {
+                Ok(mut tasks) => tasks.remove(&id),
+                Err(_) => {
+                    return Err(SessionError::Internal("tasks lock poisoned".to_owned()));
+                }
+            };
+            (was_paused, old_handle)
         };
-        // 3) 落盘新优先级 resume；失败时恢复旧任务（见 restore_task_after_priority_failure），
-        //    条目优先级与选择统计保持原值，并返回 Store 错误。
+        if let Some(handle) = old_handle {
+            handle.abort();
+        }
+        self.inner.unregister_inbound(id);
+        // 3) 落盘新优先级 resume（同时持久化当前暂停标志）；失败时恢复旧任务
+        //    （见 restore_task_after_priority_failure），条目优先级与选择统计保持原值，
+        //    并返回 Store 错误。
         let piece_count = storage.piece_count() as usize;
         let owned = self.inner.load_resume_owned(&meta, piece_count);
-        if let Err(err) = self.inner.save_progress(&meta, &storage, &owned, priorities) {
+        if let Err(err) =
+            self.inner
+                .save_progress(&meta, &storage, &owned, priorities, was_paused)
+        {
             if !was_paused {
                 self.restore_task_after_priority_failure(id);
             }
@@ -1777,7 +2154,7 @@ impl Session {
             };
             status.selected_length = selected_length;
             status.selected_downloaded = selected_downloaded;
-            if status.state == TorrentState::Paused {
+            if matches!(status.state, TorrentState::Paused | TorrentState::Checking) {
                 false
             } else {
                 status.state = TorrentState::Queued;
@@ -2203,7 +2580,10 @@ impl Session {
                             status.error.unwrap_or_else(|| "unknown error".to_owned()),
                         ));
                     }
-                    TorrentState::Queued | TorrentState::Downloading | TorrentState::Paused => {}
+                    TorrentState::Queued
+                    | TorrentState::Downloading
+                    | TorrentState::Checking
+                    | TorrentState::Paused => {}
                 },
             }
             if tokio::time::Instant::now() >= deadline {

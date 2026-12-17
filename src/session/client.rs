@@ -199,6 +199,10 @@ enum Command {
         id: TorrentId,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    Recheck {
+        id: TorrentId,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     Remove {
         id: TorrentId,
         delete_files: bool,
@@ -396,6 +400,14 @@ impl SessionClient {
         self.send(move |reply| Command::Resume { id, reply })
     }
 
+    /// 重新校验指定任务（校验期间不访问网络）；结果由所属 actor 同步受理后回复。
+    pub fn recheck(
+        &self,
+        id: TorrentId,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
+        self.send(move |reply| Command::Recheck { id, reply })
+    }
+
     pub fn remove(
         &self,
         id: TorrentId,
@@ -506,6 +518,10 @@ fn handle_command(session: &Arc<Session>, command: Command) {
         Command::Resume { id, reply } => {
             let session = Arc::clone(session);
             reply_result(reply, move || session.resume_torrent(id));
+        }
+        Command::Recheck { id, reply } => {
+            let session = Arc::clone(session);
+            reply_result(reply, move || session.recheck_torrent(id));
         }
         Command::Remove {
             id,

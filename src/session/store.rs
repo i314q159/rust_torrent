@@ -1,4 +1,4 @@
-//! 配置与任务持久化：config.toml、torrents/<infohash>.torrent 与 .resume.json。
+//! 配置与任务持久化：config.toml、torrents/<infohash>.torrent、.resume.json 与 .magnet.json。
 
 use std::fs;
 use std::io::Write;
@@ -10,10 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::{EncryptionPolicy, SessionConfig, portmap, proxy};
-use crate::metainfo::{InfoHash, TorrentMeta};
+use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
 use crate::storage::StorageError;
 
-pub const RESUME_VERSION: u32 = 1;
+/// 当前 resume 格式版本。
+///
+/// v2 新增 `ResumeData.paused`；读取 v1 时该字段按 `serde(default)` 缺省为 false。
+pub const RESUME_VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -177,6 +180,9 @@ pub struct ResumeData {
     /// 文件级优先级（`FilePriority::as_u8` 编码，0..=3）；空向量等价于旧数据全 Normal。
     #[serde(default)]
     pub file_priorities: Vec<u8>,
+    /// 任务是否处于用户暂停状态（v2 新增；v1 缺省为 false）。
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// 把按分片索引的布尔位图打包为 hex 字符串（MSB 优先）。
@@ -259,6 +265,22 @@ fn commit_temp_file(temp_path: &Path, target: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// `.magnet.json` 磁盘记录：MagnetLink 字段 + 会话层恢复所需的保存路径与暂停标志。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MagnetRecord {
+    info_hash: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    trackers: Vec<String>,
+    #[serde(default)]
+    web_seeds: Vec<String>,
+    #[serde(default)]
+    save_path: Option<PathBuf>,
+    #[serde(default)]
+    paused: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Persistence {
     dir: PathBuf,
@@ -289,6 +311,12 @@ impl Persistence {
         self.dir
             .join("torrents")
             .join(format!("{}.resume.json", info_hash.to_hex()))
+    }
+
+    pub fn magnet_path(&self, info_hash: &InfoHash) -> PathBuf {
+        self.dir
+            .join("torrents")
+            .join(format!("{}.magnet.json", info_hash.to_hex()))
     }
 
     pub fn load_config(&self) -> Result<Option<SessionConfig>, StoreError> {
@@ -372,10 +400,14 @@ impl Persistence {
         (torrents, errors)
     }
 
-    /// 删除该任务的 .torrent 与 .resume.json；缺失文件忽略。
+    /// 删除该任务的 .torrent、.resume.json 与 .magnet.json；缺失文件忽略。
     pub fn remove_torrent(&self, info_hash: &InfoHash) -> Result<(), StoreError> {
         let mut first_error: Option<std::io::Error> = None;
-        for path in [self.torrent_path(info_hash), self.resume_path(info_hash)] {
+        for path in [
+            self.torrent_path(info_hash),
+            self.resume_path(info_hash),
+            self.magnet_path(info_hash),
+        ] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -389,6 +421,129 @@ impl Persistence {
         match first_error {
             Some(error) => Err(StoreError::Io(error)),
             None => Ok(()),
+        }
+    }
+
+    /// 保存磁力任务记录（不含暂停/保存路径元信息；默认暂停 false、保存路径未指定）。
+    ///
+    /// 文件位置：`torrents/<infohash>.magnet.json`；原子写入。
+    pub fn save_magnet(&self, magnet: &MagnetLink) -> Result<(), StoreError> {
+        self.write_magnet_record(magnet, None, false)
+    }
+
+    /// 保存磁力任务记录并携带会话层状态（保存路径与暂停标志），供 `Session::open` 恢复。
+    pub fn save_magnet_state(
+        &self,
+        magnet: &MagnetLink,
+        save_path: &Path,
+        paused: bool,
+    ) -> Result<(), StoreError> {
+        self.write_magnet_record(magnet, Some(save_path.to_path_buf()), paused)
+    }
+
+    fn write_magnet_record(
+        &self,
+        magnet: &MagnetLink,
+        save_path: Option<PathBuf>,
+        paused: bool,
+    ) -> Result<(), StoreError> {
+        let record = MagnetRecord {
+            info_hash: magnet.info_hash.to_hex(),
+            display_name: magnet.display_name.clone(),
+            trackers: magnet.trackers.clone(),
+            web_seeds: magnet.web_seeds.clone(),
+            save_path,
+            paused,
+        };
+        let text = serde_json::to_string_pretty(&record)?;
+        write_atomic(&self.magnet_path(&magnet.info_hash), text.as_bytes())?;
+        Ok(())
+    }
+
+    /// 读取 `torrents/` 下全部合法 `.magnet.json`（按文件名排序）；损坏记录跳过。
+    pub fn load_magnets(&self) -> Vec<MagnetLink> {
+        self.load_magnets_with_errors()
+            .0
+            .into_iter()
+            .map(|(magnet, _, _)| magnet)
+            .collect()
+    }
+
+    /// 容错加载磁力记录：返回 `(magnet, 保存路径, 暂停标志)` 列表与读取/解析错误。
+    pub fn load_magnets_with_errors(
+        &self,
+    ) -> (Vec<(MagnetLink, Option<PathBuf>, bool)>, Vec<String>) {
+        let torrents_dir = self.dir.join("torrents");
+        let read_dir = match fs::read_dir(&torrents_dir) {
+            Ok(read_dir) => read_dir,
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    vec![format!(
+                        "failed to read torrents directory {}: {err}",
+                        torrents_dir.display()
+                    )],
+                );
+            }
+        };
+        let mut paths: Vec<PathBuf> = read_dir
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".magnet.json"))
+            })
+            .collect();
+        paths.sort();
+        let mut magnets = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for path in paths {
+            let expected_hex = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .and_then(|name| name.strip_suffix(".magnet.json").map(str::to_owned));
+            let parsed = match fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<MagnetRecord>(&text)
+                    .map_err(|err| format!("failed to parse magnet {}: {err}", path.display())),
+                Err(err) => Err(format!("failed to read magnet {}: {err}", path.display())),
+            };
+            let record = match parsed {
+                Ok(record) => record,
+                Err(message) => {
+                    errors.push(message);
+                    continue;
+                }
+            };
+            let Some(info_hash) = InfoHash::from_hex(&record.info_hash) else {
+                errors.push(format!("invalid magnet info hash in {}", path.display()));
+                continue;
+            };
+            if expected_hex.as_deref() != Some(info_hash.to_hex().as_str()) {
+                errors.push(format!(
+                    "magnet info hash does not match file name {}",
+                    path.display()
+                ));
+                continue;
+            }
+            magnets.push((
+                MagnetLink {
+                    info_hash,
+                    display_name: record.display_name,
+                    trackers: record.trackers,
+                    web_seeds: record.web_seeds,
+                },
+                record.save_path,
+                record.paused,
+            ));
+        }
+        (magnets, errors)
+    }
+
+    /// 删除磁力任务记录；缺失文件忽略。
+    pub fn remove_magnet(&self, info_hash: &InfoHash) -> Result<(), StoreError> {
+        match fs::remove_file(self.magnet_path(info_hash)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StoreError::Io(error)),
         }
     }
 
@@ -411,7 +566,8 @@ impl Persistence {
         }
         let text = fs::read_to_string(path)?;
         let resume: ResumeData = serde_json::from_str(&text)?;
-        if resume.version != RESUME_VERSION {
+        // 兼容 v1（无 paused 字段，按缺省 false 处理）与当前 v2。
+        if resume.version != RESUME_VERSION && resume.version != 1 {
             return Err(StoreError::InvalidResume(format!(
                 "unsupported resume version {}",
                 resume.version
@@ -488,7 +644,7 @@ mod tests {
 
     use super::*;
     use crate::bencode::{Value, encode};
-    use crate::metainfo::{InfoHash, TorrentMeta};
+    use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
     use crate::picker::FilePriority;
     use crate::session::{DEFAULT_MAX_CONNECTIONS, SessionConfig};
 
@@ -604,6 +760,7 @@ mod tests {
                 modified: Some(1_700_000_000),
             }],
             file_priorities: Vec::new(),
+            paused: false,
         };
         store.save_resume(&resume).unwrap();
         assert_eq!(
@@ -639,6 +796,7 @@ mod tests {
             owned_bitfield: pack_bitfield(&[true]),
             files: vec![],
             file_priorities: Vec::new(),
+            paused: false,
         };
         store.save_resume(&resume).unwrap();
         let path = store.resume_path(&meta.info_hash);
@@ -681,6 +839,7 @@ mod tests {
             owned_bitfield: pack_bitfield(&[true]),
             files: vec![],
             file_priorities: Vec::new(),
+            paused: false,
         };
         let text = serde_json::to_string_pretty(&foreign).unwrap();
         std::fs::write(store.resume_path(&meta.info_hash), text).unwrap();
@@ -775,6 +934,7 @@ mod tests {
                 owned_bitfield: pack_bitfield(&[true]),
                 files: vec![],
                 file_priorities: Vec::new(),
+                paused: false,
             })
             .unwrap();
         let mut root_entries = std::fs::read_dir(store.dir()).unwrap();
@@ -812,6 +972,7 @@ mod tests {
                 FilePriority::Normal.as_u8(),
                 FilePriority::High.as_u8(),
             ],
+            paused: false,
         };
         store.save_resume(&resume).unwrap();
         let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
@@ -905,6 +1066,7 @@ mod tests {
                 owned_bitfield: pack_bitfield(&[true]),
                 files: vec![],
                 file_priorities: Vec::new(),
+                paused: false,
             })
             .unwrap();
         let torrent_path = store.torrent_path(&meta.info_hash);
@@ -916,6 +1078,80 @@ mod tests {
         assert!(!resume_path.exists());
         // 缺失文件被忽略：重复删除保持成功。
         store.remove_torrent(&meta.info_hash).unwrap();
+    }
+
+    #[test]
+    fn magnet_records_roundtrip_state_and_remove() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let magnet = MagnetLink {
+            info_hash: InfoHash([0xAB; 20]),
+            display_name: Some("sample".to_owned()),
+            trackers: vec!["http://127.0.0.1:1/announce".to_owned()],
+            web_seeds: vec!["http://127.0.0.1:1/data".to_owned()],
+        };
+        store.save_magnet(&magnet).unwrap();
+        let path = store.magnet_path(&magnet.info_hash);
+        assert!(path.exists());
+        assert_eq!(store.load_magnets(), vec![magnet.clone()]);
+        let (states, errors) = store.load_magnets_with_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(states, vec![(magnet.clone(), None, false)]);
+
+        let save_path = dir.path.join("downloads");
+        store
+            .save_magnet_state(&magnet, &save_path, true)
+            .unwrap();
+        let (states, errors) = store.load_magnets_with_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(states, vec![(magnet.clone(), Some(save_path), true)]);
+
+        store.remove_magnet(&magnet.info_hash).unwrap();
+        assert!(!path.exists());
+        assert!(store.load_magnets().is_empty());
+        store.remove_magnet(&magnet.info_hash).unwrap();
+    }
+
+    #[test]
+    fn remove_torrent_also_removes_magnet_file() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let magnet = MagnetLink {
+            info_hash: InfoHash([0xCD; 20]),
+            display_name: None,
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+        };
+        store.save_magnet(&magnet).unwrap();
+        let path = store.magnet_path(&magnet.info_hash);
+        assert!(path.exists());
+        store.remove_torrent(&magnet.info_hash).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn resume_v1_without_paused_field_defaults_to_not_paused() {
+        let dir = TempDir::new();
+        let store = Persistence::new(&dir.path).unwrap();
+        let raw = sample_torrent_raw();
+        let meta = TorrentMeta::from_bytes(&raw).unwrap();
+        let text = serde_json::json!({
+            "version": 1,
+            "info_hash": meta.info_hash.to_hex(),
+            "save_path": "C:/downloads",
+            "owned_bitfield": pack_bitfield(&[true]),
+            "files": [],
+            "file_priorities": [],
+        });
+        std::fs::write(
+            store.resume_path(&meta.info_hash),
+            serde_json::to_string(&text).unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load_resume(&meta.info_hash).unwrap().unwrap();
+        assert_eq!(loaded.version, 1);
+        assert!(!loaded.paused);
+        assert_eq!(loaded.owned_bitfield, pack_bitfield(&[true]));
     }
 
     /// BF-STORE-01：rename 失败时绝不能先删目标，旧文件内容必须原样保留。

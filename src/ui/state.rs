@@ -57,6 +57,7 @@ pub fn next_sort(current: Option<SortSpec>, column: SortColumn) -> SortSpec {
 pub enum FilterState {
     All,
     Downloading,
+    Checking,
     Completed,
     Paused,
     Failed,
@@ -64,9 +65,10 @@ pub enum FilterState {
 
 impl FilterState {
     /// 侧栏按顺序展示的全部过滤项。
-    pub const ALL: [FilterState; 5] = [
+    pub const ALL: [FilterState; 6] = [
         FilterState::All,
         FilterState::Downloading,
+        FilterState::Checking,
         FilterState::Completed,
         FilterState::Paused,
         FilterState::Failed,
@@ -77,6 +79,7 @@ impl FilterState {
         match self {
             FilterState::All => strings::FILTER_ALL,
             FilterState::Downloading => strings::FILTER_DOWNLOADING,
+            FilterState::Checking => strings::FILTER_CHECKING,
             FilterState::Completed => strings::FILTER_COMPLETED,
             FilterState::Paused => strings::FILTER_PAUSED,
             FilterState::Failed => strings::FILTER_FAILED,
@@ -91,6 +94,7 @@ impl FilterState {
                 status.state,
                 TorrentState::Queued | TorrentState::Downloading
             ),
+            FilterState::Checking => status.state == TorrentState::Checking,
             FilterState::Completed => status.state == TorrentState::Completed,
             FilterState::Paused => status.state == TorrentState::Paused,
             FilterState::Failed => status.state == TorrentState::Failed,
@@ -420,11 +424,27 @@ mod tests {
     #[test]
     fn filter_matches_each_state() {
         let cases = [
-            (TorrentState::Queued, [true, true, false, false, false]),
-            (TorrentState::Downloading, [true, true, false, false, false]),
-            (TorrentState::Completed, [true, false, true, false, false]),
-            (TorrentState::Paused, [true, false, false, true, false]),
-            (TorrentState::Failed, [true, false, false, false, true]),
+            (TorrentState::Queued, [true, true, false, false, false, false]),
+            (
+                TorrentState::Downloading,
+                [true, true, false, false, false, false],
+            ),
+            (
+                TorrentState::Checking,
+                [true, false, true, false, false, false],
+            ),
+            (
+                TorrentState::Completed,
+                [true, false, false, true, false, false],
+            ),
+            (
+                TorrentState::Paused,
+                [true, false, false, false, true, false],
+            ),
+            (
+                TorrentState::Failed,
+                [true, false, false, false, false, true],
+            ),
         ];
         for (state, expected) in cases {
             let item = status(1, state, "x");
@@ -442,6 +462,7 @@ mod tests {
     fn filter_labels_come_from_strings() {
         assert_eq!(FilterState::All.label(), strings::FILTER_ALL);
         assert_eq!(FilterState::Downloading.label(), strings::FILTER_DOWNLOADING);
+        assert_eq!(FilterState::Checking.label(), strings::FILTER_CHECKING);
         assert_eq!(FilterState::Completed.label(), strings::FILTER_COMPLETED);
         assert_eq!(FilterState::Paused.label(), strings::FILTER_PAUSED);
         assert_eq!(FilterState::Failed.label(), strings::FILTER_FAILED);
@@ -457,15 +478,20 @@ mod tests {
         c.total_length = 20;
         let d = status(4, TorrentState::Paused, "d");
         let e = status(5, TorrentState::Failed, "e");
-        let snap = snapshot(vec![a, b, c, d, e]);
+        let f = status(6, TorrentState::Checking, "f");
+        let snap = snapshot(vec![a, b, c, d, e, f]);
 
         assert_eq!(
             ids(&filtered_sorted(&snap, FilterState::All, None)),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
         assert_eq!(
             ids(&filtered_sorted(&snap, FilterState::Downloading, None)),
             vec![1, 2]
+        );
+        assert_eq!(
+            ids(&filtered_sorted(&snap, FilterState::Checking, None)),
+            vec![6]
         );
         assert_eq!(
             ids(&filtered_sorted(&snap, FilterState::Completed, None)),

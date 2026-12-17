@@ -255,6 +255,12 @@ async fn restart_restores_resume_progress() {
         .first()
         .expect("restored torrent")
         .id;
+    // 暂停状态已持久化：重启后保持 Paused，需显式恢复才继续下载。
+    assert_eq!(
+        session.status(id).unwrap().state,
+        TorrentState::Paused
+    );
+    session.resume_torrent(id).unwrap();
     session
         .wait_for_completion(id, Duration::from_secs(15))
         .await
@@ -320,6 +326,11 @@ async fn startup_verification_discards_corrupt_owned_pieces() {
         .first()
         .expect("restored torrent")
         .id;
+    assert_eq!(
+        session.status(id).unwrap().state,
+        TorrentState::Paused
+    );
+    session.resume_torrent(id).unwrap();
     session
         .wait_for_completion(id, Duration::from_secs(20))
         .await
@@ -580,15 +591,17 @@ async fn upload_read_failure_is_skipped_without_terminating_loop() {
         .await
         .unwrap();
 
-    // 删除数据文件，使上传 read_block 确定性失败。
+    // 用同名目录替换数据文件，使上传 read_block 确定性失败（懒创建存储将缺失文件视为全 0）。
     let data_path = dir.path.join("data.bin");
     std::fs::remove_file(&data_path).unwrap();
+    std::fs::create_dir(&data_path).unwrap();
 
     // U 发起请求：read 失败应被 worker 跳过，事件循环不终止。
     u_go.notify_one();
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     // 恢复文件；V 随后请求应成功收到 Piece。
+    std::fs::remove_dir(&data_path).unwrap();
     std::fs::write(&data_path, &content).unwrap();
     v_go.notify_one();
 

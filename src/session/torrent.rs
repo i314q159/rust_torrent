@@ -200,6 +200,7 @@ pub(super) async fn run_torrent(
         generation,
         details,
         inbound_rx,
+        None,
     )
     .await;
 }
@@ -232,6 +233,196 @@ pub(super) async fn run_magnet(
         generation,
         details,
         inbound_rx,
+        None,
+    )
+    .await;
+}
+
+/// recheck 全量校验任务：在 blocking 线程池逐分片 `verify_piece` 并写回 Checking 进度，
+/// 完成后以新位图落盘 resume（保留原 paused 标志）；原暂停则回到 Paused 并结束任务，
+/// 否则以同一代际重启下载循环（跳过重复启动校验）。校验阶段不访问 tracker/peer 网络。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_recheck(
+    id: TorrentId,
+    meta: TorrentMeta,
+    storage: Arc<TorrentStorage>,
+    priorities: Vec<FilePriority>,
+    shared: Arc<SessionInner>,
+    generation: u64,
+    details: Arc<Mutex<TorrentDetails>>,
+    base_status: TorrentStatus,
+    was_paused: bool,
+) {
+    let piece_count = storage.piece_count() as usize;
+    let shared_block = Arc::clone(&shared);
+    let storage_block = Arc::clone(&storage);
+    let meta_block = meta.clone();
+    let priorities_block = priorities.clone();
+    let base_block = base_status.clone();
+    let verified = tokio::task::spawn_blocking(move || -> Option<(Vec<bool>, u32, u64, u64)> {
+        let files_layout: Vec<(u64, u64)> = meta_block
+            .files
+            .iter()
+            .map(|file| (file.offset, file.length))
+            .collect();
+        let piece_priorities = piece_priority_map(
+            meta_block.total_length,
+            meta_block.piece_length,
+            &files_layout,
+            &priorities_block,
+        );
+        let mut valid = vec![false; piece_count];
+        let mut completed = 0u32;
+        let mut downloaded = 0u64;
+        let mut selected_downloaded = 0u64;
+        let mut status = base_block;
+        for index in 0..piece_count {
+            if !shared_block.is_current_generation(id, generation) {
+                return None;
+            }
+            let piece = index as u32;
+            let ok = storage_block.verify_piece(piece).unwrap_or(false);
+            valid[index] = ok;
+            if ok {
+                completed = completed.saturating_add(1);
+                let priority = piece_priorities
+                    .get(index)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                if priority != FilePriority::Skip {
+                    downloaded = downloaded
+                        .saturating_add(storage_block.piece_length(piece) as u64);
+                }
+                for (file_index, _, length) in storage_block.piece_span(piece) {
+                    if priorities_block
+                        .get(file_index)
+                        .copied()
+                        .unwrap_or_default()
+                        != FilePriority::Skip
+                    {
+                        selected_downloaded = selected_downloaded
+                            .saturating_add(length as u64);
+                    }
+                }
+            }
+            status.state = TorrentState::Checking;
+            status.error = None;
+            status.total_pieces = piece_count as u32;
+            status.completed_pieces = completed;
+            status.downloaded = downloaded;
+            status.selected_downloaded = selected_downloaded;
+            status.connected_peers = 0;
+            status.connected_seeds = 0;
+            status.download_rate = 0;
+            status.upload_rate = 0;
+            shared_block.set_status_for(generation, status.clone());
+        }
+        if !shared_block.is_current_generation(id, generation) {
+            return None;
+        }
+        Some((valid, completed, downloaded, selected_downloaded))
+    })
+    .await;
+    let Ok(Some((valid, completed, downloaded, selected_downloaded))) = verified else {
+        return;
+    };
+    if !shared.is_current_generation(id, generation) {
+        return;
+    }
+    // 用新位图落盘 resume（保留 was_paused 标志）；代际门控避免覆盖 pause/remove。
+    let save = {
+        let shared = Arc::clone(&shared);
+        let meta = meta.clone();
+        let storage = Arc::clone(&storage);
+        let owned = valid.clone();
+        let priorities = priorities.clone();
+        tokio::task::spawn_blocking(move || {
+            shared.save_progress_if_current(
+                id,
+                generation,
+                &meta,
+                &storage,
+                &owned,
+                &priorities,
+                was_paused,
+            )
+        })
+        .await
+    };
+    if !shared.is_current_generation(id, generation) {
+        return;
+    }
+    let saved_ok = match save {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            shared.emit_event(super::SessionEvent::Error {
+                id,
+                name: base_status.name.clone(),
+                message: format!("failed to persist recheck progress: {err}"),
+            });
+            false
+        }
+        Err(join_error) => {
+            shared.emit_event(super::SessionEvent::Error {
+                id,
+                name: base_status.name.clone(),
+                message: format!("recheck progress save task failed: {join_error}"),
+            });
+            false
+        }
+    };
+    if shared.is_current_generation(id, generation) {
+        let file_downloaded = compute_file_downloaded(&meta, &valid);
+        if let Ok(mut details) = details.lock() {
+            details.pieces_owned = valid.clone();
+            for (index, file) in details.files.iter_mut().enumerate() {
+                file.downloaded = file_downloaded.get(index).copied().unwrap_or(0);
+                if let Some(priority) = priorities.get(index) {
+                    file.priority = *priority;
+                }
+            }
+        }
+    }
+    if !shared.is_current_generation(id, generation) {
+        return;
+    }
+    let mut final_status = base_status;
+    final_status.state = if was_paused {
+        TorrentState::Paused
+    } else {
+        TorrentState::Queued
+    };
+    final_status.total_pieces = piece_count as u32;
+    final_status.completed_pieces = completed;
+    final_status.downloaded = downloaded;
+    final_status.selected_downloaded = selected_downloaded;
+    final_status.error = None;
+    final_status.connected_peers = 0;
+    final_status.connected_seeds = 0;
+    final_status.download_rate = 0;
+    final_status.upload_rate = 0;
+    shared.set_status_for(generation, final_status);
+    if was_paused {
+        return;
+    }
+    let inbound_rx = shared.register_inbound(id);
+    if !shared.is_current_generation(id, generation) {
+        shared.unregister_inbound(id);
+        return;
+    }
+    // 保存成功时直接使用刚校验的位图（内存会话没有持久化目录也能保持结果）；
+    // 保存失败则回退启动校验以修正旧的磁盘位图。
+    let trusted_owned = if saved_ok { Some(valid) } else { None };
+    let _ = run_torrent_inner(
+        id,
+        &meta,
+        &storage,
+        priorities,
+        &shared,
+        generation,
+        details,
+        inbound_rx,
+        trusted_owned,
     )
     .await;
 }
@@ -306,8 +497,9 @@ async fn prepare_magnet(
     if !shared.is_current_generation(id, generation) {
         return Err("task was removed before metadata storage".to_owned());
     }
+    let selected = vec![true; meta.files.len()];
     let storage = Arc::new(
-        TorrentStorage::open(&meta, save_path)
+        TorrentStorage::open_lazy(&meta, save_path, &selected)
             .map_err(|err| format!("storage open failed: {err}"))?,
     );
     shared.set_metadata(id, generation, meta.clone(), Arc::clone(&storage))?;
@@ -786,46 +978,61 @@ async fn run_torrent_inner(
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
     inbound_rx: mpsc::Receiver<InboundPeer>,
+    trusted_owned: Option<Vec<bool>>,
 ) -> Result<(), String> {
     let piece_count = storage.piece_count() as usize;
-    let claimed = shared.load_resume_owned(meta, piece_count);
-    let storage_clone = Arc::clone(storage);
-    let (verified_owned, corrected) = match tokio::task::spawn_blocking(move || {
-        let mut valid = claimed.clone();
-        let mut corrected = false;
-        for (index, claimed_bit) in claimed.iter().enumerate() {
-            if *claimed_bit && !storage_clone.verify_piece(index as u32).unwrap_or(false) {
-                valid[index] = false;
-                corrected = true;
-            }
+    let (verified_owned, corrected) = match trusted_owned {
+        Some(valid) => {
+            // recheck 刚完成全量校验：直接使用该位图，避免二次读盘。
+            (valid, false)
         }
-        (valid, corrected)
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            let message = format!("storage verify task failed: {err}");
-            let empty = Progress {
-                downloaded: 0,
-                uploaded: 0,
-                completed_pieces: 0,
-                connected_peers: 0,
-                connected_seeds: 0,
-                selected_length: 0,
-                selected_downloaded: 0,
-            };
-            publish_status(
-                shared,
-                id,
-                meta,
-                TorrentState::Failed,
-                &empty,
-                Some(message.clone()),
-                generation,
-                storage.save_path(),
-            );
-            return Err(message);
+        None => {
+            let claimed = shared.load_resume_owned(meta, piece_count);
+            let storage_clone = Arc::clone(storage);
+            match tokio::task::spawn_blocking(move || {
+                let skip = storage_clone.uncreated_unowned_skip_bitmap(&claimed);
+                let mut valid = claimed.clone();
+                let mut corrected = false;
+                for index in 0..piece_count {
+                    if skip.get(index).copied().unwrap_or(false) {
+                        // 懒创建文件未落盘且 resume 未拥有：读盘必为全 0，跳过校验保持未拥有。
+                        continue;
+                    }
+                    let verified = storage_clone.verify_piece(index as u32).unwrap_or(false);
+                    if verified != claimed[index] {
+                        valid[index] = verified;
+                        corrected = true;
+                    }
+                }
+                (valid, corrected)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    let message = format!("storage verify task failed: {err}");
+                    let empty = Progress {
+                        downloaded: 0,
+                        uploaded: 0,
+                        completed_pieces: 0,
+                        connected_peers: 0,
+                        connected_seeds: 0,
+                        selected_length: 0,
+                        selected_downloaded: 0,
+                    };
+                    publish_status(
+                        shared,
+                        id,
+                        meta,
+                        TorrentState::Failed,
+                        &empty,
+                        Some(message.clone()),
+                        generation,
+                        storage.save_path(),
+                    );
+                    return Err(message);
+                }
+            }
         }
     };
     if corrected {
@@ -842,6 +1049,7 @@ async fn run_torrent_inner(
                 &storage,
                 &owned,
                 &priorities_for_save,
+                false,
             );
         })
         .await;
@@ -1849,7 +2057,15 @@ impl Downloader<'_> {
         let id = self.id;
         let generation = self.generation;
         let _ = tokio::task::spawn_blocking(move || {
-            shared.save_progress_if_current(id, generation, &meta, &storage, &owned, &priorities)
+            shared.save_progress_if_current(
+                id,
+                generation,
+                &meta,
+                &storage,
+                &owned,
+                &priorities,
+                false,
+            )
         })
         .await;
     }
