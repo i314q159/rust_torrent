@@ -9,14 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{EncryptionPolicy, SessionConfig, portmap, proxy};
+use super::{EncryptionPolicy, SessionConfig, meta, portmap, proxy};
 use crate::metainfo::{InfoHash, MagnetLink, TorrentMeta};
 use crate::storage::StorageError;
 
 /// 当前 resume 格式版本。
 ///
-/// v2 新增 `ResumeData.paused`；读取 v1 时该字段按 `serde(default)` 缺省为 false。
-pub const RESUME_VERSION: u32 = 2;
+/// v2 新增 `ResumeData.paused`；v3 新增 `ResumeData.category` 与
+/// `ResumeData.tags`。读取 v1/v2 时新增字段按 `serde(default)` 缺省。
+pub const RESUME_VERSION: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -183,6 +184,12 @@ pub struct ResumeData {
     /// 任务是否处于用户暂停状态（v2 新增；v1 缺省为 false）。
     #[serde(default)]
     pub paused: bool,
+    /// 任务类别（v3 新增；v1/v2 缺省为 `None`）。
+    #[serde(default)]
+    pub category: Option<String>,
+    /// 任务标签（v3 新增；升序去重；v1/v2 缺省为空）。
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// 把按分片索引的布尔位图打包为 hex 字符串（MSB 优先）。
@@ -279,6 +286,12 @@ struct MagnetRecord {
     save_path: Option<PathBuf>,
     #[serde(default)]
     paused: bool,
+    /// 任务类别（旧记录缺省为 `None`）。
+    #[serde(default)]
+    category: Option<String>,
+    /// 任务标签（升序去重；旧记录缺省为空）。
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +330,70 @@ impl Persistence {
         self.dir
             .join("torrents")
             .join(format!("{}.magnet.json", info_hash.to_hex()))
+    }
+
+    /// 全局类别列表文件路径（`categories.json`）。
+    pub fn categories_path(&self) -> PathBuf {
+        self.dir.join("categories.json")
+    }
+
+    /// 全局自动管理规则文件路径（`rules.json`）。
+    pub fn rules_path(&self) -> PathBuf {
+        self.dir.join("rules.json")
+    }
+
+    /// 原子保存全局类别列表（`categories.json`）。
+    pub fn save_categories(&self, categories: &[String]) -> Result<(), StoreError> {
+        let text = serde_json::to_string_pretty(categories)?;
+        write_atomic(&self.categories_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    /// 容错加载全局类别列表：文件缺失或内容损坏时返回空列表。
+    pub fn load_categories(&self) -> Vec<String> {
+        self.load_categories_with_errors().0
+    }
+
+    /// 容错加载全局类别列表并返回错误描述（缺失不视为错误）。
+    ///
+    /// 成功解析后按 [`meta::normalize_categories`] 校验并归一化（去重排序）；
+    /// 校验失败视为损坏文件，返回空列表并在错误列表中说明。
+    pub fn load_categories_with_errors(&self) -> (Vec<String>, Vec<String>) {
+        let path = self.categories_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Vec::new(), Vec::new())
+            }
+            Err(error) => {
+                return (
+                    Vec::new(),
+                    vec![format!(
+                        "failed to read categories {}: {error}",
+                        path.display()
+                    )],
+                )
+            }
+        };
+        match serde_json::from_str::<Vec<String>>(&text) {
+            Ok(raw) => match meta::normalize_categories(&raw) {
+                Ok(categories) => (categories, Vec::new()),
+                Err(error) => (
+                    Vec::new(),
+                    vec![format!(
+                        "invalid categories in {}: {error}",
+                        path.display()
+                    )],
+                ),
+            },
+            Err(error) => (
+                Vec::new(),
+                vec![format!(
+                    "failed to parse categories {}: {error}",
+                    path.display()
+                )],
+            ),
+        }
     }
 
     pub fn load_config(&self) -> Result<Option<SessionConfig>, StoreError> {
@@ -566,8 +643,8 @@ impl Persistence {
         }
         let text = fs::read_to_string(path)?;
         let resume: ResumeData = serde_json::from_str(&text)?;
-        // 兼容 v1（无 paused 字段，按缺省 false 处理）与当前 v2。
-        if resume.version != RESUME_VERSION && resume.version != 1 {
+        // 兼容 v1（无 paused/category/tags）、v2（无 category/tags）与当前 v3。
+        if !(1..=RESUME_VERSION).contains(&resume.version) {
             return Err(StoreError::InvalidResume(format!(
                 "unsupported resume version {}",
                 resume.version
