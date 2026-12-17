@@ -8,7 +8,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use rust_torrent::metainfo::MagnetLink;
-use rust_torrent::session::store::Persistence;
+use rust_torrent::session::store::{Persistence, RESUME_VERSION};
 use rust_torrent::session::{
     AddTorrentOptions, Session, SessionError, SessionSnapshot, TorrentId, TorrentStatus,
     TorrentState,
@@ -124,7 +124,7 @@ async fn category_and_tags_persist_across_restart() {
             .load_resume(&torrent_info_hash)
             .expect("load resume")
             .expect("resume exists");
-        assert_eq!(resume.version, 3);
+        assert_eq!(resume.version, RESUME_VERSION);
         assert_eq!(resume.category.as_deref(), Some("Movies"));
         assert_eq!(resume.tags, vec!["alpha", "beta"]);
 
