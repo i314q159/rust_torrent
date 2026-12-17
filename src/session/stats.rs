@@ -142,7 +142,7 @@ impl GlobalStats {
 }
 
 /// 导出/展示用的每任务统计行（任务 id + 名称 + 累计统计）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskStatsRow {
     pub id: TorrentId,
     pub name: String,
@@ -291,6 +291,27 @@ pub fn export_stats_csv(global: &GlobalStats, tasks: &[TaskStatsRow]) -> String 
         out.push('\n');
     }
     out
+}
+
+/// 会话级统计快照：全局累计统计与每任务累计统计行。
+///
+/// 导出方法委托给 [`export_stats_text`] 与 [`export_stats_csv`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub global: GlobalStats,
+    pub tasks: Vec<TaskStatsRow>,
+}
+
+impl SessionStats {
+    /// 导出为可读文本（格式同 [`export_stats_text`]）。
+    pub fn export_text(&self) -> String {
+        export_stats_text(&self.global, &self.tasks)
+    }
+
+    /// 导出为 CSV（格式同 [`export_stats_csv`]）。
+    pub fn export_csv(&self) -> String {
+        export_stats_csv(&self.global, &self.tasks)
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +503,59 @@ mod tests {
         assert!(empty_text.contains("torrents_completed: 1"));
         let empty_csv = export_stats_csv(&global, &[]);
         assert_eq!(empty_csv.lines().count(), 2);
+    }
+
+    #[test]
+    fn session_stats_exports_accumulated_values() {
+        let mut global = GlobalStats::new();
+        global.apply_delta(123, 456);
+        global.add_uptime(78);
+        global.record_torrent_added();
+        global.record_torrent_completed();
+
+        let mut task = TaskStats::new();
+        task.apply_delta(11, 22);
+        task.add_seeding_seconds(33);
+        task.record_completed(1_700_000_000_000);
+
+        let stats = SessionStats {
+            global,
+            tasks: vec![TaskStatsRow::new(TorrentId(3), "alpha,beta", task)],
+        };
+        assert_eq!(stats.clone(), stats);
+        assert_eq!(
+            SessionStats::default(),
+            SessionStats {
+                global: GlobalStats::default(),
+                tasks: Vec::new(),
+            }
+        );
+
+        let text = stats.export_text();
+        assert!(text.contains("session_downloaded: 456"));
+        assert!(text.contains("session_uploaded: 123"));
+        assert!(text.contains("total_uptime_seconds: 78"));
+        assert!(text.contains("torrents_added: 1"));
+        assert!(text.contains("torrents_completed: 1"));
+        assert!(text.contains("id=3"));
+        assert!(text.contains("name=\"alpha,beta\""));
+        assert!(text.contains("uploaded=11"));
+        assert!(text.contains("downloaded=22"));
+        assert!(text.contains("seeding_seconds=33"));
+        assert!(text.contains("completed_count=1"));
+        assert!(text.contains("last_completed_at=1700000000000"));
+        assert_eq!(text, export_stats_text(&stats.global, &stats.tasks));
+
+        let csv = stats.export_csv();
+        assert_eq!(csv.lines().next(), Some(STATS_CSV_HEADER));
+        assert!(csv.contains("global,,,,,,,,456,123,78,1,1"));
+        assert!(csv.contains("task,3,\"alpha,beta\",11,22,33,1,1700000000000,,,,,"));
+        assert_eq!(csv, export_stats_csv(&stats.global, &stats.tasks));
+
+        // 默认行与空统计同样可导出
+        let empty_row = TaskStatsRow::default();
+        assert_eq!(empty_row.id, TorrentId(0));
+        assert_eq!(empty_row.name, "");
+        assert_eq!(empty_row.stats, TaskStats::default());
     }
 }

@@ -147,7 +147,7 @@
 "registry.url_protocol_value" = "URL Protocol"
 "settings.association_hint" = "Register this program as the default handler for .torrent files and magnet: links (writes only to the current user's registry, after confirmation)."
 "settings.close_to_tray" = "Minimize to tray on close"
-"settings.dht_note" = "This version only saves the setting; DHT auto-discovery will be added in a later milestone"
+"settings.dht_note" = "When enabled, peers are discovered via DHT; see the status bar for state and node count"
 "settings.dialog_title" = "Settings"
 "settings.download_dir" = "Default Download Directory"
 "settings.download_limit" = "Download Limit (KiB/s)"

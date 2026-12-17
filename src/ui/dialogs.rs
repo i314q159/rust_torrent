@@ -2792,7 +2792,7 @@ mod tests {
     fn dht_note_explains_save_only_behavior() {
         assert!(!strings::SETTINGS_DHT_NOTE.is_empty());
         assert!(strings::SETTINGS_DHT_NOTE.contains("DHT"));
-        assert!(strings::SETTINGS_DHT_NOTE.contains("后续里程碑"));
+        assert!(strings::SETTINGS_DHT_NOTE.contains("状态栏"));
     }
 
     #[test]

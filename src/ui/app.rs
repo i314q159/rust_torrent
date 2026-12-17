@@ -2747,7 +2747,7 @@ mod tests {
         // 设置对话框包含 DHT 说明文案常量。
         assert!(!strings::SETTINGS_DHT_NOTE.is_empty());
         assert!(strings::SETTINGS_DHT_NOTE.contains("DHT"));
-        assert!(strings::SETTINGS_DHT_NOTE.contains("后续里程碑"));
+        assert!(strings::SETTINGS_DHT_NOTE.contains("状态栏"));
     }
 
     #[test]

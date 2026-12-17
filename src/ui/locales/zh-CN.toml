@@ -147,7 +147,7 @@
 "registry.url_protocol_value" = "URL Protocol"
 "settings.association_hint" = "将当前程序注册为 .torrent 文件与 magnet: 链接的默认打开方式（仅写入当前用户注册表，确认后才会写入）。"
 "settings.close_to_tray" = "关闭按钮最小化到托盘"
-"settings.dht_note" = "当前版本仅保存设置，DHT 自动发现将在后续里程碑接入"
+"settings.dht_note" = "启用后通过 DHT 自动发现 peer；运行状态与节点数见状态栏"
 "settings.dialog_title" = "设置"
 "settings.download_dir" = "默认下载目录"
 "settings.download_limit" = "下载限速 (KiB/s)"

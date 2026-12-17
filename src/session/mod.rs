@@ -384,6 +384,12 @@ struct RateState {
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 
+/// 已启动的 DHT 节点与后台服务循环；`service` Drop 时会中止循环任务。
+struct DhtRuntime {
+    node: Arc<DhtNode>,
+    service: DhtService,
+}
+
 struct SessionInner {
     config: Mutex<SessionConfig>,
     peer_id: [u8; 20],
@@ -404,12 +410,22 @@ struct SessionInner {
     publisher: Mutex<Option<JoinHandle<()>>>,
     /// 每个 torrent 任务的入站 peer 投递通道（容量 32，满则关闭新连接）。
     inbound: Mutex<HashMap<TorrentId, mpsc::Sender<InboundPeer>>>,
+    /// 每个 torrent 任务的 peer 提示通道（DHT/LSD 发现的地址；满则丢弃）。
+    peer_hints: Mutex<HashMap<TorrentId, mpsc::Sender<SocketAddr>>>,
     /// 实际监听端口；0 表示当前未监听（绑定失败或尚未启动）。
     bound_port: AtomicU16,
     /// 入站 TCP accept 循环任务句柄；端口变更时先绑新监听再 abort 旧任务。
     listener: Mutex<Option<JoinHandle<()>>>,
     /// 删盘失败后保留的可重试删除记录（BF-SC-04）。
     pending_deletions: Mutex<HashMap<TorrentId, PendingFileDeletion>>,
+    /// 已启动的 DHT 节点与服务（`dht_enabled` 且允许自动启动时填充）。
+    dht: Mutex<Option<DhtRuntime>>,
+    /// DHT 异步启动中标志，避免并发 ensure_dht 重复绑定。
+    dht_starting: AtomicBool,
+    /// DHT 生命周期代数：stop/重启时递增，过期启动任务据此放弃安装。
+    dht_epoch: AtomicU64,
+    /// DHT 状态描述（启动失败/引导失败原因；`None` 表示已启用且无异常）。
+    dht_status: Mutex<Option<String>>,
 }
 
 /// 比较旧状态与新状态，生成状态跃迁事件（Completed / Failed）。
@@ -611,6 +627,120 @@ impl SessionInner {
     pub(super) fn unregister_inbound(&self, id: TorrentId) {
         if let Ok(mut inbound) = self.inbound.lock() {
             inbound.remove(&id);
+        }
+    }
+
+    /// 注册某 torrent 任务的 peer 提示通道（DHT/LSD 发现的地址），返回接收端。
+    pub(super) fn register_peer_hints(&self, id: TorrentId) -> mpsc::Receiver<SocketAddr> {
+        let (tx, rx) = mpsc::channel(PEER_HINT_CHANNEL_CAPACITY);
+        if let Ok(mut hints) = self.peer_hints.lock() {
+            hints.insert(id, tx);
+        }
+        rx
+    }
+
+    /// 注销某 torrent 任务的 peer 提示通道（任务结束 / 暂停 / 移除时调用）。
+    pub(super) fn unregister_peer_hints(&self, id: TorrentId) {
+        if let Ok(mut hints) = self.peer_hints.lock() {
+            hints.remove(&id);
+        }
+    }
+
+    /// 当前已启动的 DHT 节点（未启用/未启动完成时为 None）。
+    pub(super) fn dht_node(&self) -> Option<Arc<DhtNode>> {
+        self.dht
+            .lock()
+            .ok()
+            .and_then(|dht| dht.as_ref().map(|runtime| Arc::clone(&runtime.node)))
+    }
+
+    /// DHT 是否正在异步启动（供磁力发现等待节点就绪）。
+    pub(super) fn dht_start_pending(&self) -> bool {
+        self.dht_starting.load(Ordering::Relaxed)
+    }
+
+    /// 写入 DHT 状态描述（`None` 表示已启用且无异常）。
+    fn set_dht_status(&self, status: Option<String>) {
+        if let Ok(mut current) = self.dht_status.lock() {
+            *current = status;
+        }
+    }
+
+    /// 快照中的 DHT 字段：路由表节点数与状态描述。
+    fn dht_snapshot_fields(&self) -> (usize, Option<String>) {
+        let nodes = self
+            .dht
+            .lock()
+            .ok()
+            .and_then(|dht| dht.as_ref().map(|runtime| runtime.node.node_count()))
+            .unwrap_or(0);
+        let status = self
+            .dht_status
+            .lock()
+            .ok()
+            .and_then(|status| status.clone());
+        (nodes, status)
+    }
+
+    /// 唤醒 DHT 服务立即执行一轮发现/announce（任务增删或配置变化时调用）。
+    fn trigger_dht_wake(&self) {
+        if let Ok(dht) = self.dht.lock() {
+            if let Some(runtime) = dht.as_ref() {
+                runtime.service.wake();
+            }
+        }
+    }
+
+    /// 按当前配置启动 DHT（幂等）：异步绑定 UDP 端口、引导并启动服务循环。
+    ///
+    /// `dht_enabled` 关闭、测试进程未显式开启自动发现、或当前无 tokio runtime 时为空操作。
+    fn ensure_dht(self: &Arc<Self>) {
+        let config = self.config();
+        if !config.dht_enabled {
+            self.set_dht_status(Some("DHT 已禁用".to_owned()));
+            return;
+        }
+        if !discovery_auto_start_enabled() {
+            return;
+        }
+        if self.dht.lock().map(|dht| dht.is_some()).unwrap_or(false) {
+            return;
+        }
+        if self.dht_starting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.dht_starting.store(false, Ordering::SeqCst);
+            return;
+        };
+        let epoch = self.dht_epoch.load(Ordering::SeqCst);
+        self.set_dht_status(Some("DHT 正在启动…".to_owned()));
+        let inner = Arc::clone(self);
+        handle.spawn(async move {
+            let outcome = start_dht_node(&inner, epoch).await;
+            inner.dht_starting.store(false, Ordering::SeqCst);
+            if epoch != inner.dht_epoch.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Err(message) = outcome {
+                inner.set_dht_status(Some(message));
+            }
+        });
+    }
+
+    /// 停止 DHT 服务并释放 UDP 端口；过期启动任务会因代数变化放弃安装。
+    fn stop_dht(&self) {
+        self.dht_epoch.fetch_add(1, Ordering::SeqCst);
+        self.dht_starting.store(false, Ordering::SeqCst);
+        if let Ok(mut dht) = self.dht.lock() {
+            if let Some(runtime) = dht.take() {
+                runtime.service.shutdown();
+            }
+        }
+        if self.config().dht_enabled {
+            self.set_dht_status(None);
+        } else {
+            self.set_dht_status(Some("DHT 已禁用".to_owned()));
         }
     }
 
@@ -989,8 +1119,11 @@ impl SessionInner {
         }
         let alive: HashSet<TorrentId> = torrents.iter().map(|status| status.id).collect();
         tracker.retain(|id, _| alive.contains(id));
+        let (dht_nodes, dht_status) = self.dht_snapshot_fields();
         SessionSnapshot {
             torrents,
+            dht_nodes,
+            dht_status,
             ..Default::default()
         }
     }
@@ -1043,6 +1176,237 @@ impl SessionInner {
     }
 }
 
+/// DHT 服务循环时序：默认值可被测试钩子（[`Session::set_test_dht_timing`]）或环境变量覆盖。
+fn dht_service_config() -> DhtServiceConfig {
+    let mut config = DhtServiceConfig::default();
+    let env_timing = || {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        (
+            read("RUST_TORRENT_DHT_TICK_MS").unwrap_or(0),
+            read("RUST_TORRENT_DHT_ANNOUNCE_MS").unwrap_or(0),
+            read("RUST_TORRENT_DHT_REFRESH_MS").unwrap_or(0),
+        )
+    };
+    let timing = TEST_DHT_TIMING.get().copied().unwrap_or_else(env_timing);
+    let (tick, announce, refresh) = timing;
+    if tick > 0 {
+        config.tick = Duration::from_millis(tick);
+    }
+    if announce > 0 {
+        config.announce_interval = Duration::from_millis(announce);
+    }
+    if refresh > 0 {
+        config.refresh_interval = Duration::from_millis(refresh);
+    }
+    config
+}
+
+/// 解析内置公共引导节点主机名（配置未注入 `dht_bootstrap` 时使用）。
+async fn resolve_public_bootstrap() -> Vec<SocketAddr> {
+    let mut addrs = Vec::new();
+    for (host, port) in dht::BOOTSTRAP_NODES {
+        match tokio::net::lookup_host((*host, *port)).await {
+            Ok(resolved) => addrs.extend(resolved.filter(SocketAddr::is_ipv4)),
+            Err(_) => {}
+        }
+    }
+    addrs
+}
+
+/// 绑定 DHT UDP 节点、安装到 `SessionInner`、启动服务循环并引导路由表。
+///
+/// 绑定优先使用实际 TCP 监听端口（与常见客户端一致），失败时回退临时端口并记录原因。
+async fn start_dht_node(inner: &Arc<SessionInner>, epoch: u64) -> Result<(), String> {
+    let config = inner.config();
+    let desired_port = match inner.bound_port.load(Ordering::Relaxed) {
+        0 => config.listen_port,
+        port => port,
+    };
+    let wildcard = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), desired_port);
+    let node = match DhtNode::bind(wildcard).await {
+        Ok(node) => node,
+        Err(first) => {
+            inner.record_load_error(format!(
+                "dht bind on udp {desired_port} failed: {first}; falling back to an ephemeral port"
+            ));
+            let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            DhtNode::bind(fallback)
+                .await
+                .map_err(|err| format!("DHT 启动失败：绑定 UDP 端口失败（{first}；回退端口也失败：{err}）"))?
+        }
+    };
+    if epoch != inner.dht_epoch.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let node = Arc::new(node);
+    let hooks: Arc<dyn DhtHooks> = Arc::new(SessionDhtHooks {
+        inner: Arc::downgrade(inner),
+    });
+    let service = DhtService::spawn(Arc::clone(&node), hooks, dht_service_config());
+    {
+        let Ok(mut slot) = inner.dht.lock() else {
+            service.shutdown();
+            return Err("DHT 启动失败：dht 锁已损坏".to_owned());
+        };
+        if epoch != inner.dht_epoch.load(Ordering::SeqCst) || !inner.config().dht_enabled {
+            service.shutdown();
+            return Ok(());
+        }
+        *slot = Some(DhtRuntime {
+            node: Arc::clone(&node),
+            service,
+        });
+    }
+    inner.set_dht_status(Some("DHT 正在引导…".to_owned()));
+    // 启动后立即唤醒一轮发现/announce（引导完成前查询可能为空，后续 tick 会重试）。
+    inner.trigger_dht_wake();
+
+    let bootstrap = if config.dht_bootstrap.is_empty() {
+        resolve_public_bootstrap().await
+    } else {
+        config.dht_bootstrap.clone()
+    };
+    let failures = node.bootstrap_many(&bootstrap).await;
+    if epoch != inner.dht_epoch.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if bootstrap.is_empty() {
+        inner.set_dht_status(Some("DHT 引导失败：没有可用的引导地址".to_owned()));
+    } else if failures.len() == bootstrap.len() {
+        let detail = failures
+            .iter()
+            .map(|failure| format!("{}: {}", failure.addr, failure.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        inner.set_dht_status(Some(format!("DHT 引导失败：{detail}")));
+    } else if !failures.is_empty() {
+        let detail = failures
+            .iter()
+            .map(|failure| format!("{}: {}", failure.addr, failure.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        inner.set_dht_status(Some(format!(
+            "DHT 已启动（{} 节点），部分引导失败：{detail}",
+            node.node_count()
+        )));
+    } else {
+        inner.set_dht_status(None);
+    }
+    // 引导完成后再次唤醒，尽快把新任务 announce 出去并发现 peer。
+    inner.trigger_dht_wake();
+    Ok(())
+}
+
+/// 弱引用 Session 的 DHT 钩子：避免 `SessionInner -> DhtService -> hooks -> SessionInner`
+/// 形成强引用环导致会话无法 Drop。
+struct SessionDhtHooks {
+    inner: std::sync::Weak<SessionInner>,
+}
+
+impl DhtHooks for SessionDhtHooks {
+    fn list_needs(&self) -> Vec<DhtTorrentNeed> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Vec::new();
+        };
+        let max_connections = inner.config().max_connections.max(1);
+        let Ok(statuses) = inner.statuses.lock() else {
+            return Vec::new();
+        };
+        let Ok(entries) = inner.entries.lock() else {
+            return Vec::new();
+        };
+        let mut needs = Vec::new();
+        for (id, entry) in entries.iter() {
+            let Some(status) = statuses.get(id) else {
+                continue;
+            };
+            if matches!(status.state, TorrentState::Paused | TorrentState::Failed) {
+                continue;
+            }
+            let info_hash = entry
+                .meta
+                .as_ref()
+                .map(|meta| meta.info_hash.0)
+                .or_else(|| entry.magnet.as_ref().map(|magnet| magnet.info_hash.0));
+            let Some(info_hash) = info_hash else {
+                continue;
+            };
+            let connected: Vec<SocketAddr> = entry
+                .details
+                .lock()
+                .map(|details| details.peers.iter().map(|peer| peer.addr).collect())
+                .unwrap_or_default();
+            // 连接数不足一半时继续发现；已满或接近上限时不再查询。
+            let want_peers = connected.len().saturating_mul(2) < max_connections;
+            // 排队/下载/做种任务都参与 announce（磁力任务在取到元数据前也通告 info hash）。
+            let announce = matches!(
+                status.state,
+                TorrentState::Queued | TorrentState::Downloading | TorrentState::Completed
+            );
+            needs.push(DhtTorrentNeed {
+                info_hash,
+                want_peers,
+                announce,
+                connected,
+            });
+        }
+        needs
+    }
+
+    fn on_peers(&self, info_hash: [u8; 20], addrs: Vec<SocketAddr>) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let target = inner.entries.lock().ok().and_then(|entries| {
+            entries.iter().find_map(|(id, entry)| {
+                let hash = entry
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.info_hash.0)
+                    .or_else(|| entry.magnet.as_ref().map(|magnet| magnet.info_hash.0));
+                (hash == Some(info_hash)).then_some(*id)
+            })
+        });
+        let Some(id) = target else {
+            return;
+        };
+        let Ok(hints) = inner.peer_hints.lock() else {
+            return;
+        };
+        if let Some(sender) = hints.get(&id) {
+            for addr in addrs {
+                // 通道满时丢弃该提示；下一轮发现会重新查询。
+                let _ = sender.try_send(addr);
+            }
+        }
+    }
+
+    fn peer_allowed(&self, ip: IpAddr) -> bool {
+        self.inner
+            .upgrade()
+            .map(|inner| inner.peer_allowed(ip))
+            .unwrap_or(false)
+    }
+
+    fn listen_port(&self) -> Option<u16> {
+        let inner = self.inner.upgrade()?;
+        match inner.bound_port.load(Ordering::Relaxed) {
+            0 => None,
+            port => Some(port),
+        }
+    }
+
+    fn note_skip(&self, reason: &str) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.set_dht_status(Some(reason.to_owned()));
+        }
+    }
+}
+
 impl Drop for SessionInner {
     fn drop(&mut self) {
         if let Ok(mut publisher) = self.publisher.lock() {
@@ -1053,6 +1417,11 @@ impl Drop for SessionInner {
         if let Ok(mut listener) = self.listener.lock() {
             if let Some(task) = listener.take() {
                 task.abort();
+            }
+        }
+        if let Ok(mut dht) = self.dht.lock() {
+            if let Some(runtime) = dht.take() {
+                runtime.service.shutdown();
             }
         }
     }
@@ -1302,14 +1671,21 @@ impl Session {
             rate_tracker: Mutex::new(HashMap::new()),
             publisher: Mutex::new(None),
             inbound: Mutex::new(HashMap::new()),
+            peer_hints: Mutex::new(HashMap::new()),
             bound_port: AtomicU16::new(0),
             listener: Mutex::new(None),
             pending_deletions: Mutex::new(HashMap::new()),
+            dht: Mutex::new(None),
+            dht_starting: AtomicBool::new(false),
+            dht_epoch: AtomicU64::new(0),
+            dht_status: Mutex::new(None),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             inner.ensure_publisher();
             // 在 tokio 上下文中启动入站监听；绑定失败只记录 load_errors，不阻断 Session 构造。
             inner.start_listener(initial_listen_port);
+            // 入站监听就绪后启动 DHT（测试二进制默认不自动外联，见 discovery_auto_start_enabled）。
+            inner.ensure_dht();
         }
         Self {
             inner,
@@ -1485,6 +1861,9 @@ impl Session {
         if !start_paused {
             self.spawn_task(id);
         }
+        // 懒启动 DHT（Session 可能在没有 runtime 时创建）并立即通告新任务。
+        self.inner.ensure_dht();
+        self.inner.trigger_dht_wake();
         Ok(id)
     }
 
@@ -1606,6 +1985,9 @@ impl Session {
         if !start_paused {
             self.spawn_task(id);
         }
+        // 无 tracker 的磁力任务依赖 DHT 发现 peer：懒启动并立即触发一轮发现/announce。
+        self.inner.ensure_dht();
+        self.inner.trigger_dht_wake();
         Ok(id)
     }
 
@@ -1674,8 +2056,9 @@ impl Session {
 
     /// 用已占用的代际启动任务并原子发布句柄（供 resume 原子认领后复用）。
     fn spawn_with_generation(&self, id: TorrentId, generation: u64, task_data: TaskKind) {
-        // 注册该任务的入站 peer 通道（容量 32）；任务结束/暂停/移除时注销。
+        // 注册该任务的入站 peer 通道（容量 32）与 DHT/LSD peer 提示通道；任务结束/暂停/移除时注销。
         let inbound_rx = self.inner.register_inbound(id);
+        let peer_hint_rx = self.inner.register_peer_hints(id);
         let inner = Arc::clone(&self.inner);
         let handle = match task_data {
             TaskKind::Torrent(meta, storage, priorities, details) => tokio::spawn(async move {
@@ -1688,11 +2071,13 @@ impl Session {
                     generation,
                     details,
                     inbound_rx,
+                    peer_hint_rx,
                 )
                 .await;
                 // 仅当仍是当前代际时注销，避免旧任务结束时误删新任务的通道。
                 if inner.is_current_generation(id, generation) {
                     inner.unregister_inbound(id);
+                    inner.unregister_peer_hints(id);
                 }
             }),
             TaskKind::Magnet(magnet, save_path, details) => tokio::spawn(async move {
@@ -1704,10 +2089,12 @@ impl Session {
                     generation,
                     details,
                     inbound_rx,
+                    peer_hint_rx,
                 )
                 .await;
                 if inner.is_current_generation(id, generation) {
                     inner.unregister_inbound(id);
+                    inner.unregister_peer_hints(id);
                 }
             }),
         };
@@ -1758,6 +2145,7 @@ impl Session {
         let TaskKind::Torrent(meta, storage, priorities, details) = task_data else {
             return;
         };
+        let peer_hint_rx = self.inner.register_peer_hints(id);
         let inner = Arc::clone(&self.inner);
         let handle = tokio::spawn(async move {
             torrent::run_recheck(
@@ -1770,12 +2158,17 @@ impl Session {
                 details,
                 base_status,
                 was_paused,
+                peer_hint_rx,
             )
             .await;
             if was_paused {
                 inner.remove_task_handle_if_generation(id, generation);
+                if inner.is_current_generation(id, generation) {
+                    inner.unregister_peer_hints(id);
+                }
             } else if inner.is_current_generation(id, generation) {
                 inner.unregister_inbound(id);
+                inner.unregister_peer_hints(id);
             }
         });
         self.publish_task_handle(id, generation, handle);
@@ -1940,6 +2333,7 @@ impl Session {
             return Ok(());
         };
         self.spawn_with_generation(id, generation, task_data);
+        self.inner.trigger_dht_wake();
         Ok(())
     }
 
@@ -2446,7 +2840,8 @@ impl Session {
     /// 配置已立即持久化，UI 应提示用户重启。
     pub fn apply_config(&self, config: SessionConfig) -> Result<SessionConfig, SessionError> {
         let normalized = normalize_config(config);
-        let old_listen_port = self.inner.config().listen_port;
+        let previous = self.inner.config();
+        let old_listen_port = previous.listen_port;
         {
             let mut current = match self.inner.config.lock() {
                 Ok(current) => current,
@@ -2463,7 +2858,34 @@ impl Session {
         if normalized.listen_port != old_listen_port {
             self.inner.rebind_listener(normalized.listen_port);
         }
+        // DHT 开关、引导列表或监听端口变化时重建 DHT 节点/服务。
+        if normalized.dht_enabled != previous.dht_enabled
+            || normalized.listen_port != previous.listen_port
+            || normalized.dht_bootstrap != previous.dht_bootstrap
+        {
+            self.inner.stop_dht();
+            self.inner.ensure_dht();
+        }
         Ok(normalized)
+    }
+
+    /// 测试专用：强制在 cargo test 二进制中也自动启动 DHT/LSD。
+    ///
+    /// 集成测试在创建 Session 前调用；生产二进制不受影响。
+    pub fn force_discovery_for_tests() {
+        TEST_DISCOVERY_FORCE.store(true, Ordering::Relaxed);
+    }
+
+    /// 测试专用：全局覆盖 DHT 服务时序（tick/announce/refresh，毫秒；0 表示沿用默认）。
+    ///
+    /// 集成测试在创建 Session 前调用一次即可，对同一测试二进制内所有会话生效。
+    pub fn set_test_dht_timing(tick_ms: u64, announce_ms: u64, refresh_ms: u64) {
+        let _ = TEST_DHT_TIMING.set((tick_ms, announce_ms, refresh_ms));
+    }
+
+    /// [`Session::set_test_dht_timing`] 的别名。
+    pub fn set_dht_timing_for_tests(tick_ms: u64, announce_ms: u64, refresh_ms: u64) {
+        Self::set_test_dht_timing(tick_ms, announce_ms, refresh_ms);
     }
 
     pub fn set_download_limit(&self, limit: Option<u64>) -> Result<(), SessionError> {
@@ -2528,8 +2950,11 @@ impl Session {
                 }
             }
         }
+        let (dht_nodes, dht_status) = self.inner.dht_snapshot_fields();
         SessionSnapshot {
             torrents,
+            dht_nodes,
+            dht_status,
             ..Default::default()
         }
     }

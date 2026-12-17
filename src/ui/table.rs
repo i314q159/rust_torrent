@@ -35,6 +35,36 @@ const COL_DOWN_SPEED_WIDTH: f32 = 62.0;
 const COL_UP_SPEED_WIDTH: f32 = 62.0;
 const COL_ETA_WIDTH: f32 = 52.0;
 const COL_RATIO_WIDTH: f32 = 42.0;
+/// 列数（与 [`COLUMNS`] 一致）；索引 0 为名称列，末尾为分享率列。
+const COLUMN_COUNT: usize = 10;
+/// 列分隔线拖拽手柄的水平命中半径（像素）。
+const RESIZE_HANDLE_HALF_WIDTH: f32 = 4.0;
+/// 各列最小宽度（内部宽度，不含 cell margin）：用户拖拽分隔线时不会把列压得更窄。
+const COLUMN_MIN_WIDTHS: [f32; COLUMN_COUNT] = [
+    COL_NAME_MIN_WIDTH,
+    40.0,
+    48.0,
+    44.0,
+    30.0,
+    30.0,
+    48.0,
+    48.0,
+    40.0,
+    34.0,
+];
+/// 各列默认宽度（内部宽度）；名称列实际宽度由剩余可用空间动态填充。
+const DEFAULT_COLUMN_WIDTHS: [f32; COLUMN_COUNT] = [
+    COL_NAME_MIN_WIDTH,
+    COL_SIZE_WIDTH,
+    COL_PROGRESS_WIDTH,
+    COL_STATE_WIDTH,
+    COL_SEEDS_WIDTH,
+    COL_PEERS_WIDTH,
+    COL_DOWN_SPEED_WIDTH,
+    COL_UP_SPEED_WIDTH,
+    COL_ETA_WIDTH,
+    COL_RATIO_WIDTH,
+];
 /// 单元格内边距：水平 2 / 垂直 2（紧凑布局，为 10 列腾出空间）。
 const CELL_MARGIN: egui::Margin = egui::Margin::symmetric(2, 2);
 
@@ -85,6 +115,96 @@ const CONTEXT_MENU_LAYOUT: [ContextMenuEntry; 9] = [
     ContextMenuEntry::SelectAll,
 ];
 
+/// 列宽状态在 egui 临时内存中的键（进程内跨帧保留用户拖拽结果）。
+fn column_widths_id() -> egui::Id {
+    egui::Id::unique("rust_torrent.task_table.column_widths")
+}
+
+/// 当前表格可用于列内容的内部总宽：与 egui_extras 的内部口径一致，
+/// 扣除外框描边、纵向滚动条预留宽度与全部列的 cell margin。
+fn table_columns_available_width(ui: &egui::Ui) -> f32 {
+    let inset = ui.visuals().table.outer_stroke.width;
+    let scrollbar = ui.spacing().scroll.allocated_width();
+    let spacing = CELL_MARGIN.sum().x * COLUMN_COUNT as f32;
+    (ui.available_width() - 2.0 * inset - scrollbar - spacing).max(0.0)
+}
+
+/// 把列宽调整为恰好填满可用宽度：名称列吸收剩余宽度；空间不足时从最右列起
+/// 依次收缩（不窄于最小宽度），使最小窗口下仍尽量完整显示全部列。
+fn fit_column_widths(widths: &mut [f32; COLUMN_COUNT], available: f32) {
+    let others: f32 = widths[1..].iter().sum();
+    widths[0] = (available - others).max(COLUMN_MIN_WIDTHS[0]);
+    let mut excess = widths.iter().sum::<f32>() - available;
+    if excess > 0.0 {
+        for index in (1..COLUMN_COUNT).rev() {
+            let shrinkable = (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0);
+            let shrink = shrinkable.min(excess);
+            widths[index] -= shrink;
+            excess -= shrink;
+            if excess <= 0.0 {
+                break;
+            }
+        }
+    }
+}
+
+/// 读取并校正列宽：过滤非有限值/低于最小宽度的脏数据，再按本帧可用宽度重新填充。
+fn load_column_widths(ui: &egui::Ui, available: f32) -> [f32; COLUMN_COUNT] {
+    let mut widths = ui
+        .ctx()
+        .data(|data| data.get_temp::<[f32; COLUMN_COUNT]>(column_widths_id()))
+        .unwrap_or(DEFAULT_COLUMN_WIDTHS);
+    for (index, width) in widths.iter_mut().enumerate() {
+        if !width.is_finite() {
+            *width = DEFAULT_COLUMN_WIDTHS[index];
+        }
+        *width = width.max(COLUMN_MIN_WIDTHS[index]);
+    }
+    fit_column_widths(&mut widths, available);
+    widths
+}
+
+/// 将本帧列宽写回 egui 临时内存，供下一帧（以及后续拖拽）使用。
+fn store_column_widths(ui: &egui::Ui, widths: [f32; COLUMN_COUNT]) {
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(column_widths_id(), widths));
+}
+
+/// 拖拽第 `boundary` 条列分隔线（位于第 `boundary` 列右侧）：左侧列宽按 `delta`
+/// 调整，并保持表格总宽不变——变宽时从最右列起依次压缩右侧各列（不窄于最小宽度），
+/// 变窄时把空出的宽度补给最后一列（分享率）。返回实际生效的宽度变化。
+fn resize_column_widths(
+    widths: &mut [f32; COLUMN_COUNT],
+    boundary: usize,
+    delta: f32,
+) -> f32 {
+    if boundary + 1 >= COLUMN_COUNT || !delta.is_finite() {
+        return 0.0;
+    }
+    if delta >= 0.0 {
+        let mut remaining = delta;
+        let mut absorbed = 0.0;
+        for index in (boundary + 1..COLUMN_COUNT).rev() {
+            let shrinkable = (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0);
+            let shrink = shrinkable.min(remaining);
+            widths[index] -= shrink;
+            remaining -= shrink;
+            absorbed += shrink;
+            if remaining <= 0.0 {
+                break;
+            }
+        }
+        widths[boundary] += absorbed;
+        absorbed
+    } else {
+        let growable = (widths[boundary] - COLUMN_MIN_WIDTHS[boundary]).max(0.0);
+        let shrink = (-delta).min(growable);
+        widths[boundary] -= shrink;
+        widths[COLUMN_COUNT - 1] += shrink;
+        -shrink
+    }
+}
+
 /// 渲染任务表格（空结果时显示默认空提示）。
 ///
 /// 签名与行为保持不变，委托给 [`show_task_table_with_empty_hint`]，空列表使用
@@ -133,6 +253,9 @@ pub fn show_task_table_with_empty_hint(
     // 记录本帧表头/行的实际矩形，供“点击表格空白区域清空选择”判定（生产与测试共用）。
     let mut header_rects: Vec<egui::Rect> = Vec::new();
     let mut row_rects: Vec<egui::Rect> = Vec::new();
+    // 列宽状态：在表格渲染前按可用宽度与已保存的用户拖拽结果计算本帧各列宽度，
+    // 渲染后再应用分隔线拖拽（下一帧生效）。
+    let mut column_widths = DEFAULT_COLUMN_WIDTHS;
     #[cfg(test)]
     let capture_rects = probe::is_active();
 
@@ -175,22 +298,17 @@ pub fn show_task_table_with_empty_hint(
 
         // 表格主体再包一层无内边距 base_bg Frame，确保偶数行（无斑马纹）也显示列表底色。
         egui::Frame::new().fill(palette.base_bg).show(ui, |ui| {
-            let builder = TableBuilder::new(ui)
+            let available_columns_width = table_columns_available_width(ui);
+            column_widths = load_column_widths(ui, available_columns_width);
+            let mut builder = TableBuilder::new(ui)
                 .id_salt("task_table")
                 .striped(true)
                 .sense(egui::Sense::click())
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .cell_margin(CELL_MARGIN)
-                .column(Column::remainder().at_least(COL_NAME_MIN_WIDTH).clip(true))
-                .column(Column::exact(COL_SIZE_WIDTH))
-                .column(Column::exact(COL_PROGRESS_WIDTH))
-                .column(Column::exact(COL_STATE_WIDTH))
-                .column(Column::exact(COL_SEEDS_WIDTH))
-                .column(Column::exact(COL_PEERS_WIDTH))
-                .column(Column::exact(COL_DOWN_SPEED_WIDTH))
-                .column(Column::exact(COL_UP_SPEED_WIDTH))
-                .column(Column::exact(COL_ETA_WIDTH))
-                .column(Column::exact(COL_RATIO_WIDTH));
+                .cell_margin(CELL_MARGIN);
+            for width in column_widths {
+                builder = builder.column(Column::exact(width));
+            }
 
             let table = builder.header(HEADER_HEIGHT, |mut header| {
                 for (title, column) in COLUMNS {
@@ -419,6 +537,45 @@ pub fn show_task_table_with_empty_hint(
         });
     });
 
+    // 表头列分隔线拖拽手柄：在表格之后注册以位于表头单元格之上，拖动时调整左侧列宽，
+    // 并压缩/扩充右侧列以保持表格总宽始终填满可用区域。
+    let mut resize_rects: Vec<egui::Rect> = Vec::new();
+    // 首帧 `Ui::response` 的矩形为 NOTHING（NaN），需跳过手柄注册，等待布局稳定。
+    if header_rects.len() == COLUMN_COUNT
+        && header_rects
+            .iter()
+            .all(|rect| rect.is_finite() && rect.is_positive())
+    {
+        let header_top = header_rects[0].top() - CELL_MARGIN.top as f32;
+        let header_bottom = header_rects[0].bottom() + CELL_MARGIN.bottom as f32;
+        for boundary in 0..COLUMN_COUNT - 1 {
+            let left = header_rects[boundary];
+            let right = header_rects[boundary + 1];
+            let x = f32::midpoint(left.right(), right.left());
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x - RESIZE_HANDLE_HALF_WIDTH, header_top),
+                egui::pos2(x + RESIZE_HANDLE_HALF_WIDTH, header_bottom),
+            );
+            let id = egui::Id::unique(("rust_torrent.task_table.column_resize", boundary));
+            let response = ui
+                .interact(rect, id, egui::Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeColumn);
+            if response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                resize_column_widths(&mut column_widths, boundary, response.drag_delta().x);
+            }
+            if response.hovered() || response.dragged() {
+                ui.painter().vline(
+                    x,
+                    header_top..=header_bottom,
+                    egui::Stroke::new(1.0, ui.visuals().selection.bg_fill),
+                );
+            }
+            resize_rects.push(rect);
+        }
+    }
+    store_column_widths(ui, column_widths);
+
     // 依据本帧指针按下位置维护表格键盘焦点，并处理“点击表格空白区域清空选择”。
     let table_rect = scope_response.response.rect;
     let hit_rect = table_rect.intersect(ui.clip_rect());
@@ -438,10 +595,11 @@ pub fn show_task_table_with_empty_hint(
         if let Some(pos) = latest_pos {
             let inside_table = hit_rect.contains(pos);
             selection.set_keyboard_active(inside_table);
-            // 主键点在表格矩形内、但不在任何行/表头响应上：视为点击表格空白区域，清空选择。
+            // 主键点在表格矩形内、但不在任何行/表头/列宽手柄上：视为点击表格空白区域，清空选择。
             // 行点击/表头点击/右键均已由上方响应分支优先处理，这里只兜底空白区。
             if primary_pressed
                 && is_empty_table_click(pos, hit_rect, &header_rects, &row_rects)
+                && !resize_rects.iter().any(|rect| rect.contains(pos))
             {
                 selection.clear();
             }
@@ -2053,6 +2211,238 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn column_width_helpers_fill_available_and_clamp_to_minimums() {
+        let mut widths = DEFAULT_COLUMN_WIDTHS;
+        fit_column_widths(&mut widths, 700.0);
+        let total: f32 = widths.iter().sum();
+        assert!((total - 700.0).abs() < 0.01);
+        assert_eq!(widths[0], 700.0 - widths[1..].iter().sum::<f32>());
+
+        let mut narrow = DEFAULT_COLUMN_WIDTHS;
+        fit_column_widths(&mut narrow, 500.0);
+        assert!((narrow.iter().sum::<f32>() - 500.0).abs() < 0.01);
+        assert_eq!(narrow[0], COLUMN_MIN_WIDTHS[0]);
+        for (index, width) in narrow.iter().enumerate() {
+            assert!(*width >= COLUMN_MIN_WIDTHS[index]);
+        }
+
+        // 可用宽度小于全部最小宽度之和时保持最小宽度，不再继续压缩。
+        let mut tiny = DEFAULT_COLUMN_WIDTHS;
+        fit_column_widths(&mut tiny, 100.0);
+        assert_eq!(tiny, COLUMN_MIN_WIDTHS);
+    }
+
+    #[test]
+    fn resize_column_widths_shifts_left_column_and_keeps_total_width() {
+        let mut widths = DEFAULT_COLUMN_WIDTHS;
+        fit_column_widths(&mut widths, 700.0);
+        let total: f32 = widths.iter().sum();
+        let name_before = widths[0];
+
+        // 向右拖 30：名称列 +30；右侧列从最右起吸收（分享率 42→34 用尽 8，
+        // 剩余时间 52→40 用尽 12，上传速度 62→52 用掉剩余 10）。
+        assert_eq!(resize_column_widths(&mut widths, 0, 30.0), 30.0);
+        assert_eq!(widths[0], name_before + 30.0);
+        assert_eq!(widths[9], COLUMN_MIN_WIDTHS[9]);
+        assert_eq!(widths[8], COLUMN_MIN_WIDTHS[8]);
+        assert_eq!(widths[7], COL_UP_SPEED_WIDTH - 10.0);
+        assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
+
+        // 向左拖 30：名称列 -30，空出的宽度补给分享率列。
+        let ratio_before = widths[9];
+        assert_eq!(resize_column_widths(&mut widths, 0, -30.0), -30.0);
+        assert_eq!(widths[0], name_before);
+        assert_eq!(widths[9], ratio_before + 30.0);
+        assert!((widths.iter().sum::<f32>() - total).abs() < 0.01);
+
+        // 向左拖到名称列最小宽度后不再继续收缩；向右拖到右侧全部最小宽度后停止。
+        resize_column_widths(&mut widths, 0, -10_000.0);
+        assert_eq!(widths[0], COLUMN_MIN_WIDTHS[0]);
+        let mut widths = DEFAULT_COLUMN_WIDTHS;
+        fit_column_widths(&mut widths, 700.0);
+        let max_growth: f32 = (1..COLUMN_COUNT)
+            .map(|index| (widths[index] - COLUMN_MIN_WIDTHS[index]).max(0.0))
+            .sum();
+        let applied = resize_column_widths(&mut widths, 0, 10_000.0);
+        assert_eq!(applied, max_growth);
+        for index in 1..COLUMN_COUNT {
+            assert_eq!(widths[index], COLUMN_MIN_WIDTHS[index]);
+        }
+    }
+
+    fn header_from(headers: &[(SortColumn, egui::Rect)], column: SortColumn) -> egui::Rect {
+        headers
+            .iter()
+            .rev()
+            .find(|(candidate, _)| *candidate == column)
+            .map(|(_, rect)| *rect)
+            .expect("header rect")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drag_on_screen(
+        ctx: &egui::Context,
+        rows: &[TorrentStatus],
+        selection: &mut SelectionState,
+        sort: &mut Option<SortSpec>,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        screen: egui::Rect,
+    ) {
+        let _ = frame_on_screen(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![egui::Event::PointerMoved(from)],
+            screen,
+        );
+        let _ = frame_on_screen(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            screen,
+        );
+        let _ = frame_on_screen(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![egui::Event::PointerMoved(to)],
+            screen,
+        );
+        let _ = frame_on_screen(
+            ctx,
+            rows,
+            selection,
+            sort,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            screen,
+        );
+    }
+
+    fn table_headers_total_width(headers: &[(SortColumn, egui::Rect)]) -> f32 {
+        COLUMNS
+            .iter()
+            .map(|(_, column)| header_from(headers, *column).width())
+            .sum()
+    }
+
+    fn assert_headers_not_below_minimums(headers: &[(SortColumn, egui::Rect)]) {
+        for (index, (title, column)) in COLUMNS.iter().enumerate() {
+            let width = header_from(headers, *column).width();
+            assert!(
+                width >= COLUMN_MIN_WIDTHS[index] - 1.0,
+                "header {title} narrower than minimum: {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_header_separator_resizes_columns_and_keeps_fill_width() {
+        let rows = vec![row(1, "alpha"), row(2, "beta")];
+        let ctx = egui::Context::default();
+        let mut selection = SelectionState::new();
+        let mut sort = None;
+        let screen = screen_rect();
+
+        let (_, before, _) =
+            capture_geometry_full_on_screen(&ctx, &rows, &mut selection, &mut sort, screen);
+        let name_before = header_from(&before, SortColumn::Name);
+        let size_before = header_from(&before, SortColumn::Size);
+        let total_before = table_headers_total_width(&before);
+
+        // 名称 | 大小 分隔线：向右拖 30px → 名称列 +30，右侧列吸收，总宽不变。
+        let boundary_x = f32::midpoint(name_before.right(), size_before.left());
+        let y = name_before.center().y;
+        drag_on_screen(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            egui::pos2(boundary_x, y),
+            egui::pos2(boundary_x + 30.0, y),
+            screen,
+        );
+        assert_eq!(sort, None, "拖动分隔线不应触发表头排序");
+        assert!(selection.is_empty(), "拖动分隔线不应改变选择集");
+
+        let (_, after_name_drag, _) =
+            capture_geometry_full_on_screen(&ctx, &rows, &mut selection, &mut sort, screen);
+        let name_after = header_from(&after_name_drag, SortColumn::Name);
+        let size_after = header_from(&after_name_drag, SortColumn::Size);
+        assert!(
+            (name_after.width() - (name_before.width() + 30.0)).abs() <= 2.5,
+            "name width should grow by drag delta: {} -> {}",
+            name_before.width(),
+            name_after.width()
+        );
+        assert!(
+            (name_after.right() - (name_before.right() + 30.0)).abs() <= 2.5,
+            "dragged boundary should follow pointer: {} -> {}",
+            name_before.right(),
+            name_after.right()
+        );
+        assert!((size_after.width() - size_before.width()).abs() <= 1.0);
+        assert!(
+            (table_headers_total_width(&after_name_drag) - total_before).abs() <= 1.0,
+            "total width should stay filled"
+        );
+        assert_headers_not_below_minimums(&after_name_drag);
+
+        // 大小 | 进度 分隔线：向右拖 20px → 大小列 +20，名称列不变，总宽不变。
+        let size2 = header_from(&after_name_drag, SortColumn::Size);
+        let progress2 = header_from(&after_name_drag, SortColumn::Progress);
+        let name2 = header_from(&after_name_drag, SortColumn::Name);
+        let boundary_x = f32::midpoint(size2.right(), progress2.left());
+        let y = size2.center().y;
+        drag_on_screen(
+            &ctx,
+            &rows,
+            &mut selection,
+            &mut sort,
+            egui::pos2(boundary_x, y),
+            egui::pos2(boundary_x + 20.0, y),
+            screen,
+        );
+        let (_, after_size_drag, _) =
+            capture_geometry_full_on_screen(&ctx, &rows, &mut selection, &mut sort, screen);
+        let name3 = header_from(&after_size_drag, SortColumn::Name);
+        let size3 = header_from(&after_size_drag, SortColumn::Size);
+        assert!(
+            (size3.width() - (size2.width() + 20.0)).abs() <= 2.5,
+            "size width should grow by drag delta: {} -> {}",
+            size2.width(),
+            size3.width()
+        );
+        assert!(
+            (size3.right() - (size2.right() + 20.0)).abs() <= 2.5,
+            "dragged boundary should follow pointer: {} -> {}",
+            size2.right(),
+            size3.right()
+        );
+        assert!((name3.width() - name2.width()).abs() <= 1.0);
+        assert!(
+            (table_headers_total_width(&after_size_drag) - total_before).abs() <= 1.0,
+            "total width should stay filled"
+        );
+        assert_headers_not_below_minimums(&after_size_drag);
+        assert_eq!(sort, None);
     }
 
     #[test]

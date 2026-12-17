@@ -27,6 +27,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
@@ -113,12 +114,18 @@ impl Default for DhtServiceConfig {
 pub(super) struct DhtService {
     node: Arc<DhtNode>,
     task: JoinHandle<()>,
+    wake: Arc<Notify>,
 }
 
 impl DhtService {
     /// 底层 DHT 节点句柄，供集成层读取 `node_count` 等状态（节点本身由 `SessionInner` 持有）。
     pub(super) fn node(&self) -> &Arc<DhtNode> {
         &self.node
+    }
+
+    /// 请求服务立即执行一轮发现/announce（任务新增或配置变化时调用）。
+    pub(super) fn wake(&self) {
+        self.wake.notify_one();
     }
 
     /// 启动 DHT 服务循环。
@@ -131,8 +138,14 @@ impl DhtService {
         hooks: Arc<dyn DhtHooks>,
         config: DhtServiceConfig,
     ) -> Self {
-        let task = tokio::spawn(run_loop(Arc::clone(&node), hooks, config));
-        Self { node, task }
+        let wake = Arc::new(Notify::new());
+        let task = tokio::spawn(run_loop(
+            Arc::clone(&node),
+            hooks,
+            config,
+            Arc::clone(&wake),
+        ));
+        Self { node, task, wake }
     }
 
     /// 停止后台循环（立即 abort，与 `SessionInner::stop_publisher`/`shutdown_listener`
@@ -153,6 +166,7 @@ async fn run_loop(
     node: Arc<DhtNode>,
     hooks: Arc<dyn DhtHooks>,
     config: DhtServiceConfig,
+    wake: Arc<Notify>,
 ) {
     let mut ticker = interval(config.tick);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -173,6 +187,11 @@ async fn run_loop(
                 // refresh_buckets 内部已限制并发 ≤8、单次 RPC 5 s，这里不再套整体超时，
                 // 避免桶较多时被外层误杀；shutdown 时 abort 可随时取消。
                 node.refresh_buckets().await;
+            }
+            _ = wake.notified() => {
+                // 任务增删/配置变化：立即发现一次并通告，缩短新任务可见延迟。
+                run_discovery_round(&node, &hooks, &config).await;
+                run_announce_round(&node, &hooks, &config).await;
             }
         }
     }

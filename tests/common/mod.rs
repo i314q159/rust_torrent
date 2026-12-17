@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1135,4 +1135,241 @@ pub async fn spawn_http_file(body: Vec<u8>, status: u16) -> (SocketAddr, JoinHan
         }
     });
     (addr, task)
+}
+
+// ---------- 可复用 HTTP 响应服务器（M6 集成测试辅助） ----------
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Status",
+    }
+}
+
+/// 读取一个 HTTP 请求头（直到 `\r\n\r\n`），返回原始请求字节；连接关闭或超长时返回 None。
+async fn read_http_request_head(socket: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                    return Some(buf);
+                }
+                if buf.len() > 64 * 1024 {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn write_http_response(
+    socket: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) {
+    let header = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        http_reason(status),
+        body.len()
+    );
+    if socket.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = socket.write_all(body).await;
+    let _ = socket.shutdown().await;
+}
+
+/// 对每个 GET 请求返回固定 status/content_type/body 的本地 HTTP 服务器。
+/// 返回 base URL（形如 `http://127.0.0.1:PORT`）、请求计数器与服务器任务句柄。
+pub async fn spawn_http_response(
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_handle = Arc::clone(&requests);
+    let body = Arc::new(body);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_handle);
+            let body = Arc::clone(&body);
+            tokio::spawn(async move {
+                if read_http_request_head(&mut socket).await.is_none() {
+                    return;
+                }
+                requests.fetch_add(1, Ordering::SeqCst);
+                write_http_response(&mut socket, status, content_type, body.as_slice()).await;
+            });
+        }
+    });
+    (base_url, requests, task)
+}
+
+/// 脚本化本地 HTTP 服务器：第 N 个请求（从 0 开始）返回 `responses[min(N, len-1)]`，
+/// 即最后一个响应会重复；`responses` 为空时返回 500。
+/// 返回 base URL（形如 `http://127.0.0.1:PORT`）、请求计数器与服务器任务句柄。
+pub async fn spawn_http_scripted(
+    responses: Vec<(u16, &'static str, Vec<u8>)>,
+) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_handle = Arc::clone(&requests);
+    let responses = Arc::new(responses);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_handle);
+            let responses = Arc::clone(&responses);
+            tokio::spawn(async move {
+                if read_http_request_head(&mut socket).await.is_none() {
+                    return;
+                }
+                let index = requests.fetch_add(1, Ordering::SeqCst);
+                let (status, content_type, body) =
+                    match responses.get(index).or_else(|| responses.last()) {
+                        Some((status, content_type, body)) => {
+                            (*status, *content_type, body.as_slice())
+                        }
+                        None => (500, "text/plain", b"no scripted responses".as_slice()),
+                    };
+                write_http_response(&mut socket, status, content_type, body).await;
+            });
+        }
+    });
+    (base_url, requests, task)
+}
+
+fn escape_xml(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// 生成合法的 RSS 2.0 XML 文档。
+/// `items` 每项为 `(guid, title, enclosure_url)`；有 enclosure 时附带
+/// `<enclosure url="..." type="application/x-bittorrent" length="1"/>`。
+pub fn rss_document(title: &str, items: &[(&str, &str, Option<&str>)]) -> String {
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<rss version=\"2.0\">\n");
+    xml.push_str("  <channel>\n");
+    xml.push_str(&format!("    <title>{}</title>\n", escape_xml(title)));
+    xml.push_str("    <link>http://127.0.0.1/feed</link>\n");
+    xml.push_str(&format!(
+        "    <description>{}</description>\n",
+        escape_xml(title)
+    ));
+    for (index, (guid, item_title, enclosure_url)) in items.iter().enumerate() {
+        xml.push_str("    <item>\n");
+        xml.push_str(&format!(
+            "      <title>{}</title>\n",
+            escape_xml(item_title)
+        ));
+        xml.push_str(&format!(
+            "      <guid isPermaLink=\"false\">{}</guid>\n",
+            escape_xml(guid)
+        ));
+        xml.push_str(&format!("      <link>http://127.0.0.1/item/{index}</link>\n"));
+        xml.push_str("      <pubDate>Mon, 16 Dec 2024 12:34:56 +0000</pubDate>\n");
+        if let Some(url) = enclosure_url {
+            xml.push_str(&format!(
+                "      <enclosure url=\"{}\" type=\"application/x-bittorrent\" length=\"1\"/>\n",
+                escape_xml(url)
+            ));
+        }
+        xml.push_str("    </item>\n");
+    }
+    xml.push_str("  </channel>\n");
+    xml.push_str("</rss>\n");
+    xml
+}
+
+/// 生成合法的 Atom 1.0 feed XML 文档。
+/// `entries` 每项为 `(id, title, link)`。
+pub fn atom_document(title: &str, entries: &[(&str, &str, &str)]) -> String {
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n");
+    xml.push_str(&format!("  <title>{}</title>\n", escape_xml(title)));
+    xml.push_str("  <id>urn:rust-torrent:feed</id>\n");
+    xml.push_str("  <updated>2024-12-16T12:00:00Z</updated>\n");
+    xml.push_str("  <link href=\"http://127.0.0.1/feed\" rel=\"alternate\"/>\n");
+    for (id, entry_title, link) in entries {
+        xml.push_str("  <entry>\n");
+        xml.push_str(&format!(
+            "    <id>{}</id>\n",
+            escape_xml(id)
+        ));
+        xml.push_str(&format!(
+            "    <title>{}</title>\n",
+            escape_xml(entry_title)
+        ));
+        xml.push_str(&format!(
+            "    <link href=\"{}\" rel=\"alternate\"/>\n",
+            escape_xml(link)
+        ));
+        xml.push_str("    <published>2024-12-16T12:00:00Z</published>\n");
+        xml.push_str("    <updated>2024-12-16T12:00:00Z</updated>\n");
+        xml.push_str("  </entry>\n");
+    }
+    xml.push_str("</feed>\n");
+    xml
+}
+
+/// 生成 JSON 搜索结果数组：每项含 title、size、seeders(3)、leechers(1)、magnet。
+/// `results` 每项为 `(title, size, magnet)`。
+pub fn json_search_document(results: &[(&str, u64, &str)]) -> String {
+    let items: Vec<serde_json::Value> = results
+        .iter()
+        .map(|(title, size, magnet)| {
+            serde_json::json!({
+                "title": title,
+                "size": size,
+                "seeders": 3,
+                "leechers": 1,
+                "magnet": magnet,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
 }

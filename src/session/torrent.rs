@@ -18,6 +18,7 @@ use super::{
     PeerDetails, SessionInner, TorrentDetails, TorrentId, TorrentState, TorrentStatus,
 };
 use crate::metainfo::{MagnetLink, TorrentMeta};
+use crate::dht::DhtNode;
 use crate::picker::{BlockId, FilePriority, Picker, piece_priority_map};
 use crate::storage::TorrentStorage;
 use crate::tracker::{self, AnnounceEvent, AnnounceRequest};
@@ -42,6 +43,12 @@ const MAX_PIECE_IO_RETRIES: u32 = 3;
 /// BF-PS-01：陈旧在途请求驱逐周期与 TTL（生产默认 30s / 60s）。
 const STALE_REQUEST_TICK: Duration = Duration::from_secs(30);
 const STALE_REQUEST_TTL: Duration = Duration::from_secs(60);
+/// 磁力任务等待 DHT 节点异步启动的最长时间。
+const MAGNET_DHT_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// 磁力任务仅靠 DHT 发现 peer 的最长等待时间（期间按短间隔重试）。
+const MAGNET_DHT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 单次磁力 DHT `get_peers` 的外层超时（DHT 节点内部另有 10s 上限）。
+const MAGNET_DHT_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 上传任务：事件循环校验通过后非阻塞入队，由该 peer 的上传 worker 取令牌、读盘、发送。
 struct UploadJob {
@@ -190,6 +197,7 @@ pub(super) async fn run_torrent(
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
     inbound_rx: mpsc::Receiver<InboundPeer>,
+    peer_hint_rx: mpsc::Receiver<SocketAddr>,
 ) {
     let _ = run_torrent_inner(
         id,
@@ -200,6 +208,7 @@ pub(super) async fn run_torrent(
         generation,
         details,
         inbound_rx,
+        peer_hint_rx,
         None,
     )
     .await;
@@ -213,8 +222,19 @@ pub(super) async fn run_magnet(
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
     inbound_rx: mpsc::Receiver<InboundPeer>,
+    mut peer_hint_rx: mpsc::Receiver<SocketAddr>,
 ) {
-    let setup = match prepare_magnet(id, &magnet, &save_path, &shared, generation, &details).await {
+    let setup = match prepare_magnet(
+        id,
+        &magnet,
+        &save_path,
+        &shared,
+        generation,
+        &details,
+        &mut peer_hint_rx,
+    )
+    .await
+    {
         Ok(setup) => setup,
         Err(message) => {
             shared.fail_torrent(generation, id, message);
@@ -233,6 +253,7 @@ pub(super) async fn run_magnet(
         generation,
         details,
         inbound_rx,
+        peer_hint_rx,
         None,
     )
     .await;
@@ -252,6 +273,7 @@ pub(super) async fn run_recheck(
     details: Arc<Mutex<TorrentDetails>>,
     base_status: TorrentStatus,
     was_paused: bool,
+    peer_hint_rx: mpsc::Receiver<SocketAddr>,
 ) {
     let piece_count = storage.piece_count() as usize;
     let shared_block = Arc::clone(&shared);
@@ -422,6 +444,7 @@ pub(super) async fn run_recheck(
         generation,
         details,
         inbound_rx,
+        peer_hint_rx,
         trusted_owned,
     )
     .await;
@@ -473,9 +496,10 @@ async fn prepare_magnet(
     shared: &Arc<SessionInner>,
     generation: u64,
     details: &Arc<Mutex<TorrentDetails>>,
+    peer_hint_rx: &mut mpsc::Receiver<SocketAddr>,
 ) -> Result<MagnetSetup, String> {
     let peer_addresses =
-        discover_magnet_peers(magnet, shared, id, generation, details).await?;
+        discover_magnet_peers(magnet, shared, id, generation, details, peer_hint_rx).await?;
     let config = shared.config();
     let max_peers = config.max_connections.clamp(1, ABSOLUTE_MAX_PEERS);
     let info_bytes = fetch_metadata(
@@ -506,62 +530,145 @@ async fn prepare_magnet(
     Ok(MagnetSetup { meta, storage })
 }
 
+/// 等待 DHT 节点完成异步启动；DHT 未启用/未在启动时立即返回 `None`。
+async fn wait_for_dht_node(shared: &SessionInner, wait: Duration) -> Option<Arc<DhtNode>> {
+    if let Some(node) = shared.dht_node() {
+        return Some(node);
+    }
+    if !shared.dht_start_pending() {
+        return None;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(node) = shared.dht_node() {
+            return Some(node);
+        }
+        if !shared.dht_start_pending() || Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 磁力任务 peer 发现：先尝试 tracker；无 tracker 或 tracker 未返回 peer 时回退 DHT。
+///
+/// DHT 查询在 [`MAGNET_DHT_DISCOVERY_TIMEOUT`] 内按短间隔重试（引导刚完成时路由表可能
+/// 尚为空），同时消费 DHT 服务经 peer 提示通道投递的地址。
 async fn discover_magnet_peers(
     magnet: &MagnetLink,
     shared: &SessionInner,
     id: TorrentId,
     generation: u64,
     details: &Mutex<TorrentDetails>,
+    peer_hint_rx: &mut mpsc::Receiver<SocketAddr>,
 ) -> Result<Vec<SocketAddr>, String> {
-    if magnet.trackers.is_empty() {
-        return Err("magnet has no trackers (DHT peer discovery is not wired into Session yet)".to_owned());
-    }
-    let request = AnnounceRequest {
-        info_hash: magnet.info_hash.0,
-        peer_id: shared.peer_id(),
-        port: shared.announce_port(),
-        uploaded: 0,
-        downloaded: 0,
-        // 元数据阶段未知总大小，使用非零占位值避免 tracker 将任务视为已完成。
-        left: 1,
-        event: AnnounceEvent::Started,
-        // BF-TD-04：session 层尚未持久化 tracker id，首次 announce 传 None。
-        tracker_id: None,
-    };
     let mut last_error = None;
-    for url in &magnet.trackers {
-        match tracker::announce(url, &request).await {
-            Ok(response) => {
-                if !response.peers.is_empty() {
+    if !magnet.trackers.is_empty() {
+        let request = AnnounceRequest {
+            info_hash: magnet.info_hash.0,
+            peer_id: shared.peer_id(),
+            port: shared.announce_port(),
+            uploaded: 0,
+            downloaded: 0,
+            // 元数据阶段未知总大小，使用非零占位值避免 tracker 将任务视为已完成。
+            left: 1,
+            event: AnnounceEvent::Started,
+            // BF-TD-04：session 层尚未持久化 tracker id，首次 announce 传 None。
+            tracker_id: None,
+        };
+        for url in &magnet.trackers {
+            match tracker::announce(url, &request).await {
+                Ok(response) => {
+                    if !response.peers.is_empty() {
+                        update_tracker_message(
+                            shared,
+                            id,
+                            generation,
+                            details,
+                            url,
+                            tracker_ok_message(response.peers.len()),
+                        );
+                        return Ok(response.peers);
+                    }
                     update_tracker_message(
                         shared,
                         id,
                         generation,
                         details,
                         url,
-                        tracker_ok_message(response.peers.len()),
+                        tracker_ok_message(0),
                     );
-                    return Ok(response.peers);
+                    last_error = Some(format!("{url}: tracker returned no peers"));
                 }
-                update_tracker_message(shared, id, generation, details, url, tracker_ok_message(0));
-                last_error = Some(format!("{url}: tracker returned no peers"));
-            }
-            Err(err) => {
-                update_tracker_message(
-                    shared,
-                    id,
-                    generation,
-                    details,
-                    url,
-                    tracker_error_message(&err),
-                );
-                last_error = Some(format!("{url}: {err}"));
+                Err(err) => {
+                    update_tracker_message(
+                        shared,
+                        id,
+                        generation,
+                        details,
+                        url,
+                        tracker_error_message(&err),
+                    );
+                    last_error = Some(format!("{url}: {err}"));
+                }
             }
         }
     }
+
+    let Some(node) = wait_for_dht_node(shared, MAGNET_DHT_READY_TIMEOUT).await else {
+        return Err(match last_error {
+            Some(message) => format!("tracker announce failed: {message}"),
+            None => "magnet has no trackers (DHT is not available)".to_owned(),
+        });
+    };
+
+    let mut peers: Vec<SocketAddr> = Vec::new();
+    let deadline = Instant::now() + MAGNET_DHT_DISCOVERY_TIMEOUT;
+    loop {
+        while let Ok(addr) = peer_hint_rx.try_recv() {
+            if !peers.contains(&addr) {
+                peers.push(addr);
+            }
+        }
+        if !peers.is_empty() {
+            return Ok(peers);
+        }
+        match timeout(
+            MAGNET_DHT_QUERY_TIMEOUT,
+            node.get_peers(magnet.info_hash.0),
+        )
+        .await
+        {
+            Ok(Ok(found)) => {
+                for addr in found {
+                    if !peers.contains(&addr) {
+                        peers.push(addr);
+                    }
+                }
+            }
+            Ok(Err(err)) => last_error = Some(format!("DHT get_peers failed: {err}")),
+            Err(_) => last_error = Some("DHT get_peers timed out".to_owned()),
+        }
+        if !peers.is_empty() {
+            return Ok(peers);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            hint = peer_hint_rx.recv() => {
+                if let Some(addr) = hint {
+                    if !peers.contains(&addr) {
+                        peers.push(addr);
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
     Err(match last_error {
-        Some(message) => format!("tracker announce failed: {message}"),
-        None => "tracker returned no peers".to_owned(),
+        Some(message) => format!("DHT discovery failed: {message}"),
+        None => "DHT returned no peers".to_owned(),
     })
 }
 
@@ -978,6 +1085,7 @@ async fn run_torrent_inner(
     generation: u64,
     details: Arc<Mutex<TorrentDetails>>,
     inbound_rx: mpsc::Receiver<InboundPeer>,
+    peer_hint_rx: mpsc::Receiver<SocketAddr>,
     trusted_owned: Option<Vec<bool>>,
 ) -> Result<(), String> {
     let piece_count = storage.piece_count() as usize;
@@ -1170,6 +1278,7 @@ async fn run_torrent_inner(
         download_permit,
         seed_permit,
         inbound_rx,
+        peer_hint_rx,
     )
     .await
 }
@@ -1182,8 +1291,16 @@ async fn discover_peers(
     generation: u64,
     details: &Mutex<TorrentDetails>,
 ) -> Result<Vec<SocketAddr>, String> {
+    let dht_available = wait_for_dht_node(shared, MAGNET_DHT_READY_TIMEOUT)
+        .await
+        .is_some();
     if meta.trackers.is_empty() {
-        return Err("torrent has no trackers".to_owned());
+        return if dht_available {
+            // 仅 DHT 发现：先以空 peer 集合进入下载循环，等待 DHT 服务的 peer 提示。
+            Ok(Vec::new())
+        } else {
+            Err("torrent has no trackers".to_owned())
+        };
     }
     let request = AnnounceRequest {
         info_hash: meta.info_hash.0,
@@ -1227,6 +1344,10 @@ async fn discover_peers(
             }
         }
     }
+    if dht_available {
+        // tracker 不可用/无 peer 时回退 DHT：空集合启动，由 DHT 服务的 peer 提示继续发现。
+        return Ok(Vec::new());
+    }
     Err(match last_error {
         Some(message) => format!("tracker announce failed: {message}"),
         None => "tracker returned no peers".to_owned(),
@@ -1247,6 +1368,7 @@ async fn download(
     download_permit: Option<OwnedSemaphorePermit>,
     seed_permit: Option<OwnedSemaphorePermit>,
     inbound_rx: mpsc::Receiver<InboundPeer>,
+    peer_hint_rx: mpsc::Receiver<SocketAddr>,
 ) -> Result<(), String> {
     let seeding_only = picker.is_complete();
     let peer_addresses =
@@ -1399,6 +1521,7 @@ async fn download(
         events_rx,
         events_tx,
         inbound_rx,
+        peer_hint_rx,
         upload_done_tx,
         upload_done_rx,
         write_tx,
@@ -1437,6 +1560,8 @@ struct Downloader<'a> {
     events_rx: mpsc::Receiver<PeerEvent>,
     events_tx: mpsc::Sender<PeerEvent>,
     inbound_rx: mpsc::Receiver<InboundPeer>,
+    /// DHT/LSD 等发现来源投递的 peer 提示地址。
+    peer_hint_rx: mpsc::Receiver<SocketAddr>,
     /// 上传 worker 完成回传。
     upload_done_tx: mpsc::Sender<UploadDone>,
     upload_done_rx: mpsc::Receiver<UploadDone>,
@@ -1539,6 +1664,8 @@ impl Downloader<'_> {
         let mut events_rx = std::mem::replace(&mut self.events_rx, mpsc::channel(1).1);
         let mut inbound_rx = std::mem::replace(&mut self.inbound_rx, mpsc::channel(1).1);
         let mut inbound_open = true;
+        let mut peer_hint_rx = std::mem::replace(&mut self.peer_hint_rx, mpsc::channel(1).1);
+        let mut peer_hint_open = true;
         let mut upload_done_rx = std::mem::replace(&mut self.upload_done_rx, mpsc::channel(1).1);
         let mut write_done_rx = std::mem::replace(&mut self.write_done_rx, mpsc::channel(1).1);
         let mut stale_interval = tokio::time::interval_at(
@@ -1569,6 +1696,22 @@ impl Downloader<'_> {
                     match maybe_inbound {
                         Some(inbound) => self.add_inbound_peer(inbound),
                         None => inbound_open = false,
+                    }
+                }
+                maybe_hint = async {
+                    if peer_hint_open {
+                        peer_hint_rx.recv().await
+                    } else {
+                        std::future::pending::<Option<SocketAddr>>().await
+                    }
+                } => {
+                    match maybe_hint {
+                        Some(addr) => {
+                            if self.shared.peer_allowed(addr.ip()) {
+                                self.add_discovered_peer(addr).await;
+                            }
+                        }
+                        None => peer_hint_open = false,
                     }
                 }
                 maybe_done = upload_done_rx.recv(), if upload_done_open => {

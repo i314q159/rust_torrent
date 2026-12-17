@@ -9,7 +9,11 @@
 //! 调度、HTTP 抓取、去重与自动下载由 Session 集成层负责。
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -27,6 +31,11 @@ pub const MAX_FEED_DEPTH: usize = 32;
 pub const MAX_FEED_ITEMS: usize = 10_000;
 /// 单个文本字段或属性值的字节上限（UTF-8 字节）。
 pub const MAX_FEED_FIELD_BYTES: usize = 4096;
+
+/// 单个订阅抓取响应的字节上限（10 MiB，流式读取超限立即中止）。
+pub const MAX_FETCH_BYTES: usize = 10 * 1024 * 1024;
+/// 单次订阅抓取请求的总超时（30 秒，含连接与响应体读取）。
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 订阅刷新间隔下限（5 分钟）。
 pub const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -65,6 +74,10 @@ pub enum RssError {
     InvalidRefreshInterval { secs: u64 },
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    #[error("feed fetch failed: {0}")]
+    Fetch(String),
+    #[error("feed host {0:?} is private/loopback and allow_private is false")]
+    PrivateHost(String),
 }
 
 // ---------- 解析结果模型 ----------
@@ -263,9 +276,7 @@ fn parse_feed_text(text: &str) -> Result<RssFeed, RssError> {
         ));
     }
     if !state.root_closed || !stack.is_empty() {
-        return Err(RssError::Xml(
-            "unexpected end of feed document".to_owned(),
-        ));
+        return Err(RssError::Xml("unexpected end of feed document".to_owned()));
     }
     state.finish()
 }
@@ -711,8 +722,7 @@ fn finalize_item(raw: RawItem) -> Option<RssItem> {
         return None;
     };
 
-    let published =
-        parse_pub_date(&raw.pub_date).or_else(|| parse_pub_date(&raw.updated));
+    let published = parse_pub_date(&raw.pub_date).or_else(|| parse_pub_date(&raw.updated));
 
     Some(RssItem {
         feed_id: 0,
@@ -748,9 +758,7 @@ fn select_torrent_url(raw: &RawItem) -> Option<String> {
             .mime_type
             .as_deref()
             .is_some_and(|mime| mime.to_ascii_lowercase().contains("bittorrent"));
-        if (mime_prefers_torrent || url_looks_like_torrent(&enclosure.url))
-            && preferred.is_none()
-        {
+        if (mime_prefers_torrent || url_looks_like_torrent(&enclosure.url)) && preferred.is_none() {
             preferred = Some(enclosure);
         }
     }
@@ -916,11 +924,203 @@ pub fn validate_http_url(url: &str) -> Result<(), RssError> {
         None => rest,
     };
     if authority.is_empty() || authority.starts_with(':') {
-        return Err(RssError::InvalidUrl(
-            "URL is missing a host".to_owned(),
-        ));
+        return Err(RssError::InvalidUrl("URL is missing a host".to_owned()));
     }
     Ok(())
+}
+
+// ---------- 订阅抓取（HTTP + SSRF 防护） ----------
+
+/// 抓取订阅文档：仅允许 http/https，默认拒绝私有/环回主机（SSRF 防护）。
+///
+/// - `allow_private = false` 时，目标 host 属于环回、私有网段、链路本地、
+///   IPv6 ULA 或 `localhost` 名称则在建立任何网络连接前返回 [`RssError::PrivateHost`]；
+/// - 非 2xx 状态码、网络/超时错误返回 [`RssError::Fetch`]；
+/// - 响应体流式读取，超过 [`MAX_FETCH_BYTES`] 立即中止并返回 [`RssError::TooLarge`]；
+/// - 单次请求总超时 [`FETCH_TIMEOUT`]（30 秒）。
+pub async fn fetch_feed(url: &str, allow_private: bool) -> Result<Vec<u8>, RssError> {
+    fetch_feed_with_limit(url, allow_private, MAX_FETCH_BYTES).await
+}
+
+/// 带自定义响应字节上限的抓取实现（测试注入较小上限，避免实际传输 10 MiB）。
+async fn fetch_feed_with_limit(
+    url: &str,
+    allow_private: bool,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RssError> {
+    let trimmed = url.trim();
+    validate_http_url(trimmed)?;
+    let host = parse_url_host(trimmed)?;
+    if !allow_private && is_private_fetch_host(&host) {
+        return Err(RssError::PrivateHost(host));
+    }
+
+    let client = build_http_client(allow_private)?;
+    let mut response = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|err| RssError::Fetch(format!("request failed: {err}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(RssError::Fetch(format!(
+            "feed server returned HTTP status {} for {trimmed}",
+            status.as_u16()
+        )));
+    }
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes as u64 {
+            let size = match usize::try_from(content_length) {
+                Ok(size) => size,
+                Err(_) => usize::MAX,
+            };
+            return Err(RssError::TooLarge {
+                size,
+                max: max_bytes,
+            });
+        }
+    }
+
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let new_len = body.len().saturating_add(chunk.len());
+                if new_len > max_bytes {
+                    return Err(RssError::TooLarge {
+                        size: new_len,
+                        max: max_bytes,
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(RssError::Fetch(format!(
+                    "failed reading feed response: {err}"
+                )));
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// 从 URL 提取规范化 host（剥离端口与用户信息；IPv6 保留方括号）。
+fn parse_url_host(url: &str) -> Result<String, RssError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| RssError::InvalidUrl(format!("invalid URL: {err}")))?;
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() => Ok(host.to_owned()),
+        _ => Err(RssError::InvalidUrl("URL is missing a host".to_owned())),
+    }
+}
+
+/// 构造抓取客户端：30 秒总超时；`allow_private = false` 时重定向目标同样做 SSRF 检查。
+fn build_http_client(allow_private: bool) -> Result<reqwest::Client, RssError> {
+    let mut builder = reqwest::Client::builder().timeout(FETCH_TIMEOUT);
+    if !allow_private {
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            let host = match attempt.url().host_str() {
+                Some(host) => host,
+                None => return attempt.error("redirect URL is missing a host"),
+            };
+            if is_private_fetch_host(host) {
+                return attempt.error("redirect to a private host is blocked");
+            }
+            attempt.follow()
+        }));
+    }
+    builder
+        .build()
+        .map_err(|err| RssError::Fetch(format!("failed to build HTTP client: {err}")))
+}
+
+/// 判断 host 是否为私有/环回地址（RSS 抓取的 SSRF 防护）。
+///
+/// 与 `webseed::is_private_host` 的网段策略一致，并额外覆盖 IPv6 链路本地
+/// `fe80::/10`、未指定地址、受限广播以及 IPv4-mapped IPv6（`::ffff:a.b.c.d`）。
+/// 非 IP 字面量的普通域名（除 `localhost` / `*.localhost`）无法离线判定，返回 `false`。
+fn is_private_fetch_host(host: &str) -> bool {
+    let raw = host.trim();
+    if raw.is_empty() {
+        return false;
+    }
+
+    // 方括号 IPv6 字面量：[::1]、[::1]:8080、[fe80::1%25eth0]。
+    if let Some(rest) = raw.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let content = &rest[..end];
+            let literal = match content.split('%').next() {
+                Some(literal) => literal,
+                None => content,
+            };
+            if let Ok(ip) = literal.parse::<Ipv6Addr>() {
+                return is_private_ipv6(ip);
+            }
+        }
+    }
+
+    // 裸 IP（方括号包裹的裸 IPv6 或带 zone id 的 IPv6 也在此覆盖）。
+    let unbracketed = match raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(inner) => inner,
+        None => raw,
+    };
+    let bare = match unbracketed.split('%').next() {
+        Some(bare) => bare,
+        None => unbracketed,
+    };
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_private_ipv4(v4),
+            IpAddr::V6(v6) => is_private_ipv6(v6),
+        };
+    }
+
+    // host:port（或 [::1]:port）：去掉末尾纯数字端口后递归判定。
+    if let Some((maybe_host, port)) = raw.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return is_private_fetch_host(maybe_host);
+        }
+    }
+
+    let lower = raw.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0 // 0.0.0.0/8 未指定
+        || o[0] == 127 // 127.0.0.0/8 环回
+        || o[0] == 10 // 10.0.0.0/8
+        || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16
+        || (o[0] == 169 && o[1] == 254) // 169.254.0.0/16 链路本地
+        || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12
+        || o == [255, 255, 255, 255] // 受限广播
+}
+
+fn is_private_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true; // ::1、::
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    // fc00::/7：唯一本地地址（ULA）。
+    if (first & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    // fe80::/10：链路本地地址。
+    if (first & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    false
 }
 
 // ---------- 配置与规则模型 ----------
@@ -981,11 +1181,7 @@ impl Default for RssFeedConfig {
 
 impl RssFeedConfig {
     /// 构造一个启用状态、默认刷新间隔（30 分钟）的订阅配置，并立即校验。
-    pub fn new(
-        id: u64,
-        url: impl Into<String>,
-        name: impl Into<String>,
-    ) -> Result<Self, RssError> {
+    pub fn new(id: u64, url: impl Into<String>, name: impl Into<String>) -> Result<Self, RssError> {
         let config = Self {
             id,
             url: url.into().trim().to_owned(),
@@ -1107,12 +1303,177 @@ pub fn next_id(existing: &[u64]) -> u64 {
     }
 }
 
+// ---------- 规则选择 ----------
+
+/// 按 `rules` 的迭代顺序返回第一条同时满足「已启用」「适用于 `feed_id`」
+/// 「标题匹配」的规则；无匹配返回 `None`。
+pub fn first_matching_rule<'a>(
+    rules: &'a [RssRule],
+    feed_id: u64,
+    title: &str,
+) -> Option<&'a RssRule> {
+    rules
+        .iter()
+        .find(|rule| rule.enabled && rule.applies_to_feed(feed_id) && rule.matches_title(title))
+}
+
+// ---------- 去重历史持久化 ----------
+
+/// 去重历史的最大条数；超过后按 FIFO 淘汰最旧条目。
+pub const MAX_RSS_HISTORY: usize = 20_000;
+
+/// 单条 RSS 去重历史记录。
+///
+/// 以 `torrent_url` 与（下载成功后）`info_hash` 去重；`feed_id` + `guid`
+/// 用于识别同一订阅条目。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RssHistoryEntry {
+    pub feed_id: u64,
+    pub guid: String,
+    pub torrent_url: Option<String>,
+    pub info_hash: Option<String>,
+}
+
+/// RSS 去重历史（持久化为 `rss_history.json`，最多 [`MAX_RSS_HISTORY`] 条）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RssHistory {
+    entries: Vec<RssHistoryEntry>,
+}
+
+impl RssHistory {
+    /// 构造空历史。
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// 当前记录条数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 历史是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 按插入顺序（最旧 → 最新）返回全部条目。
+    pub fn entries(&self) -> &[RssHistoryEntry] {
+        &self.entries
+    }
+
+    /// 是否已记录该 `torrent_url`。
+    pub fn contains_url(&self, url: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.torrent_url.as_deref() == Some(url))
+    }
+
+    /// 是否已记录该订阅（`feed_id`）的该 GUID。
+    pub fn contains_guid(&self, feed_id: u64, guid: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.feed_id == feed_id && entry.guid == guid)
+    }
+
+    /// 是否已记录该 info hash（下载成功后记录）。
+    pub fn contains_info_hash(&self, info_hash: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.info_hash.as_deref() == Some(info_hash))
+    }
+
+    /// 追加一条历史：与已有条目完全相同则忽略（不重复记录、不改变顺序）；
+    /// 超过 [`MAX_RSS_HISTORY`] 时淘汰最旧条目（FIFO）。
+    pub fn record(&mut self, entry: RssHistoryEntry) {
+        if self.entries.iter().any(|existing| existing == &entry) {
+            return;
+        }
+        self.entries.push(entry);
+        if self.entries.len() > MAX_RSS_HISTORY {
+            let excess = self.entries.len() - MAX_RSS_HISTORY;
+            self.entries.drain(..excess);
+        }
+    }
+
+    /// 从文件加载历史；文件不存在、不可读或内容损坏均返回空历史（不 panic）。
+    /// 超过上限的文件保留最新的 [`MAX_RSS_HISTORY`] 条。
+    pub fn load(path: &Path) -> Self {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => return Self::new(),
+        };
+        let mut history: Self = match serde_json::from_slice(&bytes) {
+            Ok(history) => history,
+            Err(_) => return Self::new(),
+        };
+        if history.entries.len() > MAX_RSS_HISTORY {
+            let excess = history.entries.len() - MAX_RSS_HISTORY;
+            history.entries.drain(..excess);
+        }
+        history
+    }
+
+    /// 原子保存历史：先写入同目录唯一临时文件并 `sync_all`，再重命名覆盖目标。
+    ///
+    /// 父目录不存在时自动创建；rename 失败时清理临时文件并返回 I/O 错误，
+    /// 不先删除旧目标文件。
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let bytes = serde_json::to_vec(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file_name = match path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => "rss_history".to_owned(),
+        };
+        let temp_path = path.with_file_name(format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        match fs::rename(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(_) => match fs::rename(&temp_path, path) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let _ = fs::remove_file(&temp_path);
+                    Err(err)
+                }
+            },
+        }
+    }
+}
+
 // ---------- 测试 ----------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64 as TestAtomicU64, Ordering as TestOrdering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn ms(iso: &str) -> i64 {
         DateTime::<FixedOffset>::parse_from_rfc3339(iso)
@@ -1358,7 +1719,10 @@ mod tests {
         assert!(parse_feed(b"<rss><channel></rss></channel>").is_err());
         assert!(parse_feed(b"<html><body></body></html>").is_err());
         assert!(parse_feed(&[0xFF, 0xFE, 0x00, 0x01]).is_err());
-        assert!(parse_feed(b"<rss><channel><item><title>a &bogus; b</title></item></channel></rss>").is_err());
+        assert!(
+            parse_feed(b"<rss><channel><item><title>a &bogus; b</title></item></channel></rss>")
+                .is_err()
+        );
         assert!(parse_feed(b"<feed><entry></feed></entry>").is_err());
         assert!(matches!(
             parse_feed(b"<html/>"),
@@ -1420,7 +1784,10 @@ mod tests {
         );
         assert!(matches!(
             parse_feed(xml.as_bytes()),
-            Err(RssError::FieldTooLong { field: "attribute", .. })
+            Err(RssError::FieldTooLong {
+                field: "attribute",
+                ..
+            })
         ));
     }
 
@@ -1515,10 +1882,9 @@ mod tests {
         assert_eq!(back, rule);
 
         // 缺字段兼容：旧配置只有部分字段也能反序列化。
-        let partial: RssRule = serde_json::from_str(
-            r#"{"id":5,"name":"Legacy","must_contain":["720p"]}"#,
-        )
-        .expect("partial rule");
+        let partial: RssRule =
+            serde_json::from_str(r#"{"id":5,"name":"Legacy","must_contain":["720p"]}"#)
+                .expect("partial rule");
         assert_eq!(partial.id, 5);
         assert_eq!(partial.name, "Legacy");
         assert_eq!(partial.must_contain, vec!["720p".to_owned()]);
@@ -1535,8 +1901,8 @@ mod tests {
 
     #[test]
     fn feed_config_validation_refresh_bounds_and_serde() {
-        let config = RssFeedConfig::new(7, "https://example.org/rss.xml", "Example")
-            .expect("valid config");
+        let config =
+            RssFeedConfig::new(7, "https://example.org/rss.xml", "Example").expect("valid config");
         assert_eq!(config.id, 7);
         assert_eq!(config.url, "https://example.org/rss.xml");
         assert_eq!(config.name, "Example");
@@ -1638,6 +2004,532 @@ mod tests {
         assert_eq!(next_id(&[5]), 6);
         assert_eq!(next_id(&[1, 9, 3]), 10);
         assert_eq!(next_id(&[u64::MAX]), u64::MAX);
+    }
+
+    // ---- RSS 抓取、历史与规则选择测试 ---------------------------------------
+
+    /// 测试用最小 HTTP 服务器（仅绑定 127.0.0.1，返回固定响应）。
+    struct TestServer {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl TestServer {
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{}", self.addr, path)
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().map(|log| log.len()).unwrap_or(0)
+        }
+
+        fn last_request(&self) -> String {
+            self.requests
+                .lock()
+                .ok()
+                .and_then(|log| log.last().cloned())
+                .unwrap_or_default()
+        }
+    }
+
+    async fn spawn_server(response: Vec<u8>) -> TestServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let addr = listener.local_addr().expect("local test server addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let response = response.clone();
+                let requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                request.extend_from_slice(&chunk[..n]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || request.len() > 64 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut log) = requests.lock() {
+                        log.push(String::from_utf8_lossy(&request).into_owned());
+                    }
+                    let _ = socket.write_all(&response).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        TestServer {
+            addr,
+            requests,
+            task,
+        }
+    }
+
+    fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn http_response_without_length(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    async fn fetch_with_timeout(url: &str, allow_private: bool) -> Result<Vec<u8>, RssError> {
+        tokio::time::timeout(Duration::from_secs(15), fetch_feed(url, allow_private))
+            .await
+            .expect("fetch_feed timed out")
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: TestAtomicU64 = TestAtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "rust_torrent_rss_{}_{}_{}",
+                std::process::id(),
+                nanos,
+                NEXT.fetch_add(1, TestOrdering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn history_entry(
+        feed_id: u64,
+        guid: &str,
+        torrent_url: Option<&str>,
+        info_hash: Option<&str>,
+    ) -> RssHistoryEntry {
+        RssHistoryEntry {
+            feed_id,
+            guid: guid.to_owned(),
+            torrent_url: torrent_url.map(str::to_owned),
+            info_hash: info_hash.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_feed_returns_body_for_allowed_private_host() {
+        let body = RSS_SAMPLE.as_bytes().to_vec();
+        let server = spawn_server(http_response("200 OK", &body)).await;
+
+        let fetched = fetch_with_timeout(&server.url("/feed.xml"), true)
+            .await
+            .expect("fetch should succeed when allow_private=true");
+        assert_eq!(fetched, body);
+        let feed = parse_feed(&fetched).expect("fetched document should parse");
+        assert_eq!(feed.items.len(), 2);
+
+        assert_eq!(server.request_count(), 1);
+        let request = server.last_request();
+        assert!(
+            request.starts_with("GET /feed.xml "),
+            "unexpected request: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_feed_rejects_private_host_without_connecting() {
+        // 绑定监听但不 accept：若客户端尝试连接，accept 会立即成功。
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let url = format!("http://{addr}/feed.xml");
+        let err = fetch_with_timeout(&url, false)
+            .await
+            .expect_err("private host must be rejected");
+        assert!(matches!(err, RssError::PrivateHost(_)), "err={err:?}");
+        let accepted = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+        assert!(
+            accepted.is_err(),
+            "fetch must not open a connection when allow_private=false"
+        );
+
+        // localhost 名称、其它环回/私有/链路本地字面量同样在连接前拒绝。
+        for host in [
+            "localhost",
+            "127.0.0.2",
+            "[::1]",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "[fc00::1]",
+            "[fe80::1]",
+        ] {
+            let url = format!("http://{host}:9/feed.xml");
+            let err = fetch_with_timeout(&url, false)
+                .await
+                .expect_err("private host must be rejected");
+            assert!(
+                matches!(err, RssError::PrivateHost(_)),
+                "host={host} err={err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_private_host_ranges_match_policy() {
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.167.1.1",
+            "192.169.1.1",
+            "169.253.1.1",
+            "169.255.1.1",
+            "::ffff:8.8.8.8",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "fe00::1",
+            "example.com",
+            "example.com.",
+        ] {
+            assert!(
+                !is_private_fetch_host(public),
+                "public host {public} should be allowed"
+            );
+        }
+        for private in [
+            "127.0.0.1",
+            "127.255.255.255",
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "169.254.255.255",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "[::1]",
+            "[::1]:8080",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "fc00::1",
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fe80::1",
+            "[fe80::1]:8080",
+            "localhost",
+            "LOCALHOST",
+            "LocalHost",
+            "localhost:8080",
+            "localhost.",
+            "feed.localhost",
+        ] {
+            assert!(
+                is_private_fetch_host(private),
+                "private host {private} should be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_feed_oversize_response_is_rejected() {
+        // 不声明 Content-Length：覆盖流式读取路径，超限立即中止。
+        let streamed = vec![b'a'; 2048];
+        let server = spawn_server(http_response_without_length("200 OK", &streamed)).await;
+        let err = tokio::time::timeout(
+            Duration::from_secs(15),
+            fetch_feed_with_limit(&server.url("/big.xml"), true, 512),
+        )
+        .await
+        .expect("timeout")
+        .expect_err("oversize streamed response must fail");
+        assert!(
+            matches!(err, RssError::TooLarge { max: 512, .. }),
+            "err={err:?}"
+        );
+
+        // 公开入口使用 MAX_FETCH_BYTES（10 MiB）：仅声明超大 Content-Length 即拒绝，
+        // 无需实际传输 10 MiB 实体。
+        assert_eq!(MAX_FETCH_BYTES, 10 * 1024 * 1024);
+        let header_only = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_FETCH_BYTES + 1
+        )
+        .into_bytes();
+        let server2 = spawn_server(header_only).await;
+        let err = fetch_with_timeout(&server2.url("/huge.xml"), true)
+            .await
+            .expect_err("declared oversize response must fail");
+        assert!(
+            matches!(err, RssError::TooLarge { max, .. } if max == MAX_FETCH_BYTES),
+            "err={err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_feed_non_success_status_and_invalid_url_are_errors() {
+        let server = spawn_server(http_response("500 Internal Server Error", b"boom")).await;
+        let err = fetch_with_timeout(&server.url("/feed"), true)
+            .await
+            .expect_err("500 must be an error");
+        assert!(matches!(err, RssError::Fetch(_)), "err={err:?}");
+        assert!(err.to_string().contains("500"), "err={err}");
+        assert_eq!(server.request_count(), 1);
+
+        let err = fetch_with_timeout("ftp://example.org/feed.xml", true)
+            .await
+            .expect_err("ftp URL must be rejected");
+        assert!(matches!(err, RssError::InvalidUrl(_)), "err={err:?}");
+    }
+
+    #[test]
+    fn history_dedups_and_evicts_oldest_fifo() {
+        let mut history = RssHistory::new();
+        assert!(history.is_empty());
+        assert_eq!(history.len(), 0);
+        assert!(history.entries().is_empty());
+
+        let first = history_entry(1, "guid-1", Some("https://example.org/1.torrent"), None);
+        history.record(first.clone());
+        history.record(first.clone()); // 完全相同条目去重
+        assert_eq!(history.len(), 1);
+        assert!(history.contains_guid(1, "guid-1"));
+        assert!(!history.contains_guid(2, "guid-1"));
+        assert!(history.contains_url("https://example.org/1.torrent"));
+        assert!(!history.contains_url("https://example.org/2.torrent"));
+        assert!(!history.contains_info_hash("abc"));
+
+        history.record(history_entry(
+            1,
+            "guid-2",
+            Some("https://example.org/2.torrent"),
+            Some("abc"),
+        ));
+        assert_eq!(history.len(), 2);
+        assert!(history.contains_info_hash("abc"));
+        assert!(!history.contains_info_hash("missing"));
+
+        // 仅 info_hash 不同（其余字段相同）不算相同条目，可以追加。
+        history.record(history_entry(
+            1,
+            "guid-2",
+            Some("https://example.org/2.torrent"),
+            Some("def"),
+        ));
+        assert_eq!(history.len(), 3);
+
+        // 直接填充至上限（同模块可访问私有字段），再记录一条应 FIFO 淘汰最旧条目。
+        history.entries = (0..MAX_RSS_HISTORY)
+            .map(|index| history_entry(7, &format!("old-{index}"), None, None))
+            .collect();
+        history.record(history_entry(
+            8,
+            "newest",
+            Some("https://example.org/new.torrent"),
+            Some("fff"),
+        ));
+        assert_eq!(history.len(), MAX_RSS_HISTORY);
+        assert!(
+            !history.contains_guid(7, "old-0"),
+            "oldest entry must be evicted"
+        );
+        assert!(history.contains_guid(7, "old-1"));
+        assert!(history.contains_guid(7, &format!("old-{}", MAX_RSS_HISTORY - 1)));
+        assert!(history.contains_guid(8, "newest"));
+        assert_eq!(
+            history.entries().last(),
+            Some(&history_entry(
+                8,
+                "newest",
+                Some("https://example.org/new.torrent"),
+                Some("fff")
+            ))
+        );
+
+        // 重复记录当前最新条目不应导致增长或额外淘汰。
+        history.record(history_entry(
+            8,
+            "newest",
+            Some("https://example.org/new.torrent"),
+            Some("fff"),
+        ));
+        assert_eq!(history.len(), MAX_RSS_HISTORY);
+        assert!(history.contains_guid(7, "old-1"));
+    }
+
+    #[test]
+    fn history_save_and_load_roundtrip_is_tolerant() {
+        let dir = TempDir::new();
+        let path = dir.path.join("rss_history.json");
+
+        // 文件不存在 => 空历史。
+        assert_eq!(RssHistory::load(&path), RssHistory::new());
+
+        let mut history = RssHistory::new();
+        history.record(history_entry(
+            3,
+            "g1",
+            Some("https://example.org/a.torrent"),
+            Some("hash-a"),
+        ));
+        history.record(RssHistoryEntry {
+            feed_id: 4,
+            guid: "g2".to_owned(),
+            torrent_url: None,
+            info_hash: None,
+        });
+        history.save(&path).expect("save history");
+        assert!(path.exists());
+        let loaded = RssHistory::load(&path);
+        assert_eq!(loaded, history);
+        assert_eq!(loaded.entries(), history.entries());
+        assert!(loaded.contains_guid(3, "g1"));
+        assert!(loaded.contains_url("https://example.org/a.torrent"));
+        assert!(loaded.contains_info_hash("hash-a"));
+        assert!(loaded.contains_guid(4, "g2"));
+
+        // 再次保存覆盖旧内容，且不残留临时文件。
+        let mut updated = history.clone();
+        updated.record(history_entry(
+            9,
+            "g9",
+            Some("https://example.org/z.torrent"),
+            Some("hash-z"),
+        ));
+        updated.save(&path).expect("overwrite history");
+        assert_eq!(RssHistory::load(&path), updated);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir.path)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // 父目录缺失时自动创建。
+        let nested = dir
+            .path
+            .join("nested")
+            .join("deeper")
+            .join("rss_history.json");
+        updated
+            .save(&nested)
+            .expect("save creates parent directories");
+        assert_eq!(RssHistory::load(&nested), updated);
+
+        // 损坏或类型不符的文件 => 空历史，不 panic。
+        std::fs::write(&path, b"{ this is not valid json").expect("write corrupt file");
+        assert_eq!(RssHistory::load(&path), RssHistory::new());
+        std::fs::write(&path, b"{\"entries\":\"wrong-type\"}").expect("write wrong shape");
+        assert_eq!(RssHistory::load(&path), RssHistory::new());
+        std::fs::write(&path, b"").expect("write empty file");
+        assert_eq!(RssHistory::load(&path), RssHistory::new());
+    }
+
+    #[test]
+    fn first_matching_rule_skips_disabled_wrong_feed_and_non_matching() {
+        let mut disabled = RssRule::new(1, "disabled").expect("rule");
+        disabled.enabled = false;
+        disabled.must_contain = vec!["alpha".into()];
+
+        let wrong_feed = RssRule {
+            id: 2,
+            name: "wrong-feed".into(),
+            enabled: true,
+            feed_ids: vec![99],
+            must_contain: vec!["alpha".into()],
+            ..RssRule::default()
+        };
+        let non_matching = RssRule {
+            id: 3,
+            name: "non-matching".into(),
+            enabled: true,
+            must_contain: vec!["beta".into()],
+            ..RssRule::default()
+        };
+        let first_match = RssRule {
+            id: 4,
+            name: "first-match".into(),
+            enabled: true,
+            must_contain: vec!["alpha".into()],
+            must_not_contain: vec!["cam".into()],
+            ..RssRule::default()
+        };
+        let second_match = RssRule {
+            id: 5,
+            name: "second-match".into(),
+            enabled: true,
+            must_contain: vec!["alpha".into()],
+            ..RssRule::default()
+        };
+        let rules = vec![
+            disabled,
+            wrong_feed,
+            non_matching,
+            first_match,
+            second_match,
+        ];
+
+        let matched = first_matching_rule(&rules, 7, "Alpha 1080p").expect("should match");
+        assert_eq!(matched.id, 4);
+        assert_eq!(matched.name, "first-match");
+
+        // 标题含排除词时第一条匹配规则被跳过，落到后续匹配规则。
+        let matched = first_matching_rule(&rules, 7, "Alpha CAM").expect("second match");
+        assert_eq!(matched.id, 5);
+
+        // feed_id=99 时 wrong_feed 是第一条启用且适用于该订阅的匹配规则。
+        let matched = first_matching_rule(&rules, 99, "alpha").expect("feed 99 match");
+        assert_eq!(matched.id, 2);
+
+        assert!(first_matching_rule(&[], 1, "anything").is_none());
+        let all_disabled = vec![RssRule {
+            id: 1,
+            name: "off".into(),
+            enabled: false,
+            ..RssRule::default()
+        }];
+        assert!(first_matching_rule(&all_disabled, 1, "anything").is_none());
     }
 
     proptest! {

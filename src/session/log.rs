@@ -195,6 +195,30 @@ impl LogBuffer {
         torrent: Option<TorrentId>,
         message: impl AsRef<str>,
     ) -> u64 {
+        self.push_entry_at(ts_ms, level, target, torrent, message)
+            .id
+    }
+
+    /// 追加一条日志，使用当前系统时间（毫秒），返回完整条目。
+    pub fn push_entry(
+        &mut self,
+        level: LogLevel,
+        target: &'static str,
+        torrent: Option<TorrentId>,
+        message: impl AsRef<str>,
+    ) -> LogEntry {
+        self.push_entry_at(now_ms(), level, target, torrent, message)
+    }
+
+    /// 追加一条日志并使用注入的时间戳（毫秒），返回完整条目。
+    pub fn push_entry_at(
+        &mut self,
+        ts_ms: i64,
+        level: LogLevel,
+        target: &'static str,
+        torrent: Option<TorrentId>,
+        message: impl AsRef<str>,
+    ) -> LogEntry {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let entry = LogEntry {
@@ -208,8 +232,8 @@ impl LogBuffer {
         if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        self.entries.push_back(entry);
-        id
+        self.entries.push_back(entry.clone());
+        entry
     }
 
     /// 返回 `id > since_id` 的全部条目（按 id 升序）。
@@ -465,6 +489,88 @@ impl LogFileSink {
             Some(file) => file.flush(),
             None => Ok(()),
         }
+    }
+}
+
+/// 日志服务：组合内存环形缓冲与可选的文件输出端。
+///
+/// [`push`](Self::push) 总是先写入缓冲（超长消息由 [`LogBuffer`] 截断），
+/// 若已安装 [`LogFileSink`] 则同时追加到日志文件。落盘/刷新失败只累加
+/// [`sink_failures`](Self::sink_failures) 计数，不返回错误且不会 panic。
+#[derive(Debug)]
+pub struct LogService {
+    buffer: LogBuffer,
+    sink: Option<LogFileSink>,
+    sink_failures: u64,
+}
+
+impl LogService {
+    /// 创建指定缓冲容量的日志服务，初始不安装文件输出端。
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            buffer: LogBuffer::new(capacity),
+            sink: None,
+            sink_failures: 0,
+        }
+    }
+
+    /// 安装或移除文件输出端；替换 sink 不清空缓冲与失败计数。
+    pub fn set_sink(&mut self, sink: Option<LogFileSink>) {
+        self.sink = sink;
+    }
+
+    /// 当前是否已安装文件输出端。
+    pub fn has_sink(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// 写入一条日志：先进入环形缓冲并返回条目，再尝试写入文件。
+    ///
+    /// 文件写入失败时仅累加失败计数（饱和加法），不 panic。
+    pub fn push(
+        &mut self,
+        level: LogLevel,
+        target: &'static str,
+        torrent: Option<TorrentId>,
+        message: &str,
+    ) -> LogEntry {
+        let entry = self.buffer.push_entry(level, target, torrent, message);
+        if let Some(sink) = self.sink.as_mut() {
+            if sink.write_entry(&entry).is_err() {
+                self.sink_failures = self.sink_failures.saturating_add(1);
+            }
+        }
+        entry
+    }
+
+    /// 返回 `id > since_id` 且 `level >= min_level` 的条目（按 id 升序）。
+    pub fn query(&self, since_id: u64, min_level: LogLevel) -> Vec<LogEntry> {
+        self.buffer.query(since_id, min_level)
+    }
+
+    /// 刷新文件输出端；未安装 sink 时为空操作。
+    pub fn flush(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            if sink.flush().is_err() {
+                self.sink_failures = self.sink_failures.saturating_add(1);
+            }
+        }
+    }
+
+    /// 返回当前缓冲保留的全部条目（按 id 升序）。
+    pub fn entries_snapshot(&self) -> Vec<LogEntry> {
+        self.buffer.iter().cloned().collect()
+    }
+
+    /// 累计的文件输出失败次数。
+    pub fn sink_failures(&self) -> u64 {
+        self.sink_failures
+    }
+}
+
+impl Default for LogService {
+    fn default() -> Self {
+        Self::new(DEFAULT_LOG_CAPACITY)
     }
 }
 
@@ -788,5 +894,115 @@ mod tests {
         fs::create_dir_all(&path).expect("create dir at log path");
         let result = LogFileSink::open(&path);
         assert!(result.is_err(), "opening a directory as log file must fail");
+    }
+
+    #[test]
+    fn log_service_push_and_query_respects_since_id_and_min_level() {
+        let mut service = LogService::new(16);
+        assert!(!service.has_sink());
+        assert_eq!(service.sink_failures(), 0);
+        assert!(service.entries_snapshot().is_empty());
+
+        let first = service.push(LogLevel::Debug, "test", Some(TorrentId(1)), "debug one");
+        assert_eq!(first.id, 1);
+        assert_eq!(first.level, LogLevel::Debug);
+        assert_eq!(first.target, "test");
+        assert_eq!(first.torrent, Some(TorrentId(1)));
+        assert_eq!(first.message, "debug one");
+        assert!(first.ts_ms > 0);
+
+        let second = service.push(LogLevel::Info, "test", None, "info two");
+        assert_eq!(second.id, 2);
+        let third = service.push(LogLevel::Warn, "test", Some(TorrentId(2)), "warn three");
+        assert_eq!(third.id, 3);
+        let fourth = service.push(LogLevel::Error, "test", None, "error four");
+        assert_eq!(fourth.id, 4);
+
+        let all = service.entries_snapshot();
+        assert_eq!(
+            all.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+
+        assert_eq!(service.query(0, LogLevel::Debug).len(), 4);
+        assert_eq!(service.query(0, LogLevel::Info).len(), 3);
+        assert_eq!(
+            service
+                .query(0, LogLevel::Warn)
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(
+            service
+                .query(2, LogLevel::Info)
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(service.query(4, LogLevel::Debug).is_empty());
+        assert!(
+            service
+                .query(0, LogLevel::Error)
+                .iter()
+                .all(|e| e.level == LogLevel::Error)
+        );
+
+        // 超长消息经 LogService 写入同样被截断，且不 panic
+        let long = service.push(
+            LogLevel::Info,
+            "test",
+            None,
+            &"x".repeat(MAX_MESSAGE_BYTES + 10),
+        );
+        assert!(long.message.len() <= MAX_MESSAGE_BYTES);
+        assert!(long.message.ends_with(TRUNCATION_SUFFIX));
+        assert_eq!(service.entries_snapshot().len(), 5);
+
+        // 默认构造容量为 DEFAULT_LOG_CAPACITY
+        let service = LogService::default();
+        assert!(!service.has_sink());
+        assert!(service.entries_snapshot().is_empty());
+    }
+
+    #[test]
+    fn log_service_writes_to_sink_and_flushes() {
+        let dir = TempDir::new("service");
+        let path = dir.path().join("rust_torrent.log");
+
+        let mut service = LogService::new(8);
+        assert!(!service.has_sink());
+        service.flush(); // 未安装 sink 时为空操作
+        assert_eq!(service.sink_failures(), 0);
+
+        let sink = LogFileSink::open(&path).expect("open sink");
+        service.set_sink(Some(sink));
+        assert!(service.has_sink());
+
+        let first = service.push(LogLevel::Info, "session", Some(TorrentId(5)), "started");
+        let second = service.push(LogLevel::Error, "disk", None, "write\nfailed");
+        assert_eq!(first.id, 1);
+        assert_eq!(second.id, 2);
+        service.flush();
+        assert_eq!(service.sink_failures(), 0);
+
+        let content = fs::read_to_string(&path).expect("read log file");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("[INFO] session [torrent 5]: started"));
+        assert!(lines[1].contains("[ERROR] disk: write\\nfailed"));
+        assert_eq!(service.entries_snapshot().len(), 2);
+
+        // 移除 sink 后不再写文件，但缓冲仍继续记录
+        service.set_sink(None);
+        assert!(!service.has_sink());
+        let third = service.push(LogLevel::Warn, "session", None, "after detach");
+        assert_eq!(third.id, 3);
+        service.flush();
+        let content_after = fs::read_to_string(&path).expect("read log file after detach");
+        assert_eq!(content_after, content);
+        assert_eq!(service.entries_snapshot().len(), 3);
     }
 }
